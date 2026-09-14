@@ -41,6 +41,9 @@ struct ContentView: View {
         .sheet(isPresented: $session.showNewConversation) {
             NewConversationSheet(store: store, session: session)
         }
+        .sheet(isPresented: $session.showRenameConversation) {
+            RenameConversationSheet(store: store, session: session)
+        }
         .onAppear {
             session.bind(store: store)
         }

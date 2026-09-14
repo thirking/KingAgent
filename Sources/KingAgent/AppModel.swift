@@ -103,6 +103,9 @@ final class SessionController: ObservableObject {
 
     // Sheets
     @Published var showNewConversation = false
+    @Published var showRenameConversation = false
+    @Published var renamingConversationID: UUID?
+    @Published var renameConversationTitle = ""
     @Published var newConversationHostID: UUID?
     @Published var newConversationProjectPath: String = ""
     @Published var newConversationProjectName: String = ""

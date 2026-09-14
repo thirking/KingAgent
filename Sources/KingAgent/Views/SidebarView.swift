@@ -101,7 +101,9 @@ struct SidebarView: View {
                 .padding(.leading, 34)
                 .contextMenu {
                     Button("重命名") {
-                        store.renameConversation(id: conv.id, title: conv.title + " *")
+                        session.renamingConversationID = conv.id
+                        session.renameConversationTitle = conv.title
+                        session.showRenameConversation = true
                     }
                     Button("删除对话", role: .destructive) {
                         session.removeConversation(id: conv.id, store: store)
@@ -428,6 +430,50 @@ struct HostEditSheet: View {
         }
         .padding(24)
         .frame(width: 480)
+    }
+}
+
+struct RenameConversationSheet: View {
+    @ObservedObject var store: HostStore
+    @ObservedObject var session: SessionController
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var titleFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("重命名对话")
+                .font(.title2.weight(.semibold))
+
+            TextField("对话名称", text: $session.renameConversationTitle)
+                .textFieldStyle(.roundedBorder)
+                .focused($titleFocused)
+                .onSubmit { commit() }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") { commit() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedTitle.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 400)
+        .onAppear { titleFocused = true }
+    }
+
+    private var trimmedTitle: String {
+        session.renameConversationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func commit() {
+        let title = trimmedTitle
+        guard !title.isEmpty, let id = session.renamingConversationID else {
+            dismiss()
+            return
+        }
+        store.renameConversation(id: id, title: title)
+        dismiss()
     }
 }
 

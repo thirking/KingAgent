@@ -53,9 +53,8 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 ## 已知缺口
 
-下面三处看起来能用、实际没有完整实现，改动前先确认是否已被修复：
+下面两处看起来能用、实际没有完整实现，改动前先确认是否已被修复：
 
-- 侧边栏对话的「重命名」是桩：`SidebarView` 里直接写 `title + " *"`，没有输入框；`SessionController.renameActiveConversation` 已定义但无调用点。
 - `AppRoot.showProjectEditor` 声明后从未被读写；`editingProject` 只在 `SidebarView` 里被赋值、没有对应的 `.sheet` 消费。添加项目实际走 `NewConversationSheet` 的「新项目目录」分支。
 - `SidebarView.hostSSHAlive` 自身又要求 `selectedHostID == host.id`，导致未选中主机的状态灯恒为灰色，并非真正的「连接存活」提示。
 
