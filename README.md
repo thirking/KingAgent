@@ -1,0 +1,88 @@
+# KingAgent
+
+Swift 原生 macOS Agent Desktop：通过 SSH 连接远程项目，在图形界面里驱动远程编码 Agent（Claude Code / Grok Build / Codex），并直接切换远程主机上的模型配置。
+
+## 功能
+
+- **SSH 连接管理**：主机列表、密钥认证、ControlMaster 多路复用
+- **Agent 聊天**：托管远程 CLI Agent，展示回复与工具调用
+- **模型切换**：读写远程 `~/.claude/settings.json`、`~/.grok/config.toml`、`~/.codex/config.toml`
+- **远程文件**：目录浏览 + 简易编辑器（读/写）
+- **内置终端**：`ssh -tt` PTY 会话
+
+## 架构
+
+```
+KingAgent (SwiftUI)
+    │
+    ├─ SSHClient ──────────► 系统 ssh + ControlMaster
+    │                           │
+    ├─ AgentBridge ─────────────┼──► claude -p --stream-json
+    │                           ├──► grok --single --output-format streaming-json
+    │                           └──► codex exec
+    ├─ RemoteFS / ModelConfig ──► 远程 python3 读写配置与文件
+    └─ TerminalSession ─────────► ssh -tt + openpty
+```
+
+Agent 运行时参考 [grok-build](https://github.com/xai-org/grok-build) 的 headless / streaming 输出约定，本仓库不内嵌完整 Agent 运行时，而是托管远程已安装的 CLI。
+
+## 环境要求
+
+- macOS 14+
+- Xcode / Swift 6+
+- 本机 `~/.ssh` 可免密登录目标主机（`BatchMode=yes`，请配置好密钥或 ssh-agent）
+- 远程主机已安装目标 Agent CLI（`claude` / `grok` / `codex`）及 `python3`
+
+## 运行
+
+**推荐**（自动使用完整 Xcode 工具链，避免 CommandLineTools 缺少 `SwiftUIMacros` 导致编译失败）：
+
+```bash
+cd KingAgent
+./run
+```
+
+若坚持直接 `swift run`，请先指向 Xcode：
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+swift run
+```
+
+或全局切换一次（需管理员权限）：
+
+```bash
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+或用 Xcode 打开：
+
+```bash
+open Package.swift
+```
+
+## 使用步骤
+
+1. 侧边栏「添加主机」，填写 SSH 目标、远程项目路径、Agent 类型
+2. 选中主机后点击「连接」
+3. **Agent** 页发送任务；Claude 可先「启动多轮流式会话」
+4. **模型** 页选择模型并「应用到远程」
+5. **文件** / **终端** 页做远程开发
+
+## 安全说明
+
+- SSH 使用 `BatchMode=yes`，不会在界面内提示密码；请用密钥认证
+- Claude 远程会话使用 `--dangerously-skip-permissions`，请只连可信主机
+- 模型配置写入会覆盖远程对应字段，保存前可在界面预览当前配置
+
+## 项目结构
+
+```
+Sources/KingAgent/
+  KingAgentApp.swift
+  AppModel.swift
+  Models/          # HostProfile / Chat / FS 模型
+  Services/        # SSH、AgentBridge、RemoteFS、ModelConfig、Terminal
+  Views/           # SwiftUI 界面
+  Support/         # Shell 引用、ANSI 处理
+```

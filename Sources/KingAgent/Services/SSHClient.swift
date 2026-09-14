@@ -1,0 +1,227 @@
+import Foundation
+
+enum SSHError: Error, LocalizedError {
+    case notConnected(String)
+    case commandFailed(exit: Int32, stderr: String)
+    case processFailed(String)
+    case timeout
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected(let target):
+            return "SSH 未连接到 \(target)"
+        case .commandFailed(let exit, let stderr):
+            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "远程命令失败 (exit \(exit))" : trimmed
+        case .processFailed(let message):
+            return message
+        case .timeout:
+            return "SSH 命令超时"
+        }
+    }
+}
+
+/// Wraps system `ssh` with ControlMaster multiplexing so later commands reuse one TCP/auth session.
+actor SSHClient {
+    let profile: HostProfile
+    let controlPath: String
+    private var masterProcess: Process?
+    private(set) var isConnected = false
+    private(set) var shellKind: RemoteShellKind = .unix
+
+    init(profile: HostProfile) {
+        self.profile = profile
+        self.controlPath = NSTemporaryDirectory() + "kingagent-\(profile.id.uuidString.prefix(8)).sock"
+    }
+
+    deinit {
+        if let p = masterProcess, p.isRunning {
+            p.interrupt()
+        }
+        try? FileManager.default.removeItem(atPath: controlPath)
+    }
+
+    private func baseSSHArgs(extra: [String] = []) -> [String] {
+        var args: [String] = [
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=\(controlPath)",
+            "-o", "ControlPersist=300",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-p", "\(profile.port)",
+        ]
+        if !profile.identityFile.isEmpty {
+            args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+        }
+        args += extra
+        return args
+    }
+
+    /// Establish multiplexed master connection and detect remote shell.
+    func connect(timeout: TimeInterval = 20) async throws {
+        if isConnected { return }
+        try await startMaster(timeout: timeout)
+        isConnected = true
+        shellKind = try await detectShellKind()
+    }
+
+    private func startMaster(timeout: TimeInterval) async throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = baseSSHArgs(extra: ["-N", "-f", "-o", "ConnectTimeout=10"])
+        args.append(profile.sshTarget)
+        process.arguments = args
+
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        process.standardOutput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            throw SSHError.processFailed("无法启动 ssh: \(error.localizedDescription)")
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if process.isRunning == false { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        var attempts = 0
+        while !FileManager.default.fileExists(atPath: controlPath) && attempts < 40 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            attempts += 1
+        }
+        if !FileManager.default.fileExists(atPath: controlPath) {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let err = String(data: errData, encoding: .utf8) ?? ""
+            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: err.isEmpty ? "ControlMaster 未建立" : err)
+        }
+    }
+
+    /// Windows OpenSSH often defaults to PowerShell; probe once and adapt wrappers.
+    private func detectShellKind() async throws -> RemoteShellKind {
+        if let out = try? await execRaw("$PSVersionTable.PSVersion.ToString()") {
+            let t = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            // e.g. "5.1.22621..." or "7.4..."
+            if t.range(of: #"^\d+\.\d+"#, options: .regularExpression) != nil {
+                return .powershell
+            }
+        }
+        if let out = try? await execRaw("echo UNIX_OK"), out.contains("UNIX_OK") {
+            return .unix
+        }
+        // Last resort: PowerShell-style env var
+        if let out = try? await execRaw("Write-Output $env:OS"), out.uppercased().contains("WINDOWS") {
+            return .powershell
+        }
+        return .unix
+    }
+
+    /// Run a command through the remote default shell with no extra wrapper (probe helper).
+    private func execRaw(_ remoteCommand: String) async throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = baseSSHArgs()
+        args += ["-o", "ConnectTimeout=10"]
+        args.append(profile.sshTarget)
+        args.append(remoteCommand)
+        process.arguments = args
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        if process.terminationStatus != 0 {
+            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: stderr.isEmpty ? stdout : stderr)
+        }
+        return stdout
+    }
+
+    func disconnect() {
+        if let p = masterProcess, p.isRunning {
+            p.interrupt()
+        }
+        masterProcess = nil
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = baseSSHArgs(extra: ["-O", "exit"]) + [profile.sshTarget]
+        try? process.run()
+        process.waitUntilExit()
+        isConnected = false
+        try? FileManager.default.removeItem(atPath: controlPath)
+    }
+
+    func wrap(_ remoteCommand: String, cwd: String? = nil) -> String {
+        var shellCmd = remoteCommand
+        if let cd = ShellQuoting.cdPrefix(for: cwd ?? "", kind: shellKind) {
+            shellCmd = cd + remoteCommand
+        }
+        return ShellQuoting.wrapLoginShell(shellCmd, kind: shellKind)
+    }
+
+    @discardableResult
+    func run(
+        _ remoteCommand: String,
+        cwd: String? = nil,
+        timeout: TimeInterval? = 60
+    ) async throws -> String {
+        try await connect()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = baseSSHArgs()
+        args += ["-o", "ConnectTimeout=10"]
+        args.append(profile.sshTarget)
+        args.append(wrap(remoteCommand, cwd: cwd))
+        process.arguments = args
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+
+        try process.run()
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        if process.terminationStatus != 0 {
+            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: stderr.isEmpty ? stdout : stderr)
+        }
+        return stdout
+    }
+
+    /// Launch a long-running remote process over the multiplexed connection.
+    func makeExecProcess(
+        _ remoteCommand: String,
+        cwd: String? = nil,
+        forceTTY: Bool = false
+    ) throws -> Process {
+        guard isConnected || FileManager.default.fileExists(atPath: controlPath) else {
+            throw SSHError.notConnected(profile.displayTarget)
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = baseSSHArgs()
+        if forceTTY {
+            args += ["-tt"]
+        }
+        args.append(profile.sshTarget)
+        args.append(wrap(remoteCommand, cwd: cwd))
+        process.arguments = args
+        return process
+    }
+}

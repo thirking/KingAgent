@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:KingAgent}",
+            "name": "Debug KingAgent",
+            "target": "KingAgent",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug KingAgent"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:KingAgent}",
+            "name": "Release KingAgent",
+            "target": "KingAgent",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release KingAgent"
+        }
+    ]
+}

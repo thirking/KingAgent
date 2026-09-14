@@ -1,0 +1,272 @@
+import SwiftUI
+
+struct ChatView: View {
+    @ObservedObject var session: SessionController
+    let host: HostProfile
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(session.chatMessages) { message in
+                            MessageBubble(message: message)
+                                .id(message.id)
+                        }
+                    }
+                    .padding(16)
+                }
+                .onChange(of: session.chatMessages.last?.id) { _, _ in
+                    if let last = session.chatMessages.last {
+                        withAnimation {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            composer
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if host.agentKind == .claude && session.status == .connected && !session.isAgentBusy {
+                HStack {
+                    Button("启动多轮流式会话") {
+                        Task { await session.startPersistentClaude(host: host) }
+                    }
+                    .controlSize(.small)
+                    Text("未启动时，每次发送为单次 stream-json 调用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                TextEditor(text: $session.composerText)
+                    .font(.body)
+                    .frame(minHeight: 64, maxHeight: 140)
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color(nsColor: .textBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.primary.opacity(0.08))
+                    )
+
+                VStack(spacing: 8) {
+                    Button {
+                        Task { await session.sendPrompt(session.composerText, host: host) }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.isAgentBusy || session.status != .connected)
+
+                    if session.isAgentBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .background(.bar)
+    }
+}
+
+@MainActor
+final class ThinkingToggleModel: ObservableObject {
+    @Published var expanded = false
+}
+
+struct ThinkingSection: View {
+    let text: String
+    @ObservedObject private var model = ThinkingToggleModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                model.expanded.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
+                    Text("思考过程")
+                        .font(.caption)
+                }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+
+            if model.expanded {
+                ScrollView {
+                    Text(text)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 200)
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.08))
+                )
+            }
+        }
+    }
+}
+
+struct MessageBubble: View {
+    let message: ChatMessage
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            avatar
+            VStack(alignment: .leading, spacing: 6) {
+                Text(roleTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if !message.thinking.isEmpty {
+                    ThinkingSection(text: message.thinking)
+                }
+
+                if !message.text.isEmpty {
+                    Group {
+                        if message.role == .assistant {
+                            MarkdownBody(source: message.text)
+                        } else {
+                            Text(message.text)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(10)
+                    .background(bubbleBackground)
+                    .foregroundStyle(message.isError ? Color.red : Color.primary)
+                }
+
+                ForEach(message.toolCalls) { tool in
+                    ToolCallCard(tool: tool)
+                }
+            }
+        }
+    }
+
+    private var roleTitle: String {
+        switch message.role {
+        case .user: return "你"
+        case .assistant: return "Agent"
+        case .system: return "系统"
+        case .tool: return "工具"
+        }
+    }
+
+    private var avatar: some View {
+        Image(systemName: iconName)
+            .font(.system(size: 14, weight: .semibold))
+            .frame(width: 28, height: 28)
+            .background(Circle().fill(iconColor.opacity(0.15)))
+            .foregroundStyle(iconColor)
+    }
+
+    private var iconName: String {
+        switch message.role {
+        case .user: return "person.fill"
+        case .assistant: return "sparkles"
+        case .system: return "info.circle"
+        case .tool: return "wrench.and.screwdriver"
+        }
+    }
+
+    private var iconColor: Color {
+        switch message.role {
+        case .user: return .blue
+        case .assistant: return .purple
+        case .system: return .secondary
+        case .tool: return .orange
+        }
+    }
+
+    private var bubbleBackground: Color {
+        switch message.role {
+        case .user: return Color.accentColor.opacity(0.12)
+        case .system: return Color.secondary.opacity(0.08)
+        default: return Color.primary.opacity(0.04)
+        }
+    }
+}
+
+@MainActor
+final class ToolCardModel: ObservableObject {
+    @Published var expanded = false
+}
+
+struct ToolCallCard: View {
+    let tool: ToolCallRecord
+    @ObservedObject private var model = ToolCardModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: tool.isRunning ? "hourglass" : "hammer")
+                    .foregroundStyle(tool.isRunning ? Color.orange : Color.green)
+                Text(tool.name)
+                    .font(.system(.callout, design: .monospaced).weight(.semibold))
+                Spacer()
+                if tool.isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Button(model.expanded ? "收起" : "详情") {
+                    model.expanded.toggle()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+            }
+            if model.expanded {
+                if !tool.input.isEmpty {
+                    Text("输入")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(tool.input)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 120)
+                }
+                if !tool.output.isEmpty {
+                    Text("输出")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(tool.output)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 160)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.orange.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.orange.opacity(0.25))
+        )
+    }
+}
