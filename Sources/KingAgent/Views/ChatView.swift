@@ -458,12 +458,13 @@ struct MessageBubble: View {
                         } else {
                             Text(message.text)
                                 .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(10)
-                    .background(bubbleBackground)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(bubbleBackground))
                     .foregroundStyle(message.isError ? Color.red : Color.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if !message.toolCalls.isEmpty {
@@ -593,9 +594,11 @@ struct AgentTurnBubble: View {
                         }
                     case .text(let text, let isError):
                         MarkdownBody(source: text)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(10)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
                             .foregroundStyle(isError ? Color.red : Color.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     case .tools(let tools):
                         ToolBatchCard(tools: tools)
                     }
@@ -671,7 +674,8 @@ private extension ToolCallRecord {
         case .read: return "doc"
         case .search: return "magnifyingglass"
         case .edit: return "pencil"
-        case .run, .other: return "wrench"
+        case .run: return "terminal"
+        case .other: return "wrench"
         }
     }
 

@@ -11,12 +11,11 @@ struct MarkdownText: View {
         ) {
             Text(attributed)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             Text(markdown)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -47,7 +46,7 @@ struct MarkdownBody: View {
                 .font(headingFont(level))
                 .fontWeight(.semibold)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         case .code(let lang, let code):
             VStack(alignment: .leading, spacing: 4) {
                 if !lang.isEmpty {
@@ -60,9 +59,9 @@ struct MarkdownBody: View {
                         .font(.system(.callout, design: .monospaced))
                         .textSelection(.enabled)
                         .padding(10)
+                        .fixedSize()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.primary.opacity(0.05))
