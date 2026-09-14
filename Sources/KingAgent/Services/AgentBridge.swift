@@ -27,12 +27,16 @@ actor AgentBridge {
 
     func start(
         workdir: String? = nil,
+        resumeSessionID: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
     ) async throws {
         if isRunning { return }
         self.onEvent = onEvent
+        if let resumeSessionID, !resumeSessionID.isEmpty {
+            sessionId = resumeSessionID
+        }
 
-        let remoteCommand = await buildLaunchCommand()
+        let remoteCommand = await buildLaunchCommand(resumeSessionID: resumeSessionID)
         let cwd = resolveWorkdir(workdir)
         let proc = try await ssh.makeExecProcess(remoteCommand, cwd: cwd, forceTTY: false)
         let stdin = Pipe()
@@ -178,11 +182,15 @@ actor AgentBridge {
 
     // MARK: - Command builders
 
-    private func buildLaunchCommand() async -> String {
+    private func buildLaunchCommand(resumeSessionID: String? = nil) async -> String {
         let kind = await ssh.shellKind
         switch profile.agentKind {
         case .claude:
-            let base = "claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
+            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
+            // Session ids are UUIDs — safe to interpolate without extra quoting.
+            if let resumeSessionID, !resumeSessionID.isEmpty {
+                base += " --resume \(resumeSessionID)"
+            }
             // `exec` is a POSIX shell builtin — PowerShell will reject it.
             return kind == .powershell ? base : "exec " + base
         case .grok, .codex:

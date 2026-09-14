@@ -20,6 +20,8 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
 
     /// Lightweight chat persistence (no tools binary payloads beyond text)
     var messages: [StoredChatMessage] = []
+    /// Remote Claude Code session id for `--resume` after process/app restart.
+    var claudeSessionID: String? = nil
 }
 
 struct StoredChatMessage: Codable, Hashable, Sendable {

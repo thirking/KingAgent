@@ -45,6 +45,8 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **Agent 能力不对称：** 只有 claude 有持久多轮流式会话（`--input-format stream-json`），grok / codex / shell 一律走 `runOnce` 单次调用。`AgentBridge.parseAgentEvents` 按 `AgentKind` 分派；解析不出的行由 `handleStdoutLine` 兜底为纯文本。
 
+**Claude 会话续传：** 界面历史来自 `ConversationItem.messages`，远端上下文则依赖 Claude 自己的 session。`AgentBridge` 从流式事件抓 `session_id`，`SessionController` 写回 `ConversationItem.claudeSessionID`；重启进程时 `buildLaunchCommand` 拼 `--resume <id>`。resume 失败（远端 session 已清理）会清空 ID 并降级为新会话——**界面有历史 ≠ 模型有上下文**，两边是独立的。
+
 **聊天区只显示白名单 system 事件。** `SessionController.handle(_:)` 的 `.system` 分支按关键词过滤（API / 重试 / 就绪 / 失败 …），新加的系统提示不含这些词就不会出现在界面上。
 
 **远端 stderr 是脏的。** PowerShell 会混入 `~~~~` 波浪线、`Line |`、PSReadLine 提示符残片，`AgentBridge.handleStderrLine` 先剥 ANSI 再过滤装饰行，`SessionController.compactError` 把多行错误压成前 3 行。加远端命令时预期拿到噪声，不要直接透传。

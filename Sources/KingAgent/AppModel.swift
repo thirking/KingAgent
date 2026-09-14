@@ -568,22 +568,63 @@ final class SessionController: ObservableObject {
         guard host.agentKind == .claude, let bridge else { return }
         let convID = selectedConversationID
         let workdir = remotePath
+        let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
         do {
-            try await bridge.start(workdir: workdir) { [weak self] event in
+            try await bridge.start(workdir: workdir, resumeSessionID: resumeID) { [weak self] event in
                 Task { @MainActor in
                     self?.handle(event, conversationID: convID)
                 }
             }
             bridgeIsStarted = true
         } catch {
-            appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
-            bridgeIsStarted = false
+            // Remote session may have been purged — fall back to a fresh one.
+            if let resumeID, !resumeID.isEmpty, let cid = convID, let store,
+               var conv = store.conversation(id: cid) {
+                conv.claudeSessionID = nil
+                store.updateConversation(conv)
+                do {
+                    try await bridge.start(workdir: workdir, resumeSessionID: nil) { [weak self] event in
+                        Task { @MainActor in
+                            self?.handle(event, conversationID: convID)
+                        }
+                    }
+                    bridgeIsStarted = true
+                    appendSystem("原 Claude 会话无法恢复（可能已清理），已开启新会话")
+                } catch {
+                    appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
+                    bridgeIsStarted = false
+                }
+            } else {
+                appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
+                bridgeIsStarted = false
+            }
+        }
+        if bridgeIsStarted, let cid = convID {
+            await persistClaudeSessionID(conversationID: cid, bridge: bridge)
         }
         saveWorkspaceIfNeeded()
     }
 
+    /// Write the live Claude session id onto the conversation so a later restart can `--resume`.
+    private func persistClaudeSessionID(conversationID: UUID, bridge: AgentBridge?) async {
+        guard let store, let bridge else { return }
+        guard let sid = await bridge.activeSessionId, !sid.isEmpty else { return }
+        guard var conv = store.conversation(id: conversationID), conv.claudeSessionID != sid else {
+            return
+        }
+        conv.claudeSessionID = sid
+        store.updateConversation(conv)
+    }
+
     private func handle(_ event: RemoteAgentEvent, conversationID: UUID?) {
         guard let conversationID else { return }
+        // `system/init` carries session_id — sync it once rather than per stream delta.
+        if case .system = event {
+            let targetBridge = conversationID == activeConversationID
+                ? bridge
+                : workspaces[conversationID]?.bridge
+            Task { await persistClaudeSessionID(conversationID: conversationID, bridge: targetBridge) }
+        }
         if conversationID != activeConversationID {
             applyEventToWorkspace(event, conversationID: conversationID)
             return
