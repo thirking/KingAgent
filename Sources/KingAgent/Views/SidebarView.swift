@@ -7,6 +7,9 @@ struct SidebarView: View {
     @ObservedObject var session: SessionController
     @ObservedObject var root: AppRoot
 
+    @State private var renamingProjectID: UUID?
+    @State private var renameProjectText = ""
+
     var body: some View {
         List(selection: Binding(
             get: { session.selectedConversationID ?? session.selectedProjectID },
@@ -86,6 +89,7 @@ struct SidebarView: View {
         switch row.payload {
         case .host(let host):
             hostLabel(host, isExpanded: row.isExpanded)
+                // Host rows only expand/collapse; never change conversation selection.
                 .selectionDisabled()
         case .project(let project):
             projectLabel(project, isExpanded: row.isExpanded)
@@ -125,16 +129,24 @@ struct SidebarView: View {
     @ViewBuilder
     private func hostLabel(_ host: HostProfile, isExpanded: Bool) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            SidebarDisclosureChevron(isExpanded: isExpanded) {
+            HStack(alignment: .center, spacing: 6) {
+                // Chevron is visual-only; the whole title area toggles expansion.
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 32)
+                Image(systemName: "server.rack")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                Text(host.name)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
                 toggleHost(host.id)
             }
-            Image(systemName: "server.rack")
-                .foregroundStyle(.secondary)
-                .frame(width: 16, height: 16)
-            Text(host.name)
-                .font(.body.weight(.medium))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
             SidebarStatusOrMenu(
                 statusColor: hostStatusColor(host),
                 isHovered: session.hoveredHostID == host.id,
@@ -174,6 +186,7 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func projectLabel(_ project: ProjectItem, isExpanded: Bool) -> some View {
+        let isHovered = session.hoveredProjectID == project.id
         HStack(alignment: .center, spacing: 6) {
             SidebarDisclosureChevron(isExpanded: isExpanded) {
                 toggleProject(project.id)
@@ -181,19 +194,58 @@ struct SidebarView: View {
             Image(systemName: "folder")
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 16, height: 16)
-            Text(project.name)
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            SidebarRowMenu {
-                Button("在此项目新建对话") {
+            if renamingProjectID == project.id {
+                TextField("项目名称", text: $renameProjectText)
+                    .textFieldStyle(.plain)
+                    .font(.callout.weight(.medium))
+                    .onSubmit { commitProjectRename(project.id) }
+                    .onExitCommand { renamingProjectID = nil }
+            } else {
+                Text(project.name)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+
+            if isHovered || renamingProjectID == project.id {
+                Button {
                     session.createConversationInProject(projectID: project.id, store: store)
+                } label: {
+                    Image(systemName: "plus")
+                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
-                Button("删除项目", role: .destructive) {
-                    session.removeProject(id: project.id, store: store)
+                .buttonStyle(.plain)
+                .help("在此项目新建对话")
+
+                SidebarRowMenu {
+                    Button("重命名") {
+                        renamingProjectID = project.id
+                        renameProjectText = project.name
+                    }
+                    Button("删除项目", role: .destructive) {
+                        session.removeProject(id: project.id, store: store)
+                    }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { hovering in
+            if hovering {
+                session.hoveredProjectID = project.id
+            } else if session.hoveredProjectID == project.id {
+                session.hoveredProjectID = nil
+            }
+        }
+    }
+
+    private func commitProjectRename(_ id: UUID) {
+        let name = renameProjectText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            store.renameProject(id: id, name: name)
+        }
+        renamingProjectID = nil
     }
 
     @ViewBuilder
@@ -312,11 +364,13 @@ private struct SidebarRowMenu<Content: View>: View {
             content
         } label: {
             Image(systemName: "ellipsis")
-                .foregroundStyle(.secondary)
+                // AppKit adaptive color — borderless menus ignore SwiftUI secondary in dark mode.
+                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
     }

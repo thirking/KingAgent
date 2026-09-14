@@ -666,6 +666,15 @@ private extension ToolCallRecord {
         }
     }
 
+    var systemImage: String {
+        switch category {
+        case .read: return "doc"
+        case .search: return "magnifyingglass"
+        case .edit: return "pencil"
+        case .run, .other: return "wrench"
+        }
+    }
+
     /// Compact label for the tool list row, e.g. "读取 xx.cs" / "搜索 foo" / "运行命令".
     var listLabel: String {
         let hint = Self.pathHint(from: input)
@@ -751,15 +760,17 @@ struct ToolBatchCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 if runningCount > 0 {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
-                    .font(.caption.weight(.semibold))
+                Image(systemName: "wrench")
+                    .font(.body)
                 Text(summary)
-                    .font(.caption)
+                    .font(.body)
+                Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
+                    .font(.body.weight(.semibold))
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
@@ -793,17 +804,20 @@ private struct ToolListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 if tool.isRunning {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.caption2.weight(.semibold))
+                Image(systemName: tool.systemImage)
+                    .font(.body)
+                    .frame(width: 16)
                 Text(tool.listLabel)
-                    .font(.caption)
+                    .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.body.weight(.semibold))
             }
             .foregroundStyle(.secondary)
             .contentShape(Rectangle())

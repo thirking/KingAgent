@@ -72,6 +72,8 @@ final class SessionController: ObservableObject {
     @Published var activeTab: WorkspaceTab = .agent
     /// Sidebar host row hover (status dot ↔ menu swap)
     @Published var hoveredHostID: UUID?
+    /// Sidebar project row hover (+ and menu)
+    @Published var hoveredProjectID: UUID?
 
     @Published var ssh: SSHClient?
     @Published var bridge: AgentBridge?

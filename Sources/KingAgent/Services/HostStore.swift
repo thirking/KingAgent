@@ -119,6 +119,12 @@ final class HostStore: ObservableObject {
         return project
     }
 
+    func renameProject(id: UUID, name: String) {
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[idx].name = name
+        save()
+    }
+
     func removeProject(id: UUID) {
         guard let project = projects.first(where: { $0.id == id }) else { return }
         projects.removeAll { $0.id == id }
