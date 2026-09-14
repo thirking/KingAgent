@@ -512,6 +512,21 @@ final class SessionController: ObservableObject {
         }
     }
 
+    func stopAgent() async {
+        guard let bridge else {
+            isAgentBusy = false
+            return
+        }
+        await bridge.stop()
+        bridgeIsStarted = false
+        isAgentBusy = false
+        flushStreamBuffer()
+        saveWorkspaceIfNeeded()
+        if let cid = selectedConversationID, let store {
+            persistChatIfNeeded(conversationID: cid, store: store)
+        }
+    }
+
     func startPersistentClaude(host: HostProfile) async {
         guard host.agentKind == .claude, let bridge else { return }
         let convID = selectedConversationID

@@ -6,6 +6,7 @@ struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var isEditable: Bool
     var onSubmit: () -> Void
+    var canSubmit: () -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -74,8 +75,11 @@ struct ComposerEditor: NSViewRepresentable {
             guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
                 return false
             }
-            parent.onSubmit()
-            return true
+            if parent.canSubmit() {
+                parent.onSubmit()
+                return true
+            }
+            return false
         }
     }
 }
@@ -110,6 +114,12 @@ struct ChatView: View {
         }
     }
 
+    private var canSend: Bool {
+        !session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !session.isAgentBusy
+            && session.status == .connected
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .bottom, spacing: 8) {
@@ -118,7 +128,8 @@ struct ChatView: View {
                     isEditable: true,
                     onSubmit: {
                         Task { await session.sendPrompt(session.composerText, host: host) }
-                    }
+                    },
+                    canSubmit: { canSend }
                 )
                 .font(.body)
                 .frame(minHeight: 64, maxHeight: 140)
@@ -131,7 +142,17 @@ struct ChatView: View {
                         .strokeBorder(Color.primary.opacity(0.08))
                 )
 
-                VStack(spacing: 8) {
+                if session.isAgentBusy {
+                    Button {
+                        Task { await session.stopAgent() }
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .help("停止 Agent")
+                } else {
                     Button {
                         Task { await session.sendPrompt(session.composerText, host: host) }
                     } label: {
@@ -139,15 +160,16 @@ struct ChatView: View {
                             .font(.system(size: 28))
                     }
                     .buttonStyle(.plain)
-                    .disabled(session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.isAgentBusy || session.status != .connected)
-
-                    if session.isAgentBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
+                    .disabled(!canSend)
+                    .help("发送（Enter）")
                 }
             }
             .padding(12)
+            Text("Enter 发送 · ⌃Enter 换行")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
         }
         .background(.bar)
     }
