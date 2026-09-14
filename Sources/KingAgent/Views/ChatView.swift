@@ -150,17 +150,28 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(visibleMessages) { message in
-                            MessageBubble(message: message, onPreviewImage: { previewImage = $0 })
-                                .id(message.id)
+                        ForEach(chatRows) { row in
+                            rowView(row)
+                                .id(row.id)
+                        }
+                        if !session.liveThinking.isEmpty {
+                            LiveThinkingView(text: session.liveThinking)
+                                .id("live-thinking")
                         }
                     }
                     .padding(16)
                 }
                 .onChange(of: session.chatMessages.last?.id) { _, _ in
-                    if let last = session.chatMessages.last {
+                    if let last = chatRows.last {
                         withAnimation {
                             proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: session.liveThinking) { _, newValue in
+                    if !newValue.isEmpty {
+                        withAnimation {
+                            proxy.scrollTo("live-thinking", anchor: .bottom)
                         }
                     }
                 }
@@ -178,6 +189,51 @@ struct ChatView: View {
     private var visibleMessages: [ChatMessage] {
         session.chatMessages.filter { message in
             message.role != .system || message.isError
+        }
+    }
+
+    private enum ChatRow: Identifiable {
+        case message(ChatMessage)
+        case agentTurn(id: UUID, messages: [ChatMessage])
+
+        var id: UUID {
+            switch self {
+            case .message(let m): return m.id
+            case .agentTurn(let id, _): return id
+            }
+        }
+    }
+
+    /// Merge consecutive Agent/tool messages into one turn bubble so tools stay in one process.
+    private var chatRows: [ChatRow] {
+        var rows: [ChatRow] = []
+        var turn: [ChatMessage] = []
+
+        func flushTurn() {
+            guard let last = turn.last else { return }
+            rows.append(.agentTurn(id: last.id, messages: turn))
+            turn = []
+        }
+
+        for message in visibleMessages {
+            if message.role == .assistant || message.role == .tool {
+                turn.append(message)
+            } else {
+                flushTurn()
+                rows.append(.message(message))
+            }
+        }
+        flushTurn()
+        return rows
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: ChatRow) -> some View {
+        switch row {
+        case .message(let message):
+            MessageBubble(message: message, onPreviewImage: { previewImage = $0 })
+        case .agentTurn(_, let messages):
+            AgentTurnBubble(messages: messages, onPreviewImage: { previewImage = $0 })
         }
     }
 
@@ -373,48 +429,6 @@ struct ChatView: View {
     }
 }
 
-@MainActor
-final class ThinkingToggleModel: ObservableObject {
-    @Published var expanded = false
-}
-
-struct ThinkingSection: View {
-    let text: String
-    @ObservedObject private var model = ThinkingToggleModel()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                model.expanded.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
-                    Text("思考过程")
-                        .font(.caption)
-                }
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-
-            if model.expanded {
-                ScrollView {
-                    Text(text)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 200)
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.secondary.opacity(0.08))
-                )
-            }
-        }
-    }
-}
-
 struct MessageBubble: View {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
@@ -426,10 +440,6 @@ struct MessageBubble: View {
                 Text(roleTitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-
-                if !message.thinking.isEmpty {
-                    ThinkingSection(text: message.thinking)
-                }
 
                 if !message.images.isEmpty {
                     MessageImageStrip(images: message.images, onPreview: onPreviewImage)
@@ -456,8 +466,8 @@ struct MessageBubble: View {
                     .foregroundStyle(message.isError ? Color.red : Color.primary)
                 }
 
-                ForEach(message.toolCalls) { tool in
-                    ToolCallCard(tool: tool)
+                if !message.toolCalls.isEmpty {
+                    ToolBatchCard(tools: message.toolCalls)
                 }
             }
         }
@@ -507,69 +517,221 @@ struct MessageBubble: View {
     }
 }
 
+/// One Agent turn: consecutive assistant/tool messages rendered in order inside a single bubble.
+struct AgentTurnBubble: View {
+    let messages: [ChatMessage]
+    var onPreviewImage: ((AttachedImage) -> Void)? = nil
+
+    private enum Section: Identifiable {
+        case text(String, isError: Bool)
+        case tools([ToolCallRecord])
+        case images([AttachedImage], placeholder: Int)
+
+        var id: String {
+            switch self {
+            case .text(let text, _): return "text-\(text.hashValue)"
+            case .tools(let tools): return "tools-\(tools.map(\.id.uuidString).joined(separator: ","))"
+            case .images(let images, let placeholder):
+                return "img-\(images.map(\.id.uuidString).joined(separator: ","))-\(placeholder)"
+            }
+        }
+    }
+
+    /// Merge tools across messages; past thinking is ignored so batches stay together.
+    private var sections: [Section] {
+        var out: [Section] = []
+        var pendingTools: [ToolCallRecord] = []
+
+        func flushTools() {
+            if !pendingTools.isEmpty {
+                out.append(.tools(pendingTools))
+                pendingTools = []
+            }
+        }
+
+        for message in messages {
+            if !message.images.isEmpty || message.imagePlaceholderCount > 0 {
+                flushTools()
+                out.append(.images(message.images, placeholder: message.imagePlaceholderCount))
+            }
+            if !message.text.isEmpty {
+                flushTools()
+                out.append(.text(message.text, isError: message.isError))
+            }
+            if !message.toolCalls.isEmpty {
+                pendingTools.append(contentsOf: message.toolCalls)
+            }
+        }
+        flushTools()
+        return out
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.purple.opacity(0.15)))
+                .foregroundStyle(Color.purple)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Agent")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ForEach(sections) { section in
+                    switch section {
+                    case .images(let images, let placeholder):
+                        if !images.isEmpty {
+                            MessageImageStrip(images: images, onPreview: onPreviewImage)
+                        } else if placeholder > 0 {
+                            Label("\(placeholder) 张图片（未随会话持久化）", systemImage: "photo")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+                        }
+                    case .text(let text, let isError):
+                        MarkdownBody(source: text)
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
+                            .foregroundStyle(isError ? Color.red : Color.primary)
+                    case .tools(let tools):
+                        ToolBatchCard(tools: tools)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live thinking stream only — collapses away once tools/text take over.
+struct LiveThinkingView: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.purple.opacity(0.15)))
+                .foregroundStyle(Color.purple)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("思考中")
+                        .font(.caption)
+                }
+                .foregroundStyle(.tertiary)
+
+                Text(text)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
 @MainActor
 final class ToolCardModel: ObservableObject {
     @Published var expanded = false
 }
 
-struct ToolCallCard: View {
-    let tool: ToolCallRecord
+struct ToolBatchCard: View {
+    let tools: [ToolCallRecord]
     @ObservedObject private var model = ToolCardModel()
+
+    private var runningCount: Int {
+        tools.filter(\.isRunning).count
+    }
+
+    private var summary: String {
+        let count = tools.count
+        guard count > 0 else { return "工具调用" }
+        if count == 1, let tool = tools.first {
+            return tool.isRunning ? "正在调用 \(tool.name)" : "调用工具 \(tool.name)"
+        }
+        if runningCount > 0 {
+            return "已运行 \(count) 个工具 · 运行中 \(runningCount)"
+        }
+        return "已运行 \(count) 个工具"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Image(systemName: tool.isRunning ? "hourglass" : "hammer")
-                    .foregroundStyle(tool.isRunning ? Color.orange : Color.green)
-                Text(tool.name)
-                    .font(.system(.callout, design: .monospaced).weight(.semibold))
-                Spacer()
-                if tool.isRunning {
+            HStack(spacing: 4) {
+                if runningCount > 0 {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                Button(model.expanded ? "收起" : "详情") {
-                    model.expanded.toggle()
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
+                Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
+                    .font(.caption.weight(.semibold))
+                Text(summary)
+                    .font(.caption)
             }
+            .foregroundStyle(.tertiary)
+            .contentShape(Rectangle())
+            .onTapGesture { model.expanded.toggle() }
+
             if model.expanded {
-                if !tool.input.isEmpty {
-                    Text("输入")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(tool.input)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(tools) { tool in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(tool.name)
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                tool.detailBody
+                            }
+                        }
                     }
-                    .frame(maxHeight: 120)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !tool.output.isEmpty {
-                    Text("输出")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(tool.output)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 160)
-                }
+                .frame(maxHeight: 200)
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.06))
+                )
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.orange.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.orange.opacity(0.25))
-        )
+    }
+}
+
+private extension ToolCallRecord {
+    @ViewBuilder
+    var detailBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !input.isEmpty {
+                Text("输入")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    Text(input)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 120)
+            }
+            if !output.isEmpty {
+                Text("输出")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ScrollView {
+                    Text(output)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 160)
+            }
+        }
     }
 }
 

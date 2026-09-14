@@ -24,14 +24,22 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var claudeSessionID: String? = nil
 }
 
+struct StoredToolCall: Codable, Hashable, Sendable {
+    var name: String = ""
+    var input: String = ""
+    var output: String = ""
+}
+
 struct StoredChatMessage: Codable, Hashable, Sendable {
     var role: ChatRole
     var text: String
     var thinking: String = ""
     var isError: Bool = false
+    /// Legacy single-tool fields; kept so old tree.json still decodes.
     var toolName: String = ""
     var toolInput: String = ""
     var toolOutput: String = ""
+    var toolCalls: [StoredToolCall] = []
     /// Image count only — raw bytes are intentionally not written to tree.json.
     var imageCount: Int = 0
 
@@ -41,6 +49,9 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.thinking = message.thinking
         self.isError = message.isError
         self.imageCount = message.images.count + message.imagePlaceholderCount
+        self.toolCalls = message.toolCalls.map {
+            StoredToolCall(name: $0.name, input: $0.input, output: $0.output)
+        }
         if let tool = message.toolCalls.first {
             self.toolName = tool.name
             self.toolInput = tool.input
@@ -51,7 +62,11 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     func asChatMessage() -> ChatMessage {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
         msg.imagePlaceholderCount = imageCount
-        if !toolName.isEmpty {
+        if !toolCalls.isEmpty {
+            msg.toolCalls = toolCalls.map {
+                ToolCallRecord(name: $0.name, input: $0.input, output: $0.output, isRunning: false)
+            }
+        } else if !toolName.isEmpty {
             msg.toolCalls = [
                 ToolCallRecord(name: toolName, input: toolInput, output: toolOutput, isRunning: false),
             ]

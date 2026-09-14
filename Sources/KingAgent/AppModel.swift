@@ -81,6 +81,8 @@ final class SessionController: ObservableObject {
     @Published var composerText: String = ""
     @Published var composerImages: [AttachedImage] = []
     @Published var isAgentBusy = false
+    /// Only the in-flight thinking stream; past thinking stays on messages but is not shown.
+    @Published var liveThinking: String = ""
 
     @Published var remotePath: String = "~"
     @Published var files: [RemoteFileEntry] = []
@@ -347,6 +349,7 @@ final class SessionController: ObservableObject {
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
         thinkingEffort = s.thinkingEffort
+        liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
     }
 
     private func saveWorkspaceIfNeeded() {
@@ -589,6 +592,7 @@ final class SessionController: ObservableObject {
             store.renameConversation(id: cid, title: String(titleSource.prefix(24)))
         }
         isAgentBusy = true
+        liveThinking = ""
         streamBuffer = ChatMessage(role: .assistant, text: "")
 
         let convID = selectedConversationID
@@ -639,11 +643,13 @@ final class SessionController: ObservableObject {
     func stopAgent() async {
         guard let bridge else {
             isAgentBusy = false
+            liveThinking = ""
             return
         }
         await bridge.stop()
         bridgeIsStarted = false
         isAgentBusy = false
+        liveThinking = ""
         flushStreamBuffer()
         saveWorkspaceIfNeeded()
         if let cid = selectedConversationID, let store {
@@ -740,58 +746,24 @@ final class SessionController: ObservableObject {
             if snap.streamBuffer == nil { snap.streamBuffer = ChatMessage(role: .assistant, text: "") }
             if !(snap.streamBuffer?.thinking.isEmpty ?? true) { snap.streamBuffer?.thinking += "\n\n" }
             snap.streamBuffer?.thinking += think
-            if let buf = snap.streamBuffer {
-                if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
-                    snap.chatMessages[snap.chatMessages.count - 1] = buf
-                } else {
-                    snap.chatMessages.append(buf)
-                }
-            }
         case .textDelta(let d):
             applyEventToWorkspace(.assistantText(d), conversationID: conversationID)
             return
         case .toolStart(let name, let input):
-            if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
-                if let last = snap.chatMessages.last, last.id == buf.id {
-                    snap.chatMessages[snap.chatMessages.count - 1] = buf
-                } else {
-                    snap.chatMessages.append(buf)
-                }
-            }
-            snap.streamBuffer = nil
-            var msg = ChatMessage(role: .tool, text: "调用工具 \(name)")
-            msg.toolCalls = [ToolCallRecord(name: name, input: input, output: "", isRunning: true)]
-            snap.chatMessages.append(msg)
+            Self.beginToolCall(name: name, input: input, streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
         case .toolEnd(_, _, let output):
-            if let idx = snap.chatMessages.lastIndex(where: { !$0.toolCalls.isEmpty }) {
-                var msg = snap.chatMessages[idx]
-                if !msg.toolCalls.isEmpty {
-                    msg.toolCalls[msg.toolCalls.count - 1].output = String(output.prefix(4000))
-                    msg.toolCalls[msg.toolCalls.count - 1].isRunning = false
-                    snap.chatMessages[idx] = msg
-                }
-            }
+            Self.applyToolEnd(output: output, to: &snap.chatMessages)
         case .system(let s):
             if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") {
                 snap.chatMessages.append(ChatMessage(role: .system, text: s, isError: s.contains("error") || s.contains("Error") || s.contains("失败")))
             }
         case .error(let e):
-            if let buf = snap.streamBuffer, !buf.text.isEmpty {
-                snap.chatMessages.append(buf)
-            }
-            snap.streamBuffer = nil
+            Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
             snap.isAgentBusy = false
         case .done:
-            if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
-                if let last = snap.chatMessages.last, last.id == buf.id {
-                    snap.chatMessages[snap.chatMessages.count - 1] = buf
-                } else {
-                    snap.chatMessages.append(buf)
-                }
-            }
-            snap.streamBuffer = nil
+            Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
             snap.isAgentBusy = false
         }
         workspaces[conversationID] = snap
@@ -815,6 +787,7 @@ final class SessionController: ObservableObject {
         case .assistantText(let text):
             if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
             streamBuffer?.text += text
+            liveThinking = ""
             if let buf = streamBuffer {
                 if let last = chatMessages.last, last.role == .assistant, last.id == buf.id {
                     chatMessages[chatMessages.count - 1] = buf
@@ -826,31 +799,16 @@ final class SessionController: ObservableObject {
             if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
             if !(streamBuffer?.thinking.isEmpty ?? true) { streamBuffer?.thinking += "\n\n" }
             streamBuffer?.thinking += think
-            if let buf = streamBuffer {
-                if let last = chatMessages.last, last.role == .assistant, last.id == buf.id {
-                    chatMessages[chatMessages.count - 1] = buf
-                } else {
-                    chatMessages.append(buf)
-                }
-            }
+            liveThinking = streamBuffer?.thinking ?? ""
         case .textDelta(let d):
             applyEventToLive(.assistantText(d))
         case .toolStart(let name, let input):
-            flushStreamBuffer()
-            var msg = ChatMessage(role: .tool, text: "调用工具 \(name)")
-            msg.toolCalls = [ToolCallRecord(name: name, input: input, output: "", isRunning: true)]
-            chatMessages.append(msg)
-        case .toolEnd(let name, _, let output):
-            if let idx = chatMessages.lastIndex(where: { !$0.toolCalls.isEmpty }) {
-                var msg = chatMessages[idx]
-                if !msg.toolCalls.isEmpty {
-                    msg.toolCalls[msg.toolCalls.count - 1].output = String(output.prefix(4000))
-                    msg.toolCalls[msg.toolCalls.count - 1].isRunning = false
-                    chatMessages[idx] = msg
-                }
-            } else {
-                var msg = ChatMessage(role: .tool, text: "工具结果 \(name)")
-                msg.toolCalls = [ToolCallRecord(name: name, input: "", output: String(output.prefix(4000)), isRunning: false)]
+            Self.beginToolCall(name: name, input: input, streamBuffer: &streamBuffer, messages: &chatMessages)
+            liveThinking = ""
+        case .toolEnd(_, _, let output):
+            if !Self.applyToolEnd(output: output, to: &chatMessages) {
+                var msg = ChatMessage(role: .assistant, text: "")
+                msg.toolCalls = [ToolCallRecord(name: "tool", input: "", output: String(output.prefix(4000)), isRunning: false)]
                 chatMessages.append(msg)
             }
         case .system(let s):
@@ -859,23 +817,103 @@ final class SessionController: ObservableObject {
             }
         case .error(let e):
             flushStreamBuffer()
+            liveThinking = ""
             appendSystem(Self.compactError(e), isError: true)
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
+            liveThinking = ""
             isAgentBusy = false
         }
     }
 
     private func flushStreamBuffer() {
-        if let buf = streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
-            if let last = chatMessages.last, last.id == buf.id {
-                chatMessages[chatMessages.count - 1] = buf
-            } else {
-                chatMessages.append(buf)
-            }
+        Self.publishStreamBuffer(streamBuffer: &streamBuffer, messages: &chatMessages)
+    }
+
+    /// Attach a tool call to the current Agent message so tools stay inside the Agent turn.
+    private static func attachToolStart(name: String, input: String, to messages: inout [ChatMessage]) {
+        let record = ToolCallRecord(name: name, input: input, output: "", isRunning: true)
+        if let last = messages.last, last.role == .assistant {
+            messages[messages.count - 1].toolCalls.append(record)
+        } else {
+            var msg = ChatMessage(role: .assistant, text: "")
+            msg.toolCalls = [record]
+            messages.append(msg)
         }
+    }
+
+    /// Visible text becomes its own Agent bubble; thinking-only buffers are folded into the previous Agent message.
+    private static func publishStreamBuffer(streamBuffer: inout ChatMessage?, messages: inout [ChatMessage]) {
+        guard let buf = streamBuffer else { return }
         streamBuffer = nil
+        if !buf.text.isEmpty {
+            if let last = messages.last, last.id == buf.id {
+                messages[messages.count - 1] = buf
+            } else {
+                messages.append(buf)
+            }
+            return
+        }
+        guard !buf.thinking.isEmpty,
+              let lastIdx = messages.indices.last,
+              messages[lastIdx].role == .assistant else { return }
+        if messages[lastIdx].thinking.isEmpty {
+            messages[lastIdx].thinking = buf.thinking
+        } else {
+            messages[lastIdx].thinking += "\n\n" + buf.thinking
+        }
+    }
+
+    /// Tool calls attach to the Agent turn; thinking alone never opens a new bubble.
+    private static func beginToolCall(
+        name: String,
+        input: String,
+        streamBuffer: inout ChatMessage?,
+        messages: inout [ChatMessage]
+    ) {
+        if let buf = streamBuffer, !buf.text.isEmpty {
+            if let last = messages.last, last.id == buf.id {
+                messages[messages.count - 1] = buf
+            } else {
+                messages.append(buf)
+            }
+            streamBuffer = nil
+            attachToolStart(name: name, input: input, to: &messages)
+            return
+        }
+        let pendingThinking = streamBuffer?.thinking ?? ""
+        streamBuffer = nil
+        attachToolStart(name: name, input: input, to: &messages)
+        guard !pendingThinking.isEmpty,
+              let lastIdx = messages.indices.last,
+              messages[lastIdx].role == .assistant else { return }
+        if messages[lastIdx].thinking.isEmpty {
+            messages[lastIdx].thinking = pendingThinking
+        } else {
+            messages[lastIdx].thinking += "\n\n" + pendingThinking
+        }
+    }
+
+    /// Fill the most recent unfinished tool on an Agent message. Returns whether a match was found.
+    @discardableResult
+    private static func applyToolEnd(output: String, to messages: inout [ChatMessage]) -> Bool {
+        let capped = String(output.prefix(4000))
+        guard let idx = messages.lastIndex(where: { $0.role == .assistant && !$0.toolCalls.isEmpty }) else {
+            return false
+        }
+        var msg = messages[idx]
+        if let runIdx = msg.toolCalls.lastIndex(where: \.isRunning) {
+            msg.toolCalls[runIdx].output = capped
+            msg.toolCalls[runIdx].isRunning = false
+        } else if let lastIdx = msg.toolCalls.indices.last {
+            msg.toolCalls[lastIdx].output = capped
+            msg.toolCalls[lastIdx].isRunning = false
+        } else {
+            return false
+        }
+        messages[idx] = msg
+        return true
     }
 
     // MARK: - Files
