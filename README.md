@@ -28,7 +28,7 @@ Agent 运行时参考 [grok-build](https://github.com/xai-org/grok-build) 的 he
 
 ## 环境要求
 
-- macOS 14+
+- macOS 15+
 - Xcode / Swift 6+
 - 本机 `~/.ssh` 可免密登录目标主机（`BatchMode=yes`，请配置好密钥或 ssh-agent）
 - 远程主机已安装目标 Agent CLI（`claude` / `grok` / `codex`）及 `python3`

@@ -44,31 +44,19 @@ struct ContentView: View {
         .onAppear {
             session.bind(store: store)
         }
-        .toolbar {
-            ToolbarItem(placement: .status) {
-                statusChip
-            }
-        }
     }
 
     @ViewBuilder
     private var detail: some View {
         VStack(spacing: 0) {
             if let host = selectedHost, let conv = selectedConversation {
-                HostHeaderView(session: session, host: host, conversation: conv)
-                Divider()
-                Picker("", selection: Binding(
-                    get: { session.activeTab },
-                    set: { session.activeTab = $0 }
-                )) {
-                    ForEach(WorkspaceTab.allCases) { tab in
-                        Label(tab.rawValue, systemImage: tab.systemImage)
-                            .tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .padding(12)
+                HeaderView(
+                    title: conv.title,
+                    subtitle: "\(host.name) · \(host.displayTarget)",
+                    session: session,
+                    host: host,
+                    conversation: conv
+                )
 
                 Group {
                     switch session.activeTab {
@@ -91,31 +79,15 @@ struct ContentView: View {
                 )
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var statusChip: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 8, height: 8)
-            Text(session.status.label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var statusColor: Color {
-        switch session.status {
-        case .connected: return .green
-        case .connecting: return .yellow
-        case .failed: return .red
-        case .idle: return Color.secondary.opacity(0.5)
-        }
     }
 }
 
-struct HostHeaderView: View {
+struct HeaderView: View {
+    let title: String
+    let subtitle: String
+
     @ObservedObject var session: SessionController
     let host: HostProfile
     let conversation: ConversationItem
@@ -123,32 +95,96 @@ struct HostHeaderView: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(conversation.title)
+                Text(title)
                     .font(.headline)
                     .lineLimit(1)
-                Text("\(host.name) · \(host.displayTarget)")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
+
+            Spacer(minLength: 12)
+
+            Picker("", selection: Binding(
+                get: { session.activeTab },
+                set: { session.activeTab = $0 }
+            )) {
+                ForEach(WorkspaceTab.allCases) { tab in
+                    Label(tab.rawValue, systemImage: tab.systemImage)
+                        .tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+
+            ConnectionControls(
+                session: session,
+                host: host,
+                conversation: conversation
+            )
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 56)
+    }
+}
+
+/// 标题栏右侧：状态点 + 连接/断开
+struct ConnectionControls: View {
+    @ObservedObject var session: SessionController
+    let host: HostProfile
+    let conversation: ConversationItem
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 8, height: 8)
+
             switch session.status {
             case .connected:
-                Button("断开") {
-                    Task { await session.disconnectCurrentHost() }
+                Button {
+                    Task {
+                        await session.disconnectCurrentHost()
+                    }
+                } label: {
+                    Text("断开")
                 }
+
             case .connecting:
                 ProgressView()
                     .controlSize(.small)
+
             default:
-                Button("连接") {
+                Button {
                     session.rememberAgent(host.agentKind)
-                    session.selectConversation(id: conversation.id, store: AppRoot.shared.store)
+                    session.selectConversation(
+                        id: conversation.id,
+                        store: AppRoot.shared.store
+                    )
+                } label: {
+                    Text("连接")
                 }
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, 8)
+    }
+
+    private var statusDotColor: Color {
+        switch session.status {
+        case .connected:
+            return .green
+        case .connecting:
+            return .yellow
+        case .failed:
+            return .red
+        case .idle:
+            return Color.secondary.opacity(0.5)
+        }
     }
 }
