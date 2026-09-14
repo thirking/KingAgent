@@ -1,4 +1,84 @@
+import AppKit
 import SwiftUI
+
+/// Text editor that maps Return to send and Control-Return to newline.
+struct ComposerEditor: NSViewRepresentable {
+    @Binding var text: String
+    var isEditable: Bool
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        let textView = scrollView.documentView as! NSTextView
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.drawsBackground = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.minSize = NSSize(width: 0, height: 64)
+        // No height cap here: capping maxSize freezes the document height, so the
+        // clip view stops scrolling and the caret goes off-screen past ~5 lines.
+        // The visible cap comes from the SwiftUI .frame(maxHeight: 140) below.
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        let textView = scrollView.documentView as! NSTextView
+        context.coordinator.parent = self
+        if textView.string != text {
+            let selected = textView.selectedRange()
+            textView.string = text
+            let length = (textView.string as NSString).length
+            textView.setSelectedRange(NSRange(location: min(selected.location, length), length: 0))
+        }
+        textView.isEditable = isEditable
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposerEditor
+
+        init(_ parent: ComposerEditor) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            parent.text = textView.string
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            // ⌃Return / ⌃J arrive here as insertLineBreak:, whose default action inserts
+            // U+2028. That renders as a line break in the editor but is invisible to the
+            // Markdown renderer and to the agent, which only splits on U+000A.
+            if commandSelector == #selector(NSResponder.insertLineBreak(_:)) {
+                textView.insertText("\n", replacementRange: textView.selectedRange())
+                return true
+            }
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
+                return false
+            }
+            parent.onSubmit()
+            return true
+        }
+    }
+}
 
 struct ChatView: View {
     @ObservedObject var session: SessionController
@@ -33,19 +113,23 @@ struct ChatView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .bottom, spacing: 8) {
-                TextEditor(text: $session.composerText)
-                    .font(.body)
-                    .frame(minHeight: 64, maxHeight: 140)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color(nsColor: .textBackgroundColor))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.primary.opacity(0.08))
-                    )
+                ComposerEditor(
+                    text: $session.composerText,
+                    isEditable: true,
+                    onSubmit: {
+                        Task { await session.sendPrompt(session.composerText, host: host) }
+                    }
+                )
+                .font(.body)
+                .frame(minHeight: 64, maxHeight: 140)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.primary.opacity(0.08))
+                )
 
                 VStack(spacing: 8) {
                     Button {
