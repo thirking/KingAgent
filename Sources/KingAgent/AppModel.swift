@@ -59,6 +59,7 @@ struct ConversationWorkspace {
     var modelError: String? = nil
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
+    var thinkingEffort: ThinkingEffort = .high
 }
 
 @MainActor
@@ -90,6 +91,7 @@ final class SessionController: ObservableObject {
     @Published var selectedModel: String = ""
     @Published var modelStatus: String = ""
     @Published var modelError: String?
+    @Published var thinkingEffort: ThinkingEffort = .high
 
     @Published var terminal: TerminalSession?
 
@@ -296,7 +298,8 @@ final class SessionController: ObservableObject {
             modelStatus: modelStatus,
             modelError: modelError,
             agentKind: agentKind,
-            streamBuffer: streamBuffer
+            streamBuffer: streamBuffer,
+            thinkingEffort: thinkingEffort
         )
     }
 
@@ -339,6 +342,7 @@ final class SessionController: ObservableObject {
         modelError = s.modelError
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
+        thinkingEffort = s.thinkingEffort
     }
 
     private func saveWorkspaceIfNeeded() {

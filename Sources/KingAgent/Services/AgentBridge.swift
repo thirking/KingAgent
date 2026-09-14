@@ -220,6 +220,13 @@ actor AgentBridge {
     private func handleStdoutLine(_ line: String) async {
         let events = Self.parseAgentEvents(line, kind: profile.agentKind)
         if events.isEmpty {
+            // grok streaming-json uses typed events; unparsed JSON is protocol noise, not UI text.
+            if profile.agentKind == .grok {
+                if !line.hasPrefix("{") && !line.hasPrefix("[") {
+                    onEvent?(.assistantText(line))
+                }
+                return
+            }
             if line.hasPrefix("{") || line.hasPrefix("[") {
                 onEvent?(.system(String(line.prefix(240))))
             } else {
@@ -362,6 +369,7 @@ actor AgentBridge {
     }
 
     private static func parseGrok(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {
+        // ACP multi-turn path: method: session/update
         if let method = obj["method"] as? String, method.contains("session/update") {
             if let params = obj["params"] as? [String: Any],
                let update = params["update"] as? [String: Any] {
@@ -377,9 +385,42 @@ actor AgentBridge {
             }
             return .system(raw)
         }
+
+        // Headless streaming-json: one typed event per line.
+        let type = obj["type"] as? String ?? ""
+        switch type {
+        case "text":
+            if let data = obj["data"] as? String { return .assistantText(data) }
+            return nil
+        case "tool_call":
+            let name = (obj["title"] as? String) ?? (obj["toolName"] as? String) ?? "tool"
+            let input = obj["rawInput"].map { stringifyAny($0) } ?? ""
+            return .toolStart(name: name, input: input)
+        case "tool_call_update":
+            guard let status = obj["status"] as? String, status == "completed" else { return nil }
+            let output = obj["rawOutput"].map { stringifyAny($0) } ?? ""
+            return .toolEnd(name: "tool", input: "", output: output)
+        case "available_commands", "usage", "end", "reasoning", "thinking":
+            return nil
+        case "":
+            break
+        default:
+            return nil
+        }
+
         if let text = obj["text"] as? String { return .assistantText(text) }
         if let message = obj["message"] as? String { return .assistantText(message) }
         return .system(raw)
+    }
+
+    private static func stringifyAny(_ value: Any) -> String {
+        if let dict = value as? [String: Any] { return stringify(dict) }
+        if let s = value as? String { return s }
+        if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .prettyPrinted]),
+           let s = String(data: data, encoding: .utf8) {
+            return s
+        }
+        return "\(value)"
     }
 
     private static func parseGeneric(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {

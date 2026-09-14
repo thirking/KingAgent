@@ -7,6 +7,24 @@ enum ChatRole: String, Codable, Sendable {
     case tool
 }
 
+enum ThinkingEffort: String, CaseIterable, Identifiable, Codable, Sendable {
+    case off
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "关闭"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+}
+
 struct ToolCallRecord: Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String

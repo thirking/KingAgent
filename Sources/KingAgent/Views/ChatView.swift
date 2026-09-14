@@ -128,57 +128,135 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
-                ComposerEditor(
-                    text: $session.composerText,
-                    isEditable: true,
-                    onSubmit: {
-                        Task { await session.sendPrompt(session.composerText, host: host) }
-                    },
-                    canSubmit: { canSend }
-                )
-                .font(.body)
-                .frame(minHeight: 64, maxHeight: 140)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.primary.opacity(0.08))
-                )
+        VStack(spacing: 0) {
+            ComposerEditor(
+                text: $session.composerText,
+                isEditable: true,
+                onSubmit: {
+                    Task { await session.sendPrompt(session.composerText, host: host) }
+                },
+                canSubmit: { canSend }
+            )
+            .font(.body)
+            .frame(minHeight: 56, maxHeight: 120)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
 
-                if session.isAgentBusy {
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+
+                if host.agentKind != .shell {
+                    modelMenu
+                }
+                thinkingMenu
+                sendButton
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.1))
+        )
+        .padding(12)
+        .background(.bar)
+    }
+
+    private var modelLabel: String {
+        let name = session.selectedModel.isEmpty
+            ? (session.modelSnapshot?.currentModel ?? "")
+            : session.selectedModel
+        return name.isEmpty ? "模型" : name
+    }
+
+    private var modelMenu: some View {
+        let models = session.modelSnapshot?.availableModels ?? []
+        let current = session.selectedModel.isEmpty
+            ? (session.modelSnapshot?.currentModel ?? "")
+            : session.selectedModel
+        return Menu {
+            if models.isEmpty {
+                Text("连接后可选模型")
+            } else {
+                ForEach(models, id: \.self) { m in
                     Button {
-                        Task { await session.stopAgent() }
+                        session.selectedModel = m
+                        Task { await session.applyRemoteModel() }
                     } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.red)
+                        if m == current {
+                            Label(m, systemImage: "checkmark")
+                        } else {
+                            Text(m)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("停止 Agent")
-                } else {
-                    Button {
-                        Task { await session.sendPrompt(session.composerText, host: host) }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 28))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .help("发送（Enter）")
                 }
             }
-            .padding(12)
-            Text("Enter 发送 · ⌃Enter 换行")
-                .font(.caption2)
+        } label: {
+            Text(modelLabel)
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 160, alignment: .trailing)
         }
-        .background(.bar)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("切换模型")
+    }
+
+    private var thinkingMenu: some View {
+        Menu {
+            ForEach(ThinkingEffort.allCases) { effort in
+                Button {
+                    session.thinkingEffort = effort
+                } label: {
+                    if effort == session.thinkingEffort {
+                        Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(effort.displayName)
+                    }
+                }
+            }
+        } label: {
+            Text(session.thinkingEffort.displayName)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("思考强度")
+    }
+
+    private var sendButton: some View {
+        Group {
+            if session.isAgentBusy {
+                Button {
+                    Task { await session.stopAgent() }
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+                .help("停止 Agent")
+            } else {
+                Button {
+                    Task { await session.sendPrompt(session.composerText, host: host) }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 24))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help("发送（Enter）")
+            }
+        }
     }
 }
 
