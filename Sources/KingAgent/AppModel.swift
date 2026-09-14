@@ -168,6 +168,38 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// Project row selection: highlight project, clear active conversation workspace.
+    func selectProject(id: UUID, store: HostStore) {
+        self.store = store
+        if let oldID = activeConversationID {
+            persistChatIfNeeded(conversationID: oldID, store: store)
+            workspaces[oldID] = captureWorkspace()
+            activeConversationID = nil
+        }
+        selectedConversationID = nil
+        selectedProjectID = id
+        if let project = store.project(id: id) {
+            selectedHostID = project.hostID
+            store.expandedHostIDs.insert(project.hostID)
+            store.expandedProjectIDs.insert(project.id)
+        }
+        applyWorkspace(nil)
+    }
+
+    /// Create a new conversation under a project without opening the sheet.
+    func createConversationInProject(projectID: UUID, store: HostStore) {
+        self.store = store
+        guard let project = store.project(id: projectID),
+              let host = store.host(id: project.hostID) else { return }
+        let conv = store.createConversation(
+            hostID: project.hostID,
+            projectID: project.id,
+            agentKind: host.agentKind,
+            title: "新对话"
+        )
+        selectConversation(id: conv.id, store: store)
+    }
+
     func openNewConversationSheet(hostID: UUID?) {
         newConversationHostID = hostID ?? selectedHostID
         newConversationUseExistingProject = true

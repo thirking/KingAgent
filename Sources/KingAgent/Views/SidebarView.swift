@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
-/// Rows are flattened so List selection works only on conversation rows.
+/// Rows are flattened; conversation and project rows are selectable.
 struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
@@ -9,9 +9,17 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: Binding(
-            get: { session.selectedConversationID },
+            get: { session.selectedConversationID ?? session.selectedProjectID },
             set: { newValue in
-                session.selectConversation(id: newValue, store: store)
+                guard let newValue else {
+                    session.selectedConversationID = nil
+                    return
+                }
+                if store.conversation(id: newValue) != nil {
+                    session.selectConversation(id: newValue, store: store)
+                } else if store.project(id: newValue) != nil {
+                    session.selectProject(id: newValue, store: store)
+                }
             }
         )) {
             ForEach(visibleRows) { row in
@@ -81,8 +89,8 @@ struct SidebarView: View {
                 .selectionDisabled()
         case .project(let project):
             projectLabel(project, isExpanded: row.isExpanded)
+                .tag(project.id)
                 .padding(.leading, 12)
-                .selectionDisabled()
         case .conversation(let conv):
             conversationRow(conv)
                 .tag(conv.id)
@@ -105,12 +113,7 @@ struct SidebarView: View {
             .selectionDisabled()
         case .emptyProjectAction(let project):
             Button("新建对话") {
-                session.newConversationHostID = project.hostID
-                session.newConversationUseExistingProject = true
-                session.newConversationSelectedProjectID = project.id
-                session.newConversationProjectName = project.name
-                session.newConversationProjectPath = project.remotePath
-                session.showNewConversation = true
+                session.createConversationInProject(projectID: project.id, store: store)
             }
             .buttonStyle(.borderless)
             .padding(.leading, 34)
@@ -128,17 +131,10 @@ struct SidebarView: View {
             Image(systemName: "server.rack")
                 .foregroundStyle(.secondary)
                 .frame(width: 16, height: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(host.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(host.displayTarget)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(host.name)
+                .font(.body.weight(.medium))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
             SidebarStatusOrMenu(
                 statusColor: hostStatusColor(host),
                 isHovered: session.hoveredHostID == host.id,
@@ -185,25 +181,13 @@ struct SidebarView: View {
             Image(systemName: "folder")
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 16, height: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(project.name)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                Text(project.remotePath)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(project.name)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
             SidebarRowMenu {
                 Button("在此项目新建对话") {
-                    session.newConversationHostID = project.hostID
-                    session.newConversationUseExistingProject = true
-                    session.newConversationSelectedProjectID = project.id
-                    session.newConversationProjectName = project.name
-                    session.newConversationProjectPath = project.remotePath
-                    session.showNewConversation = true
+                    session.createConversationInProject(projectID: project.id, store: store)
                 }
                 Button("删除项目", role: .destructive) {
                     session.removeProject(id: project.id, store: store)
@@ -215,19 +199,13 @@ struct SidebarView: View {
     @ViewBuilder
     private func conversationRow(_ conv: ConversationItem) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            Image(systemName: "bubble.left")
+            Image(systemName: conv.agentKind.systemImage)
                 .foregroundStyle(session.selectedConversationID == conv.id ? Color.accentColor : .secondary)
                 .frame(width: 16, height: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(conv.title)
-                    .font(.callout)
-                    .lineLimit(1)
-                Text(conv.agentKind.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(conv.title)
+                .font(.callout)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())

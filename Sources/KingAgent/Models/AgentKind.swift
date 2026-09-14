@@ -17,6 +17,15 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var systemImage: String {
+        switch self {
+        case .claude: return "sparkles"
+        case .grok: return "bolt.fill"
+        case .codex: return "curlybraces"
+        case .shell: return "terminal"
+        }
+    }
+
     var remoteBinary: String {
         switch self {
         case .claude: return "claude"

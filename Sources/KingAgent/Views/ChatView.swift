@@ -642,24 +642,111 @@ final class ToolCardModel: ObservableObject {
     @Published var expanded = false
 }
 
+private enum ToolCategory {
+    case read
+    case search
+    case edit
+    case run
+    case other
+}
+
+private extension ToolCallRecord {
+    var category: ToolCategory {
+        switch name.lowercased() {
+        case "read", "view", "ls":
+            return .read
+        case "glob", "grep", "search", "websearch":
+            return .search
+        case "edit", "write", "multiedit", "notebookedit", "apply_patch", "patch":
+            return .edit
+        case "bash", "shell", "execute", "run", "terminal", "powershell":
+            return .run
+        default:
+            return .other
+        }
+    }
+
+    /// Compact label for the tool list row, e.g. "读取 xx.cs" / "搜索 foo" / "运行命令".
+    var listLabel: String {
+        let hint = Self.pathHint(from: input)
+        switch category {
+        case .read:
+            return hint.map { "读取 \($0)" } ?? "读取"
+        case .search:
+            return hint.map { "搜索 \($0)" } ?? "搜索"
+        case .edit:
+            return hint.map { "编辑 \($0)" } ?? "编辑"
+        case .run:
+            return hint.map { "运行 \($0)" } ?? "运行命令"
+        case .other:
+            return hint.map { "\(name) \($0)" } ?? name
+        }
+    }
+
+    private static func pathHint(from input: String) -> String? {
+        guard !input.isEmpty else { return nil }
+        let keys = ["file_path", "filePath", "path", "notebook_path", "command", "cmd", "pattern", "query", "glob"]
+        for key in keys {
+            if let value = firstJSONStringValue(in: input, key: key) {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if trimmed.count > 48 {
+                    return "…" + String(trimmed.suffix(47))
+                }
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func firstJSONStringValue(in text: String, key: String) -> String? {
+        // Input is pretty-printed JSON from the bridge; pull "key" : "value" without a full parse.
+        let pattern = "\"\(key)\"\\s*:\\s*\"([^\"]+)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges >= 2,
+              let valueRange = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[valueRange])
+    }
+}
+
 struct ToolBatchCard: View {
     let tools: [ToolCallRecord]
     @ObservedObject private var model = ToolCardModel()
+    @State private var expandedToolIDs: Set<UUID> = []
 
     private var runningCount: Int {
         tools.filter(\.isRunning).count
     }
 
     private var summary: String {
-        let count = tools.count
-        guard count > 0 else { return "工具调用" }
-        if count == 1, let tool = tools.first {
-            return tool.isRunning ? "正在调用 \(tool.name)" : "调用工具 \(tool.name)"
+        guard !tools.isEmpty else { return "工具调用" }
+        var read = 0
+        var search = 0
+        var edit = 0
+        var run = 0
+        var other = 0
+        for tool in tools {
+            switch tool.category {
+            case .read: read += 1
+            case .search: search += 1
+            case .edit: edit += 1
+            case .run: run += 1
+            case .other: other += 1
+            }
         }
+        var parts: [String] = []
+        if read > 0 { parts.append("读取 \(read) 文件") }
+        if search > 0 { parts.append("搜索 \(search) 次") }
+        if edit > 0 { parts.append("编辑 \(edit) 文件") }
+        if run > 0 { parts.append("运行 \(run) 命令") }
+        if other > 0 { parts.append("其他 \(other)") }
+        var text = parts.joined(separator: "，")
         if runningCount > 0 {
-            return "已运行 \(count) 个工具 · 运行中 \(runningCount)"
+            text += " · 运行中 \(runningCount)"
         }
-        return "已运行 \(count) 个工具"
+        return text
     }
 
     var body: some View {
@@ -679,27 +766,55 @@ struct ToolBatchCard: View {
             .onTapGesture { model.expanded.toggle() }
 
             if model.expanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(tools) { tool in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(tool.name)
-                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                tool.detailBody
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(tools) { tool in
+                        ToolListRow(
+                            tool: tool,
+                            isExpanded: expandedToolIDs.contains(tool.id)
+                        ) {
+                            if expandedToolIDs.contains(tool.id) {
+                                expandedToolIDs.remove(tool.id)
+                            } else {
+                                expandedToolIDs.insert(tool.id)
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 200)
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.secondary.opacity(0.06))
-                )
+                .padding(.leading, 10)
             }
         }
+    }
+}
+
+private struct ToolListRow: View {
+    let tool: ToolCallRecord
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                if tool.isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                Text(tool.listLabel)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onToggle)
+
+            if isExpanded {
+                tool.detailBody
+                    .padding(.leading, 12)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
