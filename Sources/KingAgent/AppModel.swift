@@ -364,7 +364,6 @@ final class SessionController: ObservableObject {
             }
             if status != .connected {
                 status = .connected
-                appendSystem("已连接 \(host.displayTarget) · agent=\(host.agentKind.displayName)")
             }
             if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
                 remotePath = expanded
@@ -402,7 +401,6 @@ final class SessionController: ObservableObject {
             remoteFS = RemoteFS(ssh: client, profile: host)
             terminal = TerminalSession(profile: host, controlPath: client.controlPath)
             status = .connected
-            appendSystem("已连接 \(host.displayTarget) · agent=\(host.agentKind.displayName)")
             if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
                 remotePath = expanded
             }
@@ -443,7 +441,6 @@ final class SessionController: ObservableObject {
             terminal = nil
             bridgeIsStarted = false
             status = .idle
-            appendSystem("已断开 \(hid)")
             saveWorkspaceIfNeeded()
         }
     }
@@ -485,7 +482,6 @@ final class SessionController: ObservableObject {
                 if bridgeIsStarted, alive2 {
                     do {
                         try await bridge.send(trimmed)
-                        appendSystem("已发送，等待模型响应…")
                     } catch {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
@@ -538,7 +534,6 @@ final class SessionController: ObservableObject {
                 }
             }
             bridgeIsStarted = true
-            appendSystem("Claude 流式会话已启动（目录: \(workdir)）")
         } catch {
             appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
             bridgeIsStarted = false
@@ -608,8 +603,8 @@ final class SessionController: ObservableObject {
                 }
             }
         case .system(let s):
-            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") || s.contains("就绪") {
-                snap.chatMessages.append(ChatMessage(role: .system, text: s))
+            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") {
+                snap.chatMessages.append(ChatMessage(role: .system, text: s, isError: s.contains("error") || s.contains("Error") || s.contains("失败")))
             }
         case .error(let e):
             if let buf = snap.streamBuffer, !buf.text.isEmpty {
@@ -690,8 +685,8 @@ final class SessionController: ObservableObject {
                 chatMessages.append(msg)
             }
         case .system(let s):
-            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") || s.contains("就绪") {
-                appendSystem(s)
+            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") {
+                appendSystem(s, isError: s.contains("error") || s.contains("Error") || s.contains("失败"))
             }
         case .error(let e):
             flushStreamBuffer()
