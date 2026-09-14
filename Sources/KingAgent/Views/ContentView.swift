@@ -7,6 +7,8 @@ final class AppRoot: ObservableObject {
     let session = SessionController()
     @Published var showHostEditor = false
     @Published var editingHost: HostProfile?
+    @Published var showProjectEditor = false
+    @Published var editingProject: ProjectItem?
 }
 
 struct ContentView: View {
@@ -18,10 +20,14 @@ struct ContentView: View {
         store.hosts.first { $0.id == session.selectedHostID }
     }
 
+    private var selectedConversation: ConversationItem? {
+        session.selectedConversationID.flatMap { store.conversation(id: $0) }
+    }
+
     var body: some View {
         NavigationSplitView {
-            HostListView(store: store, session: session, root: root)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
+            SidebarView(store: store, session: session, root: root)
+                .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 360)
         } detail: {
             detail
         }
@@ -29,9 +35,14 @@ struct ContentView: View {
             if let host = root.editingHost {
                 HostEditSheet(host: host) { updated in
                     store.upsert(updated)
-                    session.hostProfileUpdated(updated)
                 }
             }
+        }
+        .sheet(isPresented: $session.showNewConversation) {
+            NewConversationSheet(store: store, session: session)
+        }
+        .onAppear {
+            session.bind(store: store)
         }
         .toolbar {
             ToolbarItem(placement: .status) {
@@ -43,8 +54,8 @@ struct ContentView: View {
     @ViewBuilder
     private var detail: some View {
         VStack(spacing: 0) {
-            if let host = selectedHost {
-                HostHeaderView(session: session, host: host)
+            if let host = selectedHost, let conv = selectedConversation {
+                HostHeaderView(session: session, host: host, conversation: conv)
                 Divider()
                 Picker("", selection: Binding(
                     get: { session.activeTab },
@@ -74,9 +85,9 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView(
-                    "选择或添加主机",
-                    systemImage: "server.rack",
-                    description: Text("通过 SSH 连接远程项目，在桌面上驱动远程编码 Agent。")
+                    "选择一个对话",
+                    systemImage: "bubble.left.and.bubble.right",
+                    description: Text("左侧选择主机下的项目对话，或新建对话")
                 )
             }
         }
@@ -107,13 +118,15 @@ struct ContentView: View {
 struct HostHeaderView: View {
     @ObservedObject var session: SessionController
     let host: HostProfile
+    let conversation: ConversationItem
 
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(host.name)
+                Text(conversation.title)
                     .font(.headline)
-                Text("\(host.displayTarget)  ·  \(host.remotePath)")
+                    .lineLimit(1)
+                Text("\(host.name) · \(host.displayTarget)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -121,7 +134,7 @@ struct HostHeaderView: View {
             switch session.status {
             case .connected:
                 Button("断开") {
-                    Task { await session.disconnect() }
+                    Task { await session.disconnectCurrentHost() }
                 }
             case .connecting:
                 ProgressView()
@@ -129,7 +142,7 @@ struct HostHeaderView: View {
             default:
                 Button("连接") {
                     session.rememberAgent(host.agentKind)
-                    Task { await session.connect(host: host) }
+                    session.selectConversation(id: conversation.id, store: AppRoot.shared.store)
                 }
                 .keyboardShortcut(.defaultAction)
             }

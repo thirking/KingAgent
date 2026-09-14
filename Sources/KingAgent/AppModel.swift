@@ -35,9 +35,10 @@ enum ConnectionStatus: Equatable {
     }
 }
 
-/// Per-host workspace kept across sidebar switches so tabs/hosts don't drop live state.
-struct HostWorkspaceSnapshot {
-    var ssh: SSHClient? = nil
+/// Per-conversation workspace kept across sidebar switches.
+struct ConversationWorkspace {
+    var hostID: UUID
+    var projectID: UUID
     var bridge: AgentBridge? = nil
     var remoteFS: RemoteFS? = nil
     var terminal: TerminalSession? = nil
@@ -56,13 +57,15 @@ struct HostWorkspaceSnapshot {
     var selectedModel: String = ""
     var modelStatus: String = ""
     var modelError: String? = nil
-    var lastHostAgent: AgentKind? = nil
+    var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
 }
 
 @MainActor
 final class SessionController: ObservableObject {
     @Published var selectedHostID: UUID?
+    @Published var selectedProjectID: UUID?
+    @Published var selectedConversationID: UUID?
     @Published var status: ConnectionStatus = .idle
     @Published var activeTab: WorkspaceTab = .agent
 
@@ -88,80 +91,187 @@ final class SessionController: ObservableObject {
 
     @Published var terminal: TerminalSession?
 
+    // Sheets
+    @Published var showNewConversation = false
+    @Published var newConversationHostID: UUID?
+    @Published var newConversationProjectPath: String = ""
+    @Published var newConversationProjectName: String = ""
+    @Published var newConversationUseExistingProject = true
+    @Published var newConversationSelectedProjectID: UUID?
+
     private var streamBuffer: ChatMessage?
     private var bridgeIsStarted = false
-    private var lastHostAgent: AgentKind?
-    private var workspaces: [UUID: HostWorkspaceSnapshot] = [:]
-    private var connectingHostID: UUID?
-    /// Host whose workspace is currently loaded (differs from selection during List updates).
-    private var activeWorkspaceHostID: UUID?
+    private var agentKind: AgentKind = .claude
+    private var workspaces: [UUID: ConversationWorkspace] = [:]
+    private var hostSSH: [UUID: SSHClient] = [:]
+    private var connectingHostIDs: Set<UUID> = []
+    private var activeConversationID: UUID?
+    private weak var store: HostStore?
 
-    // MARK: - Host selection
+    // MARK: - Conversation selection
 
-    /// Switch active host. Preserves each host's connection + UI state.
-    func selectHost(_ host: HostProfile?) {
-        let newID = host?.id
-        selectedHostID = newID
-
-        if activeWorkspaceHostID == newID {
-            if let host { lastHostAgent = host.agentKind }
-            return
-        }
-
-        if let oldID = activeWorkspaceHostID {
-            workspaces[oldID] = captureSnapshot()
-        }
-        activeWorkspaceHostID = newID
-
-        guard let host else {
-            applySnapshot(nil)
-            return
-        }
-
-        lastHostAgent = host.agentKind
-        if let snap = workspaces[host.id] {
-            applySnapshot(snap)
-            if snap.status == .connected, snap.ssh != nil {
-                return
-            }
-            if snap.status != .connecting {
-                Task { await connect(host: host) }
-            }
-        } else {
-            applySnapshot(HostWorkspaceSnapshot(lastHostAgent: host.agentKind, remotePathDefault: host.remotePath))
-            Task { await connect(host: host) }
-        }
+    func bind(store: HostStore) {
+        self.store = store
     }
 
-    /// Called when a host profile is edited in place.
-    func hostProfileUpdated(_ host: HostProfile) {
-        lastHostAgent = host.agentKind
-        if var snap = selectedHostID.flatMap({ workspaces[$0] }) {
-            snap.lastHostAgent = host.agentKind
-            if let id = selectedHostID { workspaces[id] = snap }
+    func selectConversation(id: UUID?, store: HostStore) {
+        self.store = store
+        if activeConversationID == id {
+            return
         }
-    }
+        if let oldID = activeConversationID {
+            persistChatIfNeeded(conversationID: oldID, store: store)
+            workspaces[oldID] = captureWorkspace()
+        }
+        activeConversationID = id
 
-    func removeHostWorkspace(id: UUID) {
-        let snap = workspaces.removeValue(forKey: id)
-        if selectedHostID == id {
+        guard let id,
+              let conv = store.conversation(id: id),
+              let host = store.host(id: conv.hostID),
+              let project = store.project(id: conv.projectID) else {
+            selectedConversationID = id
             selectedHostID = nil
-            activeWorkspaceHostID = nil
-            applySnapshot(nil)
+            selectedProjectID = nil
+            applyWorkspace(nil)
+            return
         }
-        if activeWorkspaceHostID == id {
-            activeWorkspaceHostID = nil
+
+        selectedConversationID = id
+        selectedHostID = host.id
+        selectedProjectID = project.id
+        agentKind = conv.agentKind
+
+        if var snap = workspaces[id] {
+            snap.agentKind = conv.agentKind
+            if snap.remotePath.isEmpty || snap.remotePath == "~" {
+                snap.remotePath = project.remotePath
+            }
+            applyWorkspace(snap)
+            Task { await ensureConnected(host: host, conversationID: id, projectPath: project.remotePath, store: store) }
+        } else {
+            var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
+            fresh.agentKind = conv.agentKind
+            fresh.remotePath = project.remotePath
+            fresh.chatMessages = conv.messages.map { $0.asChatMessage() }
+            applyWorkspace(fresh)
+            Task { await ensureConnected(host: host, conversationID: id, projectPath: project.remotePath, store: store) }
         }
+    }
+
+    func openNewConversationSheet(hostID: UUID?) {
+        newConversationHostID = hostID ?? selectedHostID
+        newConversationUseExistingProject = true
+        if let hostID, let first = store?.projects(hostID: hostID).first {
+            newConversationSelectedProjectID = first.id
+            newConversationProjectName = first.name
+            newConversationProjectPath = first.remotePath
+        } else {
+            newConversationSelectedProjectID = nil
+            newConversationProjectName = ""
+            newConversationProjectPath = ""
+        }
+        showNewConversation = true
+    }
+
+    func createConversation(store: HostStore) {
+        self.store = store
+        guard let hostID = newConversationHostID,
+              let host = store.host(id: hostID) else { return }
+
+        let project: ProjectItem
+        if newConversationUseExistingProject,
+           let pid = newConversationSelectedProjectID,
+           let existing = store.project(id: pid) {
+            project = existing
+        } else {
+            let path = newConversationProjectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { return }
+            let name = newConversationProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackName = (path as NSString).lastPathComponent
+            project = store.upsertProject(
+                ProjectItem(
+                    hostID: hostID,
+                    name: name.isEmpty ? (fallbackName.isEmpty ? path : fallbackName) : name,
+                    remotePath: path
+                )
+            )
+        }
+
+        let conv = store.createConversation(
+            hostID: hostID,
+            projectID: project.id,
+            agentKind: host.agentKind,
+            title: "新对话"
+        )
+        showNewConversation = false
+        selectConversation(id: conv.id, store: store)
+    }
+
+    func renameActiveConversation(_ title: String, store: HostStore) {
+        guard let id = selectedConversationID else { return }
+        store.renameConversation(id: id, title: title)
+    }
+
+    func removeConversation(id: UUID, store: HostStore) {
+        let snap = workspaces.removeValue(forKey: id)
+        store.removeConversation(id: id)
         Task {
             await snap?.bridge?.stop()
-            await snap?.ssh?.disconnect()
             snap?.terminal?.stop()
+        }
+        if activeConversationID == id {
+            activeConversationID = nil
+            selectedConversationID = nil
+            applyWorkspace(nil)
         }
     }
 
-    private func captureSnapshot() -> HostWorkspaceSnapshot {
-        HostWorkspaceSnapshot(
-            ssh: ssh,
+    func removeProject(id: UUID, store: HostStore) {
+        let convIDs = store.conversations(projectID: id).map(\.id)
+        for cid in convIDs {
+            let snap = workspaces.removeValue(forKey: cid)
+            Task {
+                await snap?.bridge?.stop()
+                snap?.terminal?.stop()
+            }
+            if activeConversationID == cid {
+                activeConversationID = nil
+                selectedConversationID = nil
+                applyWorkspace(nil)
+            }
+        }
+        store.removeProject(id: id)
+    }
+
+    func removeHost(id: UUID, store: HostStore) {
+        let convIDs = store.conversations.filter { $0.hostID == id }.map(\.id)
+        for cid in convIDs {
+            let snap = workspaces.removeValue(forKey: cid)
+            Task {
+                await snap?.bridge?.stop()
+                snap?.terminal?.stop()
+            }
+        }
+        Task {
+            await hostSSH[id]?.disconnect()
+            hostSSH[id] = nil
+        }
+        store.removeHost(id: id)
+        if selectedHostID == id {
+            activeConversationID = nil
+            selectedConversationID = nil
+            selectedHostID = nil
+            selectedProjectID = nil
+            applyWorkspace(nil)
+        }
+    }
+
+    // MARK: - Workspace snapshot
+
+    private func captureWorkspace() -> ConversationWorkspace {
+        ConversationWorkspace(
+            hostID: selectedHostID ?? UUID(),
+            projectID: selectedProjectID ?? UUID(),
             bridge: bridge,
             remoteFS: remoteFS,
             terminal: terminal,
@@ -180,14 +290,19 @@ final class SessionController: ObservableObject {
             selectedModel: selectedModel,
             modelStatus: modelStatus,
             modelError: modelError,
-            lastHostAgent: lastHostAgent,
+            agentKind: agentKind,
             streamBuffer: streamBuffer
         )
     }
 
-    private func applySnapshot(_ snap: HostWorkspaceSnapshot?) {
-        let s = snap ?? HostWorkspaceSnapshot()
-        ssh = s.ssh
+    private func applyWorkspace(_ snap: ConversationWorkspace?) {
+        let s = snap ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
+        // SSH is shared per host — only refresh reference, don't tear down.
+        if let hid = selectedHostID {
+            ssh = hostSSH[hid]
+        } else {
+            ssh = nil
+        }
         bridge = s.bridge
         remoteFS = s.remoteFS
         terminal = s.terminal
@@ -206,85 +321,130 @@ final class SessionController: ObservableObject {
         selectedModel = s.selectedModel
         modelStatus = s.modelStatus
         modelError = s.modelError
-        lastHostAgent = s.lastHostAgent
+        agentKind = s.agentKind
         streamBuffer = s.streamBuffer
     }
 
-    // MARK: - Connect
+    private func saveWorkspaceIfNeeded() {
+        guard let id = activeConversationID else { return }
+        workspaces[id] = captureWorkspace()
+    }
 
-    func connect(host: HostProfile) async {
-        guard selectedHostID == host.id else { return }
-        if connectingHostID == host.id { return }
+    private func persistChatIfNeeded(conversationID: UUID, store: HostStore) {
+        let messages: [ChatMessage]
+        if conversationID == activeConversationID {
+            messages = chatMessages
+        } else {
+            messages = workspaces[conversationID]?.chatMessages ?? []
+        }
+        guard var conv = store.conversation(id: conversationID) else { return }
+        // Only store non-empty user/assistant/system/tool content
+        conv.messages = messages
+            .filter { !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty }
+            .map { StoredChatMessage(from: $0) }
+        if let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
+            let title = String(firstUser.text.prefix(24))
+            if conv.title == "新对话" || conv.title.isEmpty {
+                conv.title = title
+            }
+        }
+        store.updateConversation(conv)
+    }
 
-        // Already connected on this host
-        if status == .connected, ssh != nil {
+    // MARK: - Connect (shared SSH per host)
+
+    private func ensureConnected(host: HostProfile, conversationID: UUID, projectPath: String, store: HostStore) async {
+        if let client = hostSSH[host.id] {
+            ssh = client
+            if remoteFS == nil {
+                remoteFS = RemoteFS(ssh: client, profile: host)
+            }
+            if terminal == nil {
+                terminal = TerminalSession(profile: host, controlPath: client.controlPath)
+            }
+            if status != .connected {
+                status = .connected
+                appendSystem("已连接 \(host.displayTarget) · agent=\(host.agentKind.displayName)")
+            }
+            if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
+                remotePath = expanded
+            }
+            if bridge == nil {
+                bridge = AgentBridge(ssh: client, profile: host)
+            }
+            await refreshFiles()
+            await refreshModel()
+            if host.agentKind == .claude, !bridgeIsStarted {
+                await startPersistentClaude(host: host)
+            }
+            saveWorkspaceIfNeeded()
+            if conversationID == activeConversationID {
+                persistChatIfNeeded(conversationID: conversationID, store: store)
+            }
             return
         }
 
-        connectingHostID = host.id
+        if connectingHostIDs.contains(host.id) { return }
+        connectingHostIDs.insert(host.id)
         status = .connecting
-        lastHostAgent = host.agentKind
+        agentKind = host.agentKind
         let client = SSHClient(profile: host)
         do {
             try await client.connect()
-            guard selectedHostID == host.id else {
-                await client.disconnect()
-                connectingHostID = nil
+            hostSSH[host.id] = client
+            guard activeConversationID == conversationID else {
+                // still cache SSH for later
+                connectingHostIDs.remove(host.id)
                 return
             }
             ssh = client
             bridge = AgentBridge(ssh: client, profile: host)
             remoteFS = RemoteFS(ssh: client, profile: host)
-            // Ensure terminal tracks this connection's control socket.
-            if let existing = terminal, existing.isRunning {
-                // keep live PTY
-            } else {
-                terminal = TerminalSession(profile: host, controlPath: client.controlPath)
-            }
+            terminal = TerminalSession(profile: host, controlPath: client.controlPath)
             status = .connected
             appendSystem("已连接 \(host.displayTarget) · agent=\(host.agentKind.displayName)")
-
-            if let fs = remoteFS, let expanded = try? await fs.expandPath(host.remotePath) {
+            if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
                 remotePath = expanded
             }
             await refreshFiles()
             await refreshModel()
-
-            // Default to multi-turn stream for Claude — no extra button.
             if host.agentKind == .claude {
                 await startPersistentClaude(host: host)
             }
         } catch {
-            guard selectedHostID == host.id else {
-                connectingHostID = nil
+            guard activeConversationID == conversationID else {
+                connectingHostIDs.remove(host.id)
                 return
             }
             status = .failed(error.localizedDescription)
             appendSystem("连接失败: \(error.localizedDescription)", isError: true)
         }
-        if selectedHostID == host.id {
-            connectingHostID = nil
-            if let id = selectedHostID {
-                workspaces[id] = captureSnapshot()
-            }
-        }
+        connectingHostIDs.remove(host.id)
+        saveWorkspaceIfNeeded()
     }
 
-    func disconnect() async {
-        let oldBridge = bridge
-        let oldSSH = ssh
-        await oldBridge?.stop()
-        await oldSSH?.disconnect()
-        terminal?.stop()
-        terminal = nil
-        ssh = nil
-        bridge = nil
-        remoteFS = nil
-        bridgeIsStarted = false
-        status = .idle
-        appendSystem("已断开连接")
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
+    func disconnectCurrentHost() async {
+        guard let hid = selectedHostID else { return }
+        // Stop agent bridges on this host's workspaces
+        for (cid, var snap) in workspaces where snap.hostID == hid {
+            await snap.bridge?.stop()
+            snap.terminal?.stop()
+            snap.bridge = nil
+            snap.bridgeIsStarted = false
+            snap.terminal = nil
+            snap.status = .idle
+            workspaces[cid] = snap
+        }
+        await hostSSH[hid]?.disconnect()
+        hostSSH[hid] = nil
+        if selectedHostID == hid {
+            bridge = nil
+            remoteFS = nil
+            terminal = nil
+            bridgeIsStarted = false
+            status = .idle
+            appendSystem("已断开 \(hid)")
+            saveWorkspaceIfNeeded()
         }
     }
 
@@ -299,20 +459,24 @@ final class SessionController: ObservableObject {
         guard !trimmed.isEmpty, let bridge else { return }
         composerText = ""
         chatMessages.append(ChatMessage(role: .user, text: trimmed))
+        // auto title
+        if let cid = selectedConversationID, let store,
+           let conv = store.conversation(id: cid), conv.title == "新对话" {
+            store.renameConversation(id: cid, title: String(trimmed.prefix(24)))
+        }
         isAgentBusy = true
         streamBuffer = ChatMessage(role: .assistant, text: "")
 
-        let hostID = host.id
+        let convID = selectedConversationID
         let onEvent: @Sendable (RemoteAgentEvent) -> Void = { [weak self] event in
             Task { @MainActor in
-                self?.handle(event, hostID: hostID)
+                self?.handle(event, conversationID: convID)
             }
         }
 
         do {
             switch host.agentKind {
             case .claude:
-                // Always prefer multi-turn stream; auto-restart if the process died.
                 let alive = await bridge.processAlive
                 if !bridgeIsStarted || !alive {
                     await startPersistentClaude(host: host)
@@ -325,16 +489,16 @@ final class SessionController: ObservableObject {
                     } catch {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
-                        try await bridge.runOnce(prompt: trimmed, onEvent: onEvent)
+                        try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
                         isAgentBusy = false
                     }
                 } else {
                     appendSystem("流式会话不可用，使用单次调用", isError: true)
-                    try await bridge.runOnce(prompt: trimmed, onEvent: onEvent)
+                    try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
                     isAgentBusy = false
                 }
             case .grok, .codex, .shell:
-                try await bridge.runOnce(prompt: trimmed, onEvent: onEvent)
+                try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
                 isAgentBusy = false
             }
         } catch {
@@ -342,47 +506,49 @@ final class SessionController: ObservableObject {
             isAgentBusy = false
             flushStreamBuffer()
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
+        saveWorkspaceIfNeeded()
+        if let cid = selectedConversationID, let store {
+            persistChatIfNeeded(conversationID: cid, store: store)
         }
     }
 
     func startPersistentClaude(host: HostProfile) async {
         guard host.agentKind == .claude, let bridge else { return }
-        let hostID = host.id
+        let convID = selectedConversationID
+        let workdir = remotePath
         do {
-            try await bridge.start { [weak self] event in
+            try await bridge.start(workdir: workdir) { [weak self] event in
                 Task { @MainActor in
-                    self?.handle(event, hostID: hostID)
+                    self?.handle(event, conversationID: convID)
                 }
             }
             bridgeIsStarted = true
-            appendSystem("Claude 流式会话已启动（支持多轮）")
+            appendSystem("Claude 流式会话已启动（目录: \(workdir)）")
         } catch {
             appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
             bridgeIsStarted = false
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
-        }
+        saveWorkspaceIfNeeded()
     }
 
-    private func handle(_ event: RemoteAgentEvent, hostID: UUID) {
-        // Events from a host that is no longer on screen go into that host's stored workspace.
-        if hostID != activeWorkspaceHostID {
-            applyEventToWorkspace(event, hostID: hostID)
+    private func handle(_ event: RemoteAgentEvent, conversationID: UUID?) {
+        guard let conversationID else { return }
+        if conversationID != activeConversationID {
+            applyEventToWorkspace(event, conversationID: conversationID)
             return
         }
         applyEventToLive(event)
+        saveWorkspaceIfNeeded()
+        if let store {
+            persistChatIfNeeded(conversationID: conversationID, store: store)
+        }
     }
 
-    private func applyEventToWorkspace(_ event: RemoteAgentEvent, hostID: UUID) {
-        var snap = workspaces[hostID] ?? HostWorkspaceSnapshot()
+    private func applyEventToWorkspace(_ event: RemoteAgentEvent, conversationID: UUID) {
+        var snap = workspaces[conversationID] ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
         switch event {
         case .assistantText(let text):
-            if snap.streamBuffer == nil {
-                snap.streamBuffer = ChatMessage(role: .assistant, text: "")
-            }
+            if snap.streamBuffer == nil { snap.streamBuffer = ChatMessage(role: .assistant, text: "") }
             snap.streamBuffer?.text += text
             if let buf = snap.streamBuffer {
                 if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
@@ -392,12 +558,8 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            if snap.streamBuffer == nil {
-                snap.streamBuffer = ChatMessage(role: .assistant, text: "")
-            }
-            if !(snap.streamBuffer?.thinking.isEmpty ?? true) {
-                snap.streamBuffer?.thinking += "\n\n"
-            }
+            if snap.streamBuffer == nil { snap.streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if !(snap.streamBuffer?.thinking.isEmpty ?? true) { snap.streamBuffer?.thinking += "\n\n" }
             snap.streamBuffer?.thinking += think
             if let buf = snap.streamBuffer {
                 if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
@@ -407,7 +569,7 @@ final class SessionController: ObservableObject {
                 }
             }
         case .textDelta(let d):
-            applyEventToWorkspace(.assistantText(d), hostID: hostID)
+            applyEventToWorkspace(.assistantText(d), conversationID: conversationID)
             return
         case .toolStart(let name, let input):
             if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
@@ -439,7 +601,8 @@ final class SessionController: ObservableObject {
                 snap.chatMessages.append(buf)
             }
             snap.streamBuffer = nil
-            snap.chatMessages.append(ChatMessage(role: .system, text: e, isError: true))
+            let compact = Self.compactError(e)
+            snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
             snap.isAgentBusy = false
         case .done:
             if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
@@ -452,15 +615,26 @@ final class SessionController: ObservableObject {
             snap.streamBuffer = nil
             snap.isAgentBusy = false
         }
-        workspaces[hostID] = snap
+        workspaces[conversationID] = snap
+        if let store {
+            persistChatIfNeeded(conversationID: conversationID, store: store)
+        }
+    }
+
+    private static func compactError(_ e: String) -> String {
+        let compact = e
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("~~~~") && $0 != "Line |" }
+            .prefix(3)
+            .joined(separator: " · ")
+        return compact.isEmpty ? e : compact
     }
 
     private func applyEventToLive(_ event: RemoteAgentEvent) {
         switch event {
         case .assistantText(let text):
-            if streamBuffer == nil {
-                streamBuffer = ChatMessage(role: .assistant, text: "")
-            }
+            if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
             streamBuffer?.text += text
             if let buf = streamBuffer {
                 if let last = chatMessages.last, last.role == .assistant, last.id == buf.id {
@@ -470,12 +644,8 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            if streamBuffer == nil {
-                streamBuffer = ChatMessage(role: .assistant, text: "")
-            }
-            if !(streamBuffer?.thinking.isEmpty ?? true) {
-                streamBuffer?.thinking += "\n\n"
-            }
+            if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if !(streamBuffer?.thinking.isEmpty ?? true) { streamBuffer?.thinking += "\n\n" }
             streamBuffer?.thinking += think
             if let buf = streamBuffer {
                 if let last = chatMessages.last, last.role == .assistant, last.id == buf.id {
@@ -505,17 +675,12 @@ final class SessionController: ObservableObject {
                 chatMessages.append(msg)
             }
         case .system(let s):
-            if s.contains("API")
-                || s.contains("重试")
-                || s.contains("error")
-                || s.contains("Error")
-                || s.contains("失败")
-                || s.contains("就绪") {
+            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") || s.contains("就绪") {
                 appendSystem(s)
             }
         case .error(let e):
             flushStreamBuffer()
-            appendSystem(e, isError: true)
+            appendSystem(Self.compactError(e), isError: true)
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
@@ -524,7 +689,7 @@ final class SessionController: ObservableObject {
     }
 
     private func flushStreamBuffer() {
-        if let buf = streamBuffer, !buf.text.isEmpty {
+        if let buf = streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
             if let last = chatMessages.last, last.id == buf.id {
                 chatMessages[chatMessages.count - 1] = buf
             } else {
@@ -546,9 +711,7 @@ final class SessionController: ObservableObject {
             fileError = error.localizedDescription
             files = []
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
-        }
+        saveWorkspaceIfNeeded()
     }
 
     func openFile(_ entry: RemoteFileEntry) async {
@@ -564,9 +727,7 @@ final class SessionController: ObservableObject {
             editorText = ""
             editorOriginal = ""
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
-        }
+        saveWorkspaceIfNeeded()
     }
 
     func saveFile() async {
@@ -578,9 +739,7 @@ final class SessionController: ObservableObject {
         } catch {
             fileError = error.localizedDescription
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
-        }
+        saveWorkspaceIfNeeded()
     }
 
     func enterDirectory(_ entry: RemoteFileEntry) {
@@ -601,10 +760,10 @@ final class SessionController: ObservableObject {
     // MARK: - Model
 
     func refreshModel() async {
-        guard let ssh, let hostAgent = lastHostAgent else { return }
+        guard let ssh else { return }
         modelError = nil
         modelStatus = "读取远程配置…"
-        let service = ModelConfigService(ssh: ssh, profile: hostAgent)
+        let service = ModelConfigService(ssh: ssh, profile: agentKind)
         do {
             let snap = try await service.loadSnapshot()
             modelSnapshot = snap
@@ -614,18 +773,16 @@ final class SessionController: ObservableObject {
             modelError = error.localizedDescription
             modelStatus = "读取失败"
         }
-        if let id = selectedHostID {
-            workspaces[id] = captureSnapshot()
-        }
+        saveWorkspaceIfNeeded()
     }
 
     func applyRemoteModel() async {
-        guard let ssh, let hostAgent = lastHostAgent else { return }
+        guard let ssh else { return }
         let model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return }
         modelError = nil
         modelStatus = "写入远程配置…"
-        let service = ModelConfigService(ssh: ssh, profile: hostAgent)
+        let service = ModelConfigService(ssh: ssh, profile: agentKind)
         do {
             try await service.applyModel(model)
             modelStatus = "已应用: \(model)"
@@ -637,14 +794,8 @@ final class SessionController: ObservableObject {
     }
 
     func rememberAgent(_ kind: AgentKind) {
-        lastHostAgent = kind
+        agentKind = kind
     }
-}
 
-private extension HostWorkspaceSnapshot {
-    init(lastHostAgent: AgentKind?, remotePathDefault: String) {
-        self.init()
-        self.lastHostAgent = lastHostAgent
-        self.remotePath = remotePathDefault
-    }
+    var selectedAgentKind: AgentKind { agentKind }
 }
