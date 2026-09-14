@@ -93,7 +93,7 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(session.chatMessages) { message in
+                        ForEach(visibleMessages) { message in
                             MessageBubble(message: message)
                                 .id(message.id)
                         }
@@ -111,6 +111,13 @@ struct ChatView: View {
 
             Divider()
             composer
+        }
+    }
+
+    /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
+    private var visibleMessages: [ChatMessage] {
+        session.chatMessages.filter { message in
+            message.role != .system || message.isError
         }
     }
 
