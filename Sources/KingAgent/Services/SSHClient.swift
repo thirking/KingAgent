@@ -204,6 +204,40 @@ actor SSHClient {
         return stdout
     }
 
+    /// Upload a local file via scp over the multiplexed ControlMaster socket.
+    func uploadFile(localPath: String, remotePath: String) async throws {
+        try await connect()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+        var args = [
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=\(controlPath)",
+            "-o", "ControlPersist=300",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=15",
+            "-P", "\(profile.port)",
+        ]
+        if !profile.identityFile.isEmpty {
+            args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+        }
+        args += [localPath, "\(profile.sshTarget):\(remotePath)"]
+        process.arguments = args
+
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+
+        try process.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let err = String(data: errData, encoding: .utf8) ?? ""
+            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: err.isEmpty ? "scp 上传失败" : err)
+        }
+    }
+
     /// Launch a long-running remote process over the multiplexed connection.
     func makeExecProcess(
         _ remoteCommand: String,

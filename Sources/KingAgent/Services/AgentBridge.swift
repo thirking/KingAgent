@@ -72,18 +72,33 @@ actor AgentBridge {
         return nil
     }
 
-    func send(_ text: String) async throws {
+    func send(_ text: String, images: [AttachedImage] = []) async throws {
         guard isRunning, processAlive, let stdinHandle else {
             throw SSHError.notConnected("agent 流式会话未运行")
         }
         if profile.agentKind == .claude {
+            var content: [[String: Any]] = []
+            for img in images {
+                content.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": img.mediaType,
+                        "data": img.data.base64EncodedString(),
+                    ],
+                ])
+            }
+            if !text.isEmpty {
+                content.append(["type": "text", "text": text])
+            }
+            if content.isEmpty {
+                throw SSHError.processFailed("空消息")
+            }
             let payload: [String: Any] = [
                 "type": "user",
                 "message": [
                     "role": "user",
-                    "content": [
-                        ["type": "text", "text": text],
-                    ],
+                    "content": content,
                 ],
             ]
             guard var line = jsonString(payload) else {

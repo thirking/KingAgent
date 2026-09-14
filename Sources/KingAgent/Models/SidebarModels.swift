@@ -32,12 +32,15 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     var toolName: String = ""
     var toolInput: String = ""
     var toolOutput: String = ""
+    /// Image count only — raw bytes are intentionally not written to tree.json.
+    var imageCount: Int = 0
 
     init(from message: ChatMessage) {
         self.role = message.role
         self.text = message.text
         self.thinking = message.thinking
         self.isError = message.isError
+        self.imageCount = message.images.count + message.imagePlaceholderCount
         if let tool = message.toolCalls.first {
             self.toolName = tool.name
             self.toolInput = tool.input
@@ -47,6 +50,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
 
     func asChatMessage() -> ChatMessage {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
+        msg.imagePlaceholderCount = imageCount
         if !toolName.isEmpty {
             msg.toolCalls = [
                 ToolCallRecord(name: toolName, input: toolInput, output: toolOutput, isRunning: false),

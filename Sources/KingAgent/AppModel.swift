@@ -45,6 +45,7 @@ struct ConversationWorkspace {
     var status: ConnectionStatus = .idle
     var chatMessages: [ChatMessage] = []
     var composerText: String = ""
+    var composerImages: [AttachedImage] = []
     var isAgentBusy = false
     var bridgeIsStarted = false
     var remotePath: String = "~"
@@ -78,6 +79,7 @@ final class SessionController: ObservableObject {
 
     @Published var chatMessages: [ChatMessage] = []
     @Published var composerText: String = ""
+    @Published var composerImages: [AttachedImage] = []
     @Published var isAgentBusy = false
 
     @Published var remotePath: String = "~"
@@ -285,6 +287,7 @@ final class SessionController: ObservableObject {
             status: status,
             chatMessages: chatMessages,
             composerText: composerText,
+            composerImages: composerImages,
             isAgentBusy: isAgentBusy,
             bridgeIsStarted: bridgeIsStarted,
             remotePath: remotePath,
@@ -328,6 +331,7 @@ final class SessionController: ObservableObject {
         }
         chatMessages = s.chatMessages
         composerText = s.composerText
+        composerImages = s.composerImages
         isAgentBusy = s.isAgentBusy
         bridgeIsStarted = s.bridgeIsStarted
         remotePath = s.remotePath
@@ -360,7 +364,9 @@ final class SessionController: ObservableObject {
         guard var conv = store.conversation(id: conversationID) else { return }
         // Only store non-empty user/assistant/system/tool content
         conv.messages = messages
-            .filter { !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty }
+            .filter {
+                !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty || !$0.images.isEmpty
+            }
             .map { StoredChatMessage(from: $0) }
         if let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
             let title = String(firstUser.text.prefix(24))
@@ -496,15 +502,91 @@ final class SessionController: ObservableObject {
         chatMessages.append(ChatMessage(role: .system, text: text, isError: isError))
     }
 
+    func addComposerImages(_ images: [AttachedImage]) {
+        guard !images.isEmpty else { return }
+        composerImages.append(contentsOf: images)
+        saveWorkspaceIfNeeded()
+    }
+
+    func removeComposerImage(id: UUID) {
+        composerImages.removeAll { $0.id == id }
+        saveWorkspaceIfNeeded()
+    }
+
+    /// Persist pasted images under a temp dir and return remote absolute paths.
+    private func uploadImages(_ images: [AttachedImage]) async throws -> [String] {
+        guard let ssh else {
+            throw SSHError.notConnected("SSH")
+        }
+        guard !images.isEmpty else { return [] }
+
+        let kind = await ssh.shellKind
+        let dirCmd = kind == .powershell
+            ? "Write-Output $env:TEMP"
+            : "printf '%s' \"${TMPDIR:-/tmp}\""
+        let tmpOut = try await ssh.run(dirCmd)
+        let tmpDir = tmpOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines).first ?? "/tmp"
+
+        var remotePaths: [String] = []
+        let fm = FileManager.default
+        let localDir = fm.temporaryDirectory.appendingPathComponent("kingagent-paste-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: localDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: localDir) }
+
+        for img in images {
+            let name = "paste-\(img.id.uuidString.prefix(8)).\(img.fileExtension)"
+            let localURL = localDir.appendingPathComponent(name)
+            try img.data.write(to: localURL)
+            let remote: String
+            if tmpDir.contains("\\") || tmpDir.contains(":") {
+                remote = tmpDir + "\\" + name
+            } else {
+                remote = tmpDir.hasSuffix("/") ? tmpDir + name : tmpDir + "/" + name
+            }
+            try await ssh.uploadFile(localPath: localURL.path, remotePath: remote)
+            remotePaths.append(remote)
+        }
+        return remotePaths
+    }
+
     func sendPrompt(_ text: String, host: HostProfile) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let bridge else { return }
+        let images = composerImages
+        guard !trimmed.isEmpty || !images.isEmpty, let bridge else { return }
         composerText = ""
-        chatMessages.append(ChatMessage(role: .user, text: trimmed))
+        composerImages = []
+
+        // Always scp first so remote agents can Read the files by path.
+        var remotePaths: [String] = []
+        if !images.isEmpty {
+            do {
+                remotePaths = try await uploadImages(images)
+            } catch {
+                chatMessages.append(ChatMessage(role: .user, text: trimmed, images: images))
+                appendSystem("图片上传失败: \(error.localizedDescription)", isError: true)
+                isAgentBusy = false
+                saveWorkspaceIfNeeded()
+                return
+            }
+        }
+
+        let pathNote = remotePaths
+            .map { "图片文件（请直接读取/查看内容，不要只当作文件名）: \($0)" }
+            .joined(separator: "\n")
+        var outboundText = trimmed
+        if !pathNote.isEmpty {
+            outboundText = outboundText.isEmpty ? pathNote : outboundText + "\n\n" + pathNote
+        }
+
+        let displayText = trimmed.isEmpty ? "（\(images.count) 张图片）" : trimmed
+        chatMessages.append(ChatMessage(role: .user, text: displayText, images: images))
+
         // auto title
+        let titleSource = trimmed.isEmpty ? "图片消息" : trimmed
         if let cid = selectedConversationID, let store,
            let conv = store.conversation(id: cid), conv.title == "新对话" {
-            store.renameConversation(id: cid, title: String(trimmed.prefix(24)))
+            store.renameConversation(id: cid, title: String(titleSource.prefix(24)))
         }
         isAgentBusy = true
         streamBuffer = ChatMessage(role: .assistant, text: "")
@@ -526,20 +608,21 @@ final class SessionController: ObservableObject {
                 let alive2 = await bridge.processAlive
                 if bridgeIsStarted, alive2 {
                     do {
-                        try await bridge.send(trimmed)
+                        // Prefer native vision blocks; paths remain in text as Read fallback.
+                        try await bridge.send(outboundText, images: images)
                     } catch {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
-                        try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
+                        try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                         isAgentBusy = false
                     }
                 } else {
                     appendSystem("流式会话不可用，使用单次调用", isError: true)
-                    try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
+                    try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                     isAgentBusy = false
                 }
             case .grok, .codex, .shell:
-                try await bridge.runOnce(prompt: trimmed, workdir: remotePath, onEvent: onEvent)
+                try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                 isAgentBusy = false
             }
         } catch {

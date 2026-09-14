@@ -1,5 +1,48 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// NSTextView subclass that captures pasted images before default text paste.
+final class PasteAwareTextView: NSTextView {
+    var onPasteImages: (([AttachedImage]) -> Void)?
+
+    /// ⌘V often never reaches `paste(_:)` inside SwiftUI representables — intercept here.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers == "v" {
+            handleImageAwarePaste()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        handleImageAwarePaste()
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        handleImageAwarePaste()
+    }
+
+    override func pasteAsRichText(_ sender: Any?) {
+        handleImageAwarePaste()
+    }
+
+    private func handleImageAwarePaste() {
+        let pb = NSPasteboard.general
+        guard ImagePasteSupport.pasteboardHasImagePayload(pb) else {
+            // Plain text / other: paste as plain text so file attachments never sneak in.
+            super.pasteAsPlainText(nil)
+            return
+        }
+        let images = ImagePasteSupport.images(from: pb)
+        if images.isEmpty {
+            NSSound.beep()
+            return
+        }
+        onPasteImages?(images)
+    }
+}
 
 /// Text editor that maps Return to send and Control-Return to newline.
 struct ComposerEditor: NSViewRepresentable {
@@ -7,15 +50,17 @@ struct ComposerEditor: NSViewRepresentable {
     var isEditable: Bool
     var onSubmit: () -> Void
     var canSubmit: () -> Bool
+    var onPasteImages: ([AttachedImage]) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSTextView.scrollableTextView()
-        let textView = scrollView.documentView as! NSTextView
+        let textView = PasteAwareTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 64))
         textView.delegate = context.coordinator
+        textView.isEditable = true
+        textView.isSelectable = true
         textView.isRichText = false
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
@@ -26,6 +71,7 @@ struct ComposerEditor: NSViewRepresentable {
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.minSize = NSSize(width: 0, height: 64)
@@ -33,16 +79,26 @@ struct ComposerEditor: NSViewRepresentable {
         // clip view stops scrolling and the caret goes off-screen past ~5 lines.
         // The visible cap comes from the SwiftUI .frame(maxHeight: 140) below.
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.onPasteImages = { [weak coordinator = context.coordinator] images in
+            coordinator?.parent.onPasteImages(images)
+        }
+
+        let scrollView = NSScrollView()
+        scrollView.documentView = textView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
+        scrollView.autoresizesSubviews = true
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        let textView = scrollView.documentView as! NSTextView
+        guard let textView = scrollView.documentView as? PasteAwareTextView else { return }
         context.coordinator.parent = self
+        textView.onPasteImages = { [weak coordinator = context.coordinator] images in
+            coordinator?.parent.onPasteImages(images)
+        }
         if textView.string != text {
             let selected = textView.selectedRange()
             textView.string = text
@@ -87,6 +143,7 @@ struct ComposerEditor: NSViewRepresentable {
 struct ChatView: View {
     @ObservedObject var session: SessionController
     let host: HostProfile
+    @State private var previewImage: AttachedImage?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -94,7 +151,7 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(visibleMessages) { message in
-                            MessageBubble(message: message)
+                            MessageBubble(message: message, onPreviewImage: { previewImage = $0 })
                                 .id(message.id)
                         }
                     }
@@ -112,6 +169,9 @@ struct ChatView: View {
             Divider()
             composer
         }
+        .sheet(item: $previewImage) { img in
+            ImagePreviewSheet(image: img)
+        }
     }
 
     /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
@@ -122,20 +182,32 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        !session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return (hasText || !session.composerImages.isEmpty)
             && !session.isAgentBusy
             && session.status == .connected
     }
 
     private var composer: some View {
         VStack(spacing: 0) {
+            if !session.composerImages.isEmpty {
+                ComposerImageStrip(
+                    images: session.composerImages,
+                    onRemove: { session.removeComposerImage(id: $0) },
+                    onPreview: { previewImage = $0 }
+                )
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+            }
+
             ComposerEditor(
                 text: $session.composerText,
                 isEditable: true,
                 onSubmit: {
                     Task { await session.sendPrompt(session.composerText, host: host) }
                 },
-                canSubmit: { canSend }
+                canSubmit: { canSend },
+                onPasteImages: { session.addComposerImages($0) }
             )
             .font(.body)
             .frame(minHeight: 56, maxHeight: 120)
@@ -143,6 +215,31 @@ struct ChatView: View {
             .padding(.top, 6)
 
             HStack(spacing: 10) {
+                Button {
+                    let images = ImagePasteSupport.images(from: NSPasteboard.general)
+                    if images.isEmpty {
+                        NSSound.beep()
+                    } else {
+                        session.addComposerImages(images)
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                }
+                .buttonStyle(.borderless)
+                .help("从剪贴板粘贴图片（截图 / 复制的图片文件）")
+
+                Button {
+                    chooseImageFiles()
+                } label: {
+                    Image(systemName: "photo.on.rectangle")
+                }
+                .buttonStyle(.borderless)
+                .help("选择本地图片文件")
+
+                Text("可粘贴截图或图片文件")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+
                 Spacer(minLength: 0)
 
                 if host.agentKind != .shell {
@@ -164,6 +261,22 @@ struct ChatView: View {
         )
         .padding(12)
         .background(.bar)
+    }
+
+    private func chooseImageFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.png, .jpeg, .gif, .heic, .tiff, .webP, .bmp]
+        panel.message = "选择要发送给 Agent 的图片"
+        guard panel.runModal() == .OK else { return }
+        let images = panel.urls.compactMap { ImagePasteSupport.makeAttached(fromFileAt: $0) }
+        if images.isEmpty {
+            NSSound.beep()
+            return
+        }
+        session.addComposerImages(images)
     }
 
     private var modelLabel: String {
@@ -304,6 +417,7 @@ struct ThinkingSection: View {
 
 struct MessageBubble: View {
     let message: ChatMessage
+    var onPreviewImage: ((AttachedImage) -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -315,6 +429,16 @@ struct MessageBubble: View {
 
                 if !message.thinking.isEmpty {
                     ThinkingSection(text: message.thinking)
+                }
+
+                if !message.images.isEmpty {
+                    MessageImageStrip(images: message.images, onPreview: onPreviewImage)
+                } else if message.imagePlaceholderCount > 0 {
+                    Label("\(message.imagePlaceholderCount) 张图片（未随会话持久化）", systemImage: "photo")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
                 }
 
                 if !message.text.isEmpty {
@@ -446,5 +570,107 @@ struct ToolCallCard: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(Color.orange.opacity(0.25))
         )
+    }
+}
+
+// MARK: - Image attachments
+
+private struct ThumbnailImage: View {
+    let image: AttachedImage
+    let size: CGFloat
+    var body: some View {
+        Group {
+            if let nsImage = ImagePasteSupport.nsImage(from: image) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(Color.primary.opacity(0.12))
+        )
+    }
+}
+
+struct ComposerImageStrip: View {
+    let images: [AttachedImage]
+    let onRemove: (UUID) -> Void
+    let onPreview: (AttachedImage) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(images) { img in
+                    ThumbnailImage(image: img, size: 56)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                onRemove(img.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.white, .black.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(2)
+                            .help("移除")
+                        }
+                        .onTapGesture { onPreview(img) }
+                        .help("点击预览")
+                }
+            }
+        }
+    }
+}
+
+struct MessageImageStrip: View {
+    let images: [AttachedImage]
+    var onPreview: ((AttachedImage) -> Void)?
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72, maximum: 96), spacing: 6)], spacing: 6) {
+            ForEach(images) { img in
+                ThumbnailImage(image: img, size: 72)
+                    .onTapGesture { onPreview?(img) }
+            }
+        }
+    }
+}
+
+struct ImagePreviewSheet: View {
+    let image: AttachedImage
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("图片预览")
+                    .font(.headline)
+                Spacer()
+                Button("完成") { dismiss() }
+            }
+            .padding([.horizontal, .top])
+
+            if let nsImage = ImagePasteSupport.nsImage(from: image) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 900, maxHeight: 640)
+                    .padding()
+            } else {
+                ContentUnavailableView("无法解码图片", systemImage: "exclamationmark.triangle")
+            }
+
+            Text("\(image.mediaType) · \(ByteCountFormatter.string(fromByteCount: Int64(image.data.count), countStyle: .file))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 12)
+        }
+        .frame(minWidth: 420, minHeight: 360)
     }
 }

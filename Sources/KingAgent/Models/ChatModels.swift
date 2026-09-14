@@ -33,12 +33,23 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
     var isRunning: Bool
 }
 
+/// In-memory image attachment (composer or user message). Bytes are not persisted to disk JSON.
+struct AttachedImage: Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var data: Data
+    var mediaType: String
+    var fileExtension: String
+}
+
 struct ChatMessage: Identifiable, Hashable, Sendable {
     var id = UUID()
     var role: ChatRole
     var text: String
     var thinking: String = ""
     var toolCalls: [ToolCallRecord] = []
+    var images: [AttachedImage] = []
+    /// Restored-from-disk count when `images` is empty (bytes not persisted).
+    var imagePlaceholderCount: Int = 0
     var isError: Bool = false
     var createdAt = Date()
 }
