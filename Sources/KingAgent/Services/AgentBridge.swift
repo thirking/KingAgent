@@ -25,12 +25,16 @@ actor AgentBridge {
     var persistentStarted: Bool { isPersistent }
     var processAlive: Bool { isRunning && (process?.isRunning ?? false) }
 
-    func start(onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void) async throws {
+    func start(
+        workdir: String? = nil,
+        onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
+    ) async throws {
         if isRunning { return }
         self.onEvent = onEvent
 
         let remoteCommand = await buildLaunchCommand()
-        let proc = try await ssh.makeExecProcess(remoteCommand, cwd: profile.remotePath.isEmpty ? nil : profile.remotePath, forceTTY: false)
+        let cwd = resolveWorkdir(workdir)
+        let proc = try await ssh.makeExecProcess(remoteCommand, cwd: cwd, forceTTY: false)
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -52,6 +56,16 @@ actor AgentBridge {
         if !isRunning {
             throw SSHError.processFailed("远程 Agent 进程已退出，请查看系统消息")
         }
+    }
+
+    private func resolveWorkdir(_ workdir: String?) -> String? {
+        if let workdir, !workdir.isEmpty, workdir != "~" {
+            return workdir
+        }
+        if !profile.remotePath.isEmpty {
+            return profile.remotePath
+        }
+        return nil
     }
 
     func send(_ text: String) async throws {
@@ -79,10 +93,14 @@ actor AgentBridge {
     }
 
     /// Run a single-shot agent prompt (grok/codex/shell / claude one-shot).
-    func runOnce(prompt: String, onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void) async throws {
+    func runOnce(
+        prompt: String,
+        workdir: String? = nil,
+        onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
+    ) async throws {
         self.onEvent = onEvent
         let cmd = await buildOneShotCommand(prompt: prompt)
-        let proc = try await ssh.makeExecProcess(cmd, cwd: profile.remotePath.isEmpty ? nil : profile.remotePath, forceTTY: false)
+        let proc = try await ssh.makeExecProcess(cmd, cwd: resolveWorkdir(workdir), forceTTY: false)
         let stdout = Pipe()
         let stderr = Pipe()
         proc.standardOutput = stdout
@@ -164,7 +182,9 @@ actor AgentBridge {
         let kind = await ssh.shellKind
         switch profile.agentKind {
         case .claude:
-            return "exec claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
+            let base = "claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
+            // `exec` is a POSIX shell builtin — PowerShell will reject it.
+            return kind == .powershell ? base : "exec " + base
         case .grok, .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
         case .shell:
@@ -208,7 +228,14 @@ actor AgentBridge {
     }
 
     private func handleStderrLine(_ line: String) async {
-        onEvent?(.error(line))
+        let cleaned = ANSI.strip(line)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Drop empty / pure decoration / common PS prompt chrome.
+        guard !cleaned.isEmpty,
+              cleaned != "Line |",
+              !cleaned.hasPrefix("~~~~"),
+              !cleaned.contains("ssh-cmd-") else { return }
+        onEvent?(.error(cleaned))
     }
 
     private func handleExit(_ status: Int32) async {
