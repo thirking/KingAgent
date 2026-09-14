@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
+/// Rows are flattened so List selection works only on conversation rows.
 struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
@@ -13,23 +14,8 @@ struct SidebarView: View {
                 session.selectConversation(id: newValue, store: store)
             }
         )) {
-            ForEach(store.hosts) { host in
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: { store.expandedHostIDs.contains(host.id) },
-                        set: { expanded in
-                            if expanded {
-                                store.expandedHostIDs.insert(host.id)
-                            } else {
-                                store.expandedHostIDs.remove(host.id)
-                            }
-                        }
-                    )
-                ) {
-                    hostContent(host)
-                } label: {
-                    hostLabel(host)
-                }
+            ForEach(visibleRows) { row in
+                rowView(row)
             }
         }
         .listStyle(.sidebar)
@@ -56,100 +42,161 @@ struct SidebarView: View {
         }
     }
 
-    @ViewBuilder
-    private func hostLabel(_ host: HostProfile) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(hostStatusColor(host))
-                .frame(width: 8, height: 8)
-            Image(systemName: "server.rack")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(host.name)
-                    .font(.body.weight(.medium))
-                Text(host.displayTarget)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    private var visibleRows: [SidebarRow] {
+        var rows: [SidebarRow] = []
+        for host in store.hosts {
+            let hostExpanded = store.expandedHostIDs.contains(host.id)
+            rows.append(SidebarRow(payload: .host(host), isExpanded: hostExpanded, depth: 0))
+            guard hostExpanded else { continue }
+
+            let projects = store.projects(hostID: host.id)
+            if projects.isEmpty {
+                rows.append(SidebarRow(payload: .emptyHostAction(host), isExpanded: false, depth: 1))
+                continue
             }
-            Spacer()
-            Menu {
-                Button("新建对话") {
-                    session.openNewConversationSheet(hostID: host.id)
+
+            for project in projects {
+                let projectExpanded = store.expandedProjectIDs.contains(project.id)
+                rows.append(SidebarRow(payload: .project(project), isExpanded: projectExpanded, depth: 1))
+                guard projectExpanded else { continue }
+
+                let convs = store.conversations(projectID: project.id)
+                if convs.isEmpty {
+                    rows.append(SidebarRow(payload: .emptyProjectAction(project), isExpanded: false, depth: 2))
+                } else {
+                    for conv in convs {
+                        rows.append(SidebarRow(payload: .conversation(conv), isExpanded: false, depth: 2))
+                    }
                 }
-                Button("添加项目") {
-                    root.editingProject = ProjectItem(hostID: host.id, name: "", remotePath: "")
-                    // reuse conversation sheet path via openNewConversation
-                    session.newConversationHostID = host.id
-                    session.newConversationUseExistingProject = false
-                    session.newConversationProjectName = ""
-                    session.newConversationProjectPath = host.remotePath
-                    session.showNewConversation = true
-                }
-                Button("编辑主机") {
-                    root.editingHost = host
-                    root.showHostEditor = true
-                }
-                Divider()
-                Button("删除主机", role: .destructive) {
-                    session.removeHost(id: host.id, store: store)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(.secondary)
             }
-            .menuStyle(.borderlessButton)
-            .frame(width: 28)
         }
+        return rows
     }
 
     @ViewBuilder
-    private func hostContent(_ host: HostProfile) -> some View {
-        let projects = store.projects(hostID: host.id)
-        if projects.isEmpty {
+    private func rowView(_ row: SidebarRow) -> some View {
+        switch row.payload {
+        case .host(let host):
+            hostLabel(host, isExpanded: row.isExpanded)
+                .selectionDisabled()
+        case .project(let project):
+            projectLabel(project, isExpanded: row.isExpanded)
+                .padding(.leading, 12)
+                .selectionDisabled()
+        case .conversation(let conv):
+            conversationRow(conv)
+                .tag(conv.id)
+                .padding(.leading, 34)
+                .contextMenu {
+                    Button("重命名") {
+                        store.renameConversation(id: conv.id, title: conv.title + " *")
+                    }
+                    Button("删除对话", role: .destructive) {
+                        session.removeConversation(id: conv.id, store: store)
+                    }
+                }
+        case .emptyHostAction(let host):
             Button("新建对话") {
                 session.openNewConversationSheet(hostID: host.id)
             }
             .buttonStyle(.borderless)
-            .padding(.leading, 8)
+            .padding(.leading, 34)
             .padding(.vertical, 4)
-        } else {
-            ForEach(projects) { project in
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: { store.expandedProjectIDs.contains(project.id) },
-                        set: { expanded in
-                            if expanded {
-                                store.expandedProjectIDs.insert(project.id)
-                            } else {
-                                store.expandedProjectIDs.remove(project.id)
-                            }
-                        }
-                    )
-                ) {
-                    projectContent(project)
-                } label: {
-                    projectLabel(project)
+            .selectionDisabled()
+        case .emptyProjectAction(let project):
+            Button("新建对话") {
+                session.newConversationHostID = project.hostID
+                session.newConversationUseExistingProject = true
+                session.newConversationSelectedProjectID = project.id
+                session.newConversationProjectName = project.name
+                session.newConversationProjectPath = project.remotePath
+                session.showNewConversation = true
+            }
+            .buttonStyle(.borderless)
+            .padding(.leading, 34)
+            .padding(.vertical, 4)
+            .selectionDisabled()
+        }
+    }
+
+    @ViewBuilder
+    private func hostLabel(_ host: HostProfile, isExpanded: Bool) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            SidebarDisclosureChevron(isExpanded: isExpanded) {
+                toggleHost(host.id)
+            }
+            Image(systemName: "server.rack")
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(host.name)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                Text(host.displayTarget)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            SidebarStatusOrMenu(
+                statusColor: hostStatusColor(host),
+                isHovered: session.hoveredHostID == host.id,
+                onHoverChange: { hovering in
+                    if hovering {
+                        session.hoveredHostID = host.id
+                    } else if session.hoveredHostID == host.id {
+                        session.hoveredHostID = nil
+                    }
+                }
+            ) {
+                SidebarRowMenu {
+                    Button("新建对话") {
+                        session.openNewConversationSheet(hostID: host.id)
+                    }
+                    Button("添加项目") {
+                        root.editingProject = ProjectItem(hostID: host.id, name: "", remotePath: "")
+                        // reuse conversation sheet path via openNewConversation
+                        session.newConversationHostID = host.id
+                        session.newConversationUseExistingProject = false
+                        session.newConversationProjectName = ""
+                        session.newConversationProjectPath = host.remotePath
+                        session.showNewConversation = true
+                    }
+                    Button("编辑主机") {
+                        root.editingHost = host
+                        root.showHostEditor = true
+                    }
+                    Divider()
+                    Button("删除主机", role: .destructive) {
+                        session.removeHost(id: host.id, store: store)
+                    }
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func projectLabel(_ project: ProjectItem) -> some View {
-        HStack(spacing: 6) {
+    private func projectLabel(_ project: ProjectItem, isExpanded: Bool) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            SidebarDisclosureChevron(isExpanded: isExpanded) {
+                toggleProject(project.id)
+            }
             Image(systemName: "folder")
                 .foregroundStyle(Color.accentColor)
+                .frame(width: 16, height: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(project.name)
                     .font(.callout.weight(.medium))
+                    .lineLimit(1)
                 Text(project.remotePath)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            Spacer()
-            Menu {
+            .frame(maxWidth: .infinity, alignment: .leading)
+            SidebarRowMenu {
                 Button("在此项目新建对话") {
                     session.newConversationHostID = project.hostID
                     session.newConversationUseExistingProject = true
@@ -161,51 +208,16 @@ struct SidebarView: View {
                 Button("删除项目", role: .destructive) {
                     session.removeProject(id: project.id, store: store)
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(.secondary)
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 24)
-        }
-    }
-
-    @ViewBuilder
-    private func projectContent(_ project: ProjectItem) -> some View {
-        let convs = store.conversations(projectID: project.id)
-        if convs.isEmpty {
-            Button("新建对话") {
-                session.newConversationHostID = project.hostID
-                session.newConversationUseExistingProject = true
-                session.newConversationSelectedProjectID = project.id
-                session.newConversationProjectName = project.name
-                session.newConversationProjectPath = project.remotePath
-                session.showNewConversation = true
-            }
-            .buttonStyle(.borderless)
-            .padding(.leading, 12)
-            .padding(.vertical, 4)
-        } else {
-            ForEach(convs) { conv in
-                conversationRow(conv)
-                    .tag(conv.id)
-                    .contextMenu {
-                        Button("重命名") {
-                            store.renameConversation(id: conv.id, title: conv.title + " *")
-                        }
-                        Button("删除对话", role: .destructive) {
-                            session.removeConversation(id: conv.id, store: store)
-                        }
-                    }
             }
         }
     }
 
     @ViewBuilder
     private func conversationRow(_ conv: ConversationItem) -> some View {
-        HStack(spacing: 6) {
+        HStack(alignment: .center, spacing: 6) {
             Image(systemName: "bubble.left")
                 .foregroundStyle(session.selectedConversationID == conv.id ? Color.accentColor : .secondary)
+                .frame(width: 16, height: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(conv.title)
                     .font(.callout)
@@ -213,28 +225,122 @@ struct SidebarView: View {
                 Text(conv.agentKind.displayName)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
     }
 
-    private func hostStatusColor(_ host: HostProfile) -> Color {
-        guard session.selectedHostID == host.id else {
-            return hostSSHAlive(host) ? .green : Color.secondary.opacity(0.4)
-        }
-        switch session.status {
-        case .connected: return .green
-        case .connecting: return .yellow
-        case .failed: return .red
-        case .idle: return .orange
+    private func toggleHost(_ id: UUID) {
+        if store.expandedHostIDs.contains(id) {
+            store.expandedHostIDs.remove(id)
+        } else {
+            store.expandedHostIDs.insert(id)
         }
     }
 
-    private func hostSSHAlive(_ host: HostProfile) -> Bool {
-        // cheap UI hint: any conversation workspace of this host is connected
-        session.status == .connected && session.selectedHostID == host.id
+    private func toggleProject(_ id: UUID) {
+        if store.expandedProjectIDs.contains(id) {
+            store.expandedProjectIDs.remove(id)
+        } else {
+            store.expandedProjectIDs.insert(id)
+        }
+    }
+
+    private func hostStatusColor(_ host: HostProfile) -> Color {
+        switch session.connectionStatus(hostID: host.id) {
+        case .connected: return .green
+        case .connecting: return .yellow
+        case .failed: return .red
+        case .idle: return Color.secondary.opacity(0.4)
+        }
+    }
+}
+
+/// One flattened visible sidebar row.
+private struct SidebarRow: Identifiable {
+    enum Payload {
+        case host(HostProfile)
+        case project(ProjectItem)
+        case conversation(ConversationItem)
+        case emptyHostAction(HostProfile)
+        case emptyProjectAction(ProjectItem)
+    }
+
+    let payload: Payload
+    let isExpanded: Bool
+    let depth: Int
+
+    var id: String {
+        switch payload {
+        case .host(let h): return "h-\(h.id.uuidString)"
+        case .project(let p): return "p-\(p.id.uuidString)"
+        case .conversation(let c): return "c-\(c.id.uuidString)"
+        case .emptyHostAction(let h): return "eh-\(h.id.uuidString)"
+        case .emptyProjectAction(let p): return "ep-\(p.id.uuidString)"
+        }
+    }
+}
+
+/// Disclosure chevron with a larger hit target, vertically centered against two-line rows.
+private struct SidebarDisclosureChevron: View {
+    let isExpanded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Host trailing slot: status dot by default, menu on hover.
+private struct SidebarStatusOrMenu<MenuContent: View>: View {
+    let statusColor: Color
+    let isHovered: Bool
+    let onHoverChange: (Bool) -> Void
+    @ViewBuilder var menu: MenuContent
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+                .opacity(isHovered ? 0 : 1)
+            menu
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+        }
+        .frame(width: 28, height: 28)
+        .contentShape(Rectangle())
+        .onHover(perform: onHoverChange)
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
+    }
+}
+
+/// Row trailing menu: ellipsis only, no system chevron overlapping it.
+private struct SidebarRowMenu<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
     }
 }
 

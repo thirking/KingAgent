@@ -68,6 +68,8 @@ final class SessionController: ObservableObject {
     @Published var selectedConversationID: UUID?
     @Published var status: ConnectionStatus = .idle
     @Published var activeTab: WorkspaceTab = .agent
+    /// Sidebar host row hover (status dot ↔ menu swap)
+    @Published var hoveredHostID: UUID?
 
     @Published var ssh: SSHClient?
     @Published var bridge: AgentBridge?
@@ -105,6 +107,8 @@ final class SessionController: ObservableObject {
     private var workspaces: [UUID: ConversationWorkspace] = [:]
     private var hostSSH: [UUID: SSHClient] = [:]
     private var connectingHostIDs: Set<UUID> = []
+    /// Published mirror of hostSSH keys so sidebar status refreshes without a workspace change.
+    @Published private(set) var connectedHostIDs: Set<UUID> = []
     private var activeConversationID: UUID?
     private weak var store: HostStore?
 
@@ -256,6 +260,7 @@ final class SessionController: ObservableObject {
             await hostSSH[id]?.disconnect()
             hostSSH[id] = nil
         }
+        markHostNotConnected(id)
         store.removeHost(id: id)
         if selectedHostID == id {
             activeConversationID = nil
@@ -307,6 +312,17 @@ final class SessionController: ObservableObject {
         remoteFS = s.remoteFS
         terminal = s.terminal
         status = s.status
+        // Keep green when SSH is still alive; only preserve an explicit failure from the snapshot.
+        if let hid = selectedHostID,
+           connectedHostIDs.contains(hid),
+           connectingHostIDs.contains(hid) == false {
+            switch status {
+            case .idle, .connected, .connecting:
+                status = .connected
+            case .failed:
+                break
+            }
+        }
         chatMessages = s.chatMessages
         composerText = s.composerText
         isAgentBusy = s.isAgentBusy
@@ -353,6 +369,32 @@ final class SessionController: ObservableObject {
 
     // MARK: - Connect (shared SSH per host)
 
+    /// Sidebar/host indicator: real per-host SSH state, not just the active workspace.
+    func connectionStatus(hostID: UUID) -> ConnectionStatus {
+        // Prefer live SSH over "connecting" so post-connect work doesn't keep the dot yellow.
+        if connectedHostIDs.contains(hostID) {
+            return .connected
+        }
+        if connectingHostIDs.contains(hostID) {
+            return .connecting
+        }
+        if hostID == selectedHostID {
+            return status
+        }
+        return .idle
+    }
+
+    private func markHostConnected(_ hostID: UUID, client: SSHClient) {
+        hostSSH[hostID] = client
+        connectingHostIDs.remove(hostID)
+        connectedHostIDs.insert(hostID)
+    }
+
+    private func markHostNotConnected(_ hostID: UUID) {
+        connectingHostIDs.remove(hostID)
+        connectedHostIDs.remove(hostID)
+    }
+
     private func ensureConnected(host: HostProfile, conversationID: UUID, projectPath: String, store: HostStore) async {
         if let client = hostSSH[host.id] {
             ssh = client
@@ -390,10 +432,9 @@ final class SessionController: ObservableObject {
         let client = SSHClient(profile: host)
         do {
             try await client.connect()
-            hostSSH[host.id] = client
+            markHostConnected(host.id, client: client)
             guard activeConversationID == conversationID else {
                 // still cache SSH for later
-                connectingHostIDs.remove(host.id)
                 return
             }
             ssh = client
@@ -410,14 +451,13 @@ final class SessionController: ObservableObject {
                 await startPersistentClaude(host: host)
             }
         } catch {
+            markHostNotConnected(host.id)
             guard activeConversationID == conversationID else {
-                connectingHostIDs.remove(host.id)
                 return
             }
             status = .failed(error.localizedDescription)
             appendSystem("连接失败: \(error.localizedDescription)", isError: true)
         }
-        connectingHostIDs.remove(host.id)
         saveWorkspaceIfNeeded()
     }
 
@@ -435,6 +475,7 @@ final class SessionController: ObservableObject {
         }
         await hostSSH[hid]?.disconnect()
         hostSSH[hid] = nil
+        markHostNotConnected(hid)
         if selectedHostID == hid {
             bridge = nil
             remoteFS = nil
