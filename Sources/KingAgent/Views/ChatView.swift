@@ -32,19 +32,6 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if host.agentKind == .claude && session.status == .connected && !session.isAgentBusy {
-                HStack {
-                    Button("启动多轮流式会话") {
-                        Task { await session.startPersistentClaude(host: host) }
-                    }
-                    .controlSize(.small)
-                    Text("未启动时，每次发送为单次 stream-json 调用")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-
             HStack(alignment: .bottom, spacing: 8) {
                 TextEditor(text: $session.composerText)
                     .font(.body)

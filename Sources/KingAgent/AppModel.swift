@@ -57,6 +57,7 @@ struct HostWorkspaceSnapshot {
     var modelStatus: String = ""
     var modelError: String? = nil
     var lastHostAgent: AgentKind? = nil
+    var streamBuffer: ChatMessage? = nil
 }
 
 @MainActor
@@ -179,7 +180,8 @@ final class SessionController: ObservableObject {
             selectedModel: selectedModel,
             modelStatus: modelStatus,
             modelError: modelError,
-            lastHostAgent: lastHostAgent
+            lastHostAgent: lastHostAgent,
+            streamBuffer: streamBuffer
         )
     }
 
@@ -205,7 +207,7 @@ final class SessionController: ObservableObject {
         modelStatus = s.modelStatus
         modelError = s.modelError
         lastHostAgent = s.lastHostAgent
-        streamBuffer = nil
+        streamBuffer = s.streamBuffer
     }
 
     // MARK: - Connect
@@ -247,6 +249,11 @@ final class SessionController: ObservableObject {
             }
             await refreshFiles()
             await refreshModel()
+
+            // Default to multi-turn stream for Claude — no extra button.
+            if host.agentKind == .claude {
+                await startPersistentClaude(host: host)
+            }
         } catch {
             guard selectedHostID == host.id else {
                 connectingHostID = nil
@@ -295,16 +302,23 @@ final class SessionController: ObservableObject {
         isAgentBusy = true
         streamBuffer = ChatMessage(role: .assistant, text: "")
 
+        let hostID = host.id
         let onEvent: @Sendable (RemoteAgentEvent) -> Void = { [weak self] event in
             Task { @MainActor in
-                self?.handle(event)
+                self?.handle(event, hostID: hostID)
             }
         }
 
         do {
             switch host.agentKind {
             case .claude:
-                if bridgeIsStarted, await bridge.processAlive {
+                // Always prefer multi-turn stream; auto-restart if the process died.
+                let alive = await bridge.processAlive
+                if !bridgeIsStarted || !alive {
+                    await startPersistentClaude(host: host)
+                }
+                let alive2 = await bridge.processAlive
+                if bridgeIsStarted, alive2 {
                     do {
                         try await bridge.send(trimmed)
                         appendSystem("已发送，等待模型响应…")
@@ -315,10 +329,7 @@ final class SessionController: ObservableObject {
                         isAgentBusy = false
                     }
                 } else {
-                    if bridgeIsStarted {
-                        appendSystem("流式会话已失效，改用单次调用", isError: true)
-                        bridgeIsStarted = false
-                    }
+                    appendSystem("流式会话不可用，使用单次调用", isError: true)
                     try await bridge.runOnce(prompt: trimmed, onEvent: onEvent)
                     isAgentBusy = false
                 }
@@ -338,10 +349,11 @@ final class SessionController: ObservableObject {
 
     func startPersistentClaude(host: HostProfile) async {
         guard host.agentKind == .claude, let bridge else { return }
+        let hostID = host.id
         do {
             try await bridge.start { [weak self] event in
                 Task { @MainActor in
-                    self?.handle(event)
+                    self?.handle(event, hostID: hostID)
                 }
             }
             bridgeIsStarted = true
@@ -355,7 +367,95 @@ final class SessionController: ObservableObject {
         }
     }
 
-    private func handle(_ event: RemoteAgentEvent) {
+    private func handle(_ event: RemoteAgentEvent, hostID: UUID) {
+        // Events from a host that is no longer on screen go into that host's stored workspace.
+        if hostID != activeWorkspaceHostID {
+            applyEventToWorkspace(event, hostID: hostID)
+            return
+        }
+        applyEventToLive(event)
+    }
+
+    private func applyEventToWorkspace(_ event: RemoteAgentEvent, hostID: UUID) {
+        var snap = workspaces[hostID] ?? HostWorkspaceSnapshot()
+        switch event {
+        case .assistantText(let text):
+            if snap.streamBuffer == nil {
+                snap.streamBuffer = ChatMessage(role: .assistant, text: "")
+            }
+            snap.streamBuffer?.text += text
+            if let buf = snap.streamBuffer {
+                if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
+                    snap.chatMessages[snap.chatMessages.count - 1] = buf
+                } else {
+                    snap.chatMessages.append(buf)
+                }
+            }
+        case .thinking(let think):
+            if snap.streamBuffer == nil {
+                snap.streamBuffer = ChatMessage(role: .assistant, text: "")
+            }
+            if !(snap.streamBuffer?.thinking.isEmpty ?? true) {
+                snap.streamBuffer?.thinking += "\n\n"
+            }
+            snap.streamBuffer?.thinking += think
+            if let buf = snap.streamBuffer {
+                if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
+                    snap.chatMessages[snap.chatMessages.count - 1] = buf
+                } else {
+                    snap.chatMessages.append(buf)
+                }
+            }
+        case .textDelta(let d):
+            applyEventToWorkspace(.assistantText(d), hostID: hostID)
+            return
+        case .toolStart(let name, let input):
+            if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
+                if let last = snap.chatMessages.last, last.id == buf.id {
+                    snap.chatMessages[snap.chatMessages.count - 1] = buf
+                } else {
+                    snap.chatMessages.append(buf)
+                }
+            }
+            snap.streamBuffer = nil
+            var msg = ChatMessage(role: .tool, text: "调用工具 \(name)")
+            msg.toolCalls = [ToolCallRecord(name: name, input: input, output: "", isRunning: true)]
+            snap.chatMessages.append(msg)
+        case .toolEnd(_, _, let output):
+            if let idx = snap.chatMessages.lastIndex(where: { !$0.toolCalls.isEmpty }) {
+                var msg = snap.chatMessages[idx]
+                if !msg.toolCalls.isEmpty {
+                    msg.toolCalls[msg.toolCalls.count - 1].output = String(output.prefix(4000))
+                    msg.toolCalls[msg.toolCalls.count - 1].isRunning = false
+                    snap.chatMessages[idx] = msg
+                }
+            }
+        case .system(let s):
+            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") || s.contains("就绪") {
+                snap.chatMessages.append(ChatMessage(role: .system, text: s))
+            }
+        case .error(let e):
+            if let buf = snap.streamBuffer, !buf.text.isEmpty {
+                snap.chatMessages.append(buf)
+            }
+            snap.streamBuffer = nil
+            snap.chatMessages.append(ChatMessage(role: .system, text: e, isError: true))
+            snap.isAgentBusy = false
+        case .done:
+            if let buf = snap.streamBuffer, !buf.text.isEmpty || !buf.thinking.isEmpty {
+                if let last = snap.chatMessages.last, last.id == buf.id {
+                    snap.chatMessages[snap.chatMessages.count - 1] = buf
+                } else {
+                    snap.chatMessages.append(buf)
+                }
+            }
+            snap.streamBuffer = nil
+            snap.isAgentBusy = false
+        }
+        workspaces[hostID] = snap
+    }
+
+    private func applyEventToLive(_ event: RemoteAgentEvent) {
         switch event {
         case .assistantText(let text):
             if streamBuffer == nil {
@@ -370,7 +470,6 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            // Attach thinking to current assistant bubble, or open one.
             if streamBuffer == nil {
                 streamBuffer = ChatMessage(role: .assistant, text: "")
             }
@@ -386,7 +485,7 @@ final class SessionController: ObservableObject {
                 }
             }
         case .textDelta(let d):
-            handle(.assistantText(d))
+            applyEventToLive(.assistantText(d))
         case .toolStart(let name, let input):
             flushStreamBuffer()
             var msg = ChatMessage(role: .tool, text: "调用工具 \(name)")
