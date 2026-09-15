@@ -901,11 +901,6 @@ struct LiveThinkingView: View {
     }
 }
 
-@MainActor
-final class ToolCardModel: ObservableObject {
-    @Published var expanded = false
-}
-
 private enum ToolCategory {
     case read
     case search
@@ -987,7 +982,7 @@ private extension ToolCallRecord {
 
 struct ToolBatchCard: View {
     let tools: [ToolCallRecord]
-    @ObservedObject private var model = ToolCardModel()
+    @State private var isExpanded = false
     @State private var expandedToolIDs: Set<UUID> = []
 
     private var runningCount: Int {
@@ -1034,14 +1029,14 @@ struct ToolBatchCard: View {
                     .font(.body)
                 Text(summary)
                     .font(.body)
-                Image(systemName: model.expanded ? "chevron.down" : "chevron.right")
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.body.weight(.semibold))
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
-            .onTapGesture { model.expanded.toggle() }
+            .onTapGesture { isExpanded.toggle() }
 
-            if model.expanded {
+            if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(tools) { tool in
                         ToolListRow(
