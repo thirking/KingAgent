@@ -1,24 +1,6 @@
 import SwiftUI
 import Combine
 
-enum WorkspaceTab: String, CaseIterable, Identifiable {
-    case agent = "Agent"
-    case files = "文件"
-    case terminal = "终端"
-    case model = "模型"
-
-    var id: String { rawValue }
-
-    var systemImage: String {
-        switch self {
-        case .agent: return "bubble.left.and.bubble.right"
-        case .files: return "folder"
-        case .terminal: return "chevron.left.forwardslash.chevron.right"
-        case .model: return "cpu"
-        }
-    }
-}
-
 enum ConnectionStatus: Equatable {
     case idle
     case connecting
@@ -41,7 +23,8 @@ struct ConversationWorkspace {
     var projectID: UUID
     var bridge: AgentBridge? = nil
     var remoteFS: RemoteFS? = nil
-    var terminal: TerminalSession? = nil
+    var terminals: [TerminalSession] = []
+    var activeTerminalID: UUID? = nil
     var status: ConnectionStatus = .idle
     var chatMessages: [ChatMessage] = []
     var composerText: String = ""
@@ -70,7 +53,6 @@ final class SessionController: ObservableObject {
     @Published var selectedProjectID: UUID?
     @Published var selectedConversationID: UUID?
     @Published var status: ConnectionStatus = .idle
-    @Published var activeTab: WorkspaceTab = .agent
     /// Sidebar host row hover (status dot ↔ menu swap)
     @Published var hoveredHostID: UUID?
     /// Sidebar project row hover (+ and menu)
@@ -104,7 +86,13 @@ final class SessionController: ObservableObject {
     /// Context-window fill for the active conversation; nil until Claude reports a `result`.
     @Published var contextUsage: ContextUsage?
 
-    @Published var terminal: TerminalSession?
+    /// Open terminal sessions for the active conversation, one per tab.
+    @Published var terminals: [TerminalSession] = []
+    @Published var activeTerminalID: UUID?
+
+    var activeTerminal: TerminalSession? {
+        terminals.first { $0.id == activeTerminalID }
+    }
 
     // Sheets
     @Published var showNewConversation = false
@@ -248,7 +236,7 @@ final class SessionController: ObservableObject {
         store.removeConversation(id: id)
         Task {
             await snap?.bridge?.stop()
-            snap?.terminal?.stop()
+            snap?.terminals.forEach { $0.stop() }
         }
         if activeConversationID == id {
             activeConversationID = nil
@@ -263,7 +251,7 @@ final class SessionController: ObservableObject {
             let snap = workspaces.removeValue(forKey: cid)
             Task {
                 await snap?.bridge?.stop()
-                snap?.terminal?.stop()
+                snap?.terminals.forEach { $0.stop() }
             }
             if activeConversationID == cid {
                 activeConversationID = nil
@@ -280,7 +268,7 @@ final class SessionController: ObservableObject {
             let snap = workspaces.removeValue(forKey: cid)
             Task {
                 await snap?.bridge?.stop()
-                snap?.terminal?.stop()
+                snap?.terminals.forEach { $0.stop() }
             }
         }
         Task {
@@ -306,7 +294,8 @@ final class SessionController: ObservableObject {
             projectID: selectedProjectID ?? UUID(),
             bridge: bridge,
             remoteFS: remoteFS,
-            terminal: terminal,
+            terminals: terminals,
+            activeTerminalID: activeTerminalID,
             status: status,
             chatMessages: chatMessages,
             composerText: composerText,
@@ -340,7 +329,8 @@ final class SessionController: ObservableObject {
         }
         bridge = s.bridge
         remoteFS = s.remoteFS
-        terminal = s.terminal
+        terminals = s.terminals
+        activeTerminalID = s.activeTerminalID ?? s.terminals.first?.id
         status = s.status
         // Keep green when SSH is still alive; only preserve an explicit failure from the snapshot.
         if let hid = selectedHostID,
@@ -439,8 +429,10 @@ final class SessionController: ObservableObject {
             if remoteFS == nil {
                 remoteFS = RemoteFS(ssh: client, profile: host)
             }
-            if terminal == nil {
-                terminal = TerminalSession(profile: host, controlPath: client.controlPath)
+            if terminals.isEmpty {
+                let term = TerminalSession(profile: host, controlPath: client.controlPath)
+                terminals = [term]
+                activeTerminalID = term.id
             }
             if status != .connected {
                 status = .connected
@@ -477,7 +469,9 @@ final class SessionController: ObservableObject {
             ssh = client
             bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
             remoteFS = RemoteFS(ssh: client, profile: host)
-            terminal = TerminalSession(profile: host, controlPath: client.controlPath)
+            let term = TerminalSession(profile: host, controlPath: client.controlPath)
+            terminals = [term]
+            activeTerminalID = term.id
             status = .connected
             if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
                 remotePath = expanded
@@ -503,10 +497,11 @@ final class SessionController: ObservableObject {
         // Stop agent bridges on this host's workspaces
         for (cid, var snap) in workspaces where snap.hostID == hid {
             await snap.bridge?.stop()
-            snap.terminal?.stop()
+            snap.terminals.forEach { $0.stop() }
             snap.bridge = nil
             snap.bridgeIsStarted = false
-            snap.terminal = nil
+            snap.terminals = []
+            snap.activeTerminalID = nil
             snap.status = .idle
             workspaces[cid] = snap
         }
@@ -516,11 +511,62 @@ final class SessionController: ObservableObject {
         if selectedHostID == hid {
             bridge = nil
             remoteFS = nil
-            terminal = nil
+            terminals.forEach { $0.stop() }
+            terminals = []
+            activeTerminalID = nil
             bridgeIsStarted = false
             status = .idle
             saveWorkspaceIfNeeded()
         }
+    }
+
+    // MARK: - Terminals
+
+    /// Terminals belong to the conversation's project: start the shell, then have it
+    /// `cd` into the project directory (typed into the PTY, so the shell stays
+    /// interactive on both POSIX and Windows hosts).
+    func startTerminal(_ term: TerminalSession) {
+        term.start()
+        guard let ssh, let project = projectDirectory() else { return }
+        Task {
+            let kind = await ssh.shellKind
+            guard let cd = ShellQuoting.cdCommand(for: project, kind: kind) else { return }
+            term.send(cd + "\r")
+        }
+    }
+
+    private func projectDirectory() -> String? {
+        guard let id = selectedProjectID,
+              let project = store?.project(id: id) else { return nil }
+        let path = project.remotePath.trimmingCharacters(in: .whitespaces)
+        return path.isEmpty ? nil : path
+    }
+
+    func addTerminal() {
+        guard let hid = selectedHostID, let host = store?.host(id: hid), let ssh else { return }
+        let term = TerminalSession(profile: host, controlPath: ssh.controlPath)
+        terminals.append(term)
+        activeTerminalID = term.id
+        if status == .connected {
+            startTerminal(term)
+        }
+        saveWorkspaceIfNeeded()
+    }
+
+    func closeTerminal(id: UUID) {
+        guard let idx = terminals.firstIndex(where: { $0.id == id }) else { return }
+        terminals.remove(at: idx).stop()
+        if activeTerminalID == id {
+            let next = min(idx, terminals.count - 1)
+            activeTerminalID = terminals.indices.contains(next) ? terminals[next].id : nil
+        }
+        saveWorkspaceIfNeeded()
+    }
+
+    func selectTerminal(id: UUID) {
+        guard terminals.contains(where: { $0.id == id }) else { return }
+        activeTerminalID = id
+        saveWorkspaceIfNeeded()
     }
 
     // MARK: - Chat

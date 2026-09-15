@@ -4,10 +4,12 @@ import Combine
 
 /// Interactive SSH PTY session using system ssh -tt and a local pty pair.
 @MainActor
-final class TerminalSession: ObservableObject {
-    @Published var output: String = ""
+final class TerminalSession: Identifiable, ObservableObject {
+    let id = UUID()
     @Published var isRunning = false
     @Published var lastError: String?
+    /// Whether the PTY has ever produced output (a started session is not restarted).
+    private(set) var hasOutput = false
 
     private var masterFD: Int32 = -1
     private var childPID: pid_t = 0
@@ -18,9 +20,37 @@ final class TerminalSession: ObservableObject {
     private var cols: UInt16 = 120
     private var rows: UInt16 = 40
 
+    /// Terminal emulator sink, set when the emulator view is installed.
+    private var sink: (@MainActor (Data) -> Void)?
+    /// Recent raw bytes, replayed into a freshly created emulator view so a
+    /// session that already ran is not blank when its tab is first shown.
+    private var backlog: [Data] = []
+    private var backlogBytes = 0
+    private let backlogLimit = 512 * 1024
+
     init(profile: HostProfile, controlPath: String = "") {
         self.profile = profile
         self.controlPath = controlPath
+    }
+
+    /// Install the emulator sink; `replay` hands the retained history to a new view.
+    func attachSink(_ newSink: @escaping @MainActor (Data) -> Void, replay: Bool) {
+        sink = newSink
+        if replay, backlogBytes > 0 {
+            sink?(Data(backlog.joined()))
+        }
+    }
+
+    private func deliver(_ data: Data) {
+        guard !data.isEmpty else { return }
+        hasOutput = true
+        backlog.append(data)
+        backlogBytes += data.count
+        while backlogBytes > backlogLimit, let oldest = backlog.first {
+            backlog.removeFirst()
+            backlogBytes -= oldest.count
+        }
+        sink?(data)
     }
 
     func start(initialCommand: String? = nil) {
@@ -30,10 +60,11 @@ final class TerminalSession: ObservableObject {
         var slave: Int32 = 0
         guard openpty(&master, &slave, nil, nil, nil) == 0 else {
             lastError = "openpty 失败"
-            append("\r\n[openpty 失败]\r\n")
+            deliver(Data("\r\n[openpty 失败]\r\n".utf8))
             return
         }
         masterFD = master
+        let fd = master
         applyWindowSize(fd: master)
 
         var args = [
@@ -86,7 +117,7 @@ final class TerminalSession: ObservableObject {
 
         guard status == 0 else {
             lastError = "ssh spawn 失败 (\(status))"
-            append("\r\n[ssh spawn 失败: \(status)]\r\n")
+            deliver(Data("\r\n[ssh spawn 失败: \(status)]\r\n".utf8))
             close(master)
             masterFD = -1
             return
@@ -94,10 +125,13 @@ final class TerminalSession: ObservableObject {
         childPID = pid
 
         let reap = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
-        reap.setEventHandler { [weak self] in
+        // Handlers run on .global(); without @Sendable they inherit @MainActor
+        // isolation from this class and the Swift 6 runtime traps on the
+        // executor mismatch the first time output arrives.
+        reap.setEventHandler { @Sendable [weak self] in
             reap.cancel()
             Task { @MainActor in
-                self?.append("\r\n[连接已退出]\r\n")
+                self?.deliver(Data("\r\n[连接已退出]\r\n".utf8))
                 self?.handleChildExit()
             }
         }
@@ -105,43 +139,40 @@ final class TerminalSession: ObservableObject {
         reapSource = reap
 
         let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: .global())
-        source.setEventHandler { [weak self] in
+        source.setEventHandler { @Sendable [weak self] in
             var buf = [UInt8](repeating: 0, count: 16 * 1024)
-            let n = read(master, &buf, buf.count)
+            let n = read(fd, &buf, buf.count)
             if n > 0 {
+                // Raw bytes: the emulator decodes UTF-8 itself, so a multi-byte
+                // character split across reads is no longer mangled.
                 let data = Data(buf[0..<n])
-                let text = String(decoding: data, as: UTF8.self)
                 Task { @MainActor in
-                    self?.append(text)
+                    self?.deliver(data)
                 }
-            } else if n < 0 {
-                // EAGAIN shouldn't happen on dispatch source; treat as close
-                source.cancel()
             } else {
+                // n == 0 is EOF; n < 0 treated as close too
                 source.cancel()
             }
         }
-        source.setCancelHandler {
-            close(master)
+        source.setCancelHandler { @Sendable in
+            close(fd)
         }
         source.resume()
         readerSource = source
         isRunning = true
-        append("已连接 \(profile.displayTarget)\r\n")
+        deliver(Data("已连接 \(profile.displayTarget)\r\n".utf8))
     }
 
     func send(_ text: String) {
-        guard masterFD >= 0, isRunning else { return }
-        let data = Data(text.utf8)
-        data.withUnsafeBytes { raw in
-            _ = write(masterFD, raw.baseAddress, raw.count)
-        }
+        send(bytes: ArraySlice(Array(text.utf8)))
     }
 
-    func sendControl(_ char: Character) {
-        // Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+Z = 0x1A
-        guard let ascii = char.asciiValue else { return }
-        send(String(UnicodeScalar(ascii)))
+    /// Raw keystrokes from the emulator view.
+    func send(bytes: ArraySlice<UInt8>) {
+        guard masterFD >= 0, isRunning, !bytes.isEmpty else { return }
+        bytes.withUnsafeBufferPointer { buf in
+            _ = write(masterFD, buf.baseAddress, buf.count)
+        }
     }
 
     func resize(cols: Int, rows: Int) {
@@ -184,12 +215,5 @@ final class TerminalSession: ObservableObject {
     private func applyWindowSize(fd: Int32) {
         var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(fd, TIOCSWINSZ, &ws)
-    }
-
-    private func append(_ s: String) {
-        output += s
-        if output.count > 600_000 {
-            output = String(output.suffix(300_000))
-        }
     }
 }

@@ -15,6 +15,7 @@ struct ContentView: View {
     @ObservedObject private var root = AppRoot.shared
     @ObservedObject private var store = AppRoot.shared.store
     @ObservedObject private var session = AppRoot.shared.session
+    @State private var showTerminal = false
 
     private var selectedHost: HostProfile? {
         store.hosts.first { $0.id == session.selectedHostID }
@@ -57,23 +58,17 @@ struct ContentView: View {
                     title: conv.title,
                     subtitle: "\(host.name) · \(host.displayTarget)",
                     session: session,
-                    host: host,
-                    conversation: conv
+                    showTerminal: $showTerminal
                 )
 
-                Group {
-                    switch session.activeTab {
-                    case .agent:
-                        ChatView(session: session)
-                    case .files:
-                        FilesView(session: session)
-                    case .terminal:
-                        TerminalView(session: session, host: host)
-                    case .model:
-                        ModelPanelView(session: session)
-                    }
+                ChatView(session: session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showTerminal {
+                    Divider()
+                    TerminalView(session: session)
+                        .frame(height: 300)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView(
                     "选择一个对话",
@@ -87,13 +82,40 @@ struct ContentView: View {
     }
 }
 
+/// macOS 26's native Liquid Glass icon button; older systems keep the plain icon button.
+/// The 30×30 circle lives inside the button's label so the whole area is clickable —
+/// a frame applied outside a `.plain` button leaves the margins non-interactive.
+private struct HeaderIconButton: View {
+    let systemImage: String
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            button.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            button
+        }
+    }
+
+    private var button: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
 struct HeaderView: View {
     let title: String
     let subtitle: String
 
     @ObservedObject var session: SessionController
-    let host: HostProfile
-    let conversation: ConversationItem
+    @Binding var showTerminal: Bool
+    @State private var showModel = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -112,79 +134,32 @@ struct HeaderView: View {
 
             Spacer(minLength: 12)
 
-            Picker("", selection: Binding(
-                get: { session.activeTab },
-                set: { session.activeTab = $0 }
-            )) {
-                ForEach(WorkspaceTab.allCases) { tab in
-                    Label(tab.rawValue, systemImage: tab.systemImage)
-                        .tag(tab)
-                }
+            HeaderIconButton(
+                systemImage: showTerminal ? "terminal.fill" : "terminal",
+                help: showTerminal ? "收起终端" : "展开终端"
+            ) {
+                withAnimation(.easeInOut(duration: 0.15)) { showTerminal.toggle() }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
+            .foregroundStyle(showTerminal ? Color.accentColor : Color.secondary)
 
-            ConnectionControls(
-                session: session,
-                conversation: conversation
-            )
+            HeaderIconButton(systemImage: "cpu", help: "远程模型配置") {
+                showModel.toggle()
+            }
+            .sheet(isPresented: $showModel) {
+                VStack(spacing: 0) {
+                    ModelPanelView(session: session)
+                    Divider()
+                    HStack {
+                        Spacer()
+                        Button("完成") { showModel = false }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    .padding(12)
+                }
+                .frame(width: 480, height: 560)
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 56)
-    }
-}
-
-/// 标题栏右侧：状态点 + 连接/断开
-struct ConnectionControls: View {
-    @ObservedObject var session: SessionController
-    let conversation: ConversationItem
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
-
-            switch session.status {
-            case .connected:
-                Button {
-                    Task {
-                        await session.disconnectCurrentHost()
-                    }
-                } label: {
-                    Text("断开")
-                }
-
-            case .connecting:
-                ProgressView()
-                    .controlSize(.small)
-
-            default:
-                Button {
-                    session.selectConversation(
-                        id: conversation.id,
-                        store: AppRoot.shared.store
-                    )
-                } label: {
-                    Text("连接")
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(.horizontal, 8)
-    }
-
-    private var statusDotColor: Color {
-        switch session.status {
-        case .connected:
-            return .green
-        case .connecting:
-            return .yellow
-        case .failed:
-            return .red
-        case .idle:
-            return Color.secondary.opacity(0.5)
-        }
     }
 }
