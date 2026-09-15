@@ -65,7 +65,9 @@ final class SessionController: ObservableObject {
     @Published var chatMessages: [ChatMessage] = []
     @Published var composerText: String = ""
     @Published var composerImages: [AttachedImage] = []
-    @Published var isAgentBusy = false
+    @Published var isAgentBusy = false {
+        didSet { mirrorBusyState() }
+    }
     /// Slash command names reported by the remote Claude `system/init` payload.
     @Published var remoteSlashCommandNames: [String] = []
     /// Only the in-flight thinking stream; past thinking stays on messages but is not shown.
@@ -123,6 +125,9 @@ final class SessionController: ObservableObject {
     private var connectingHostIDs: Set<UUID> = []
     /// Published mirror of hostSSH keys so sidebar status refreshes without a workspace change.
     @Published private(set) var connectedHostIDs: Set<UUID> = []
+    /// Conversations with a running agent turn, including ones the user has switched away from.
+    /// `isAgentBusy` only describes the active conversation, so this is what the sidebar reads.
+    @Published private(set) var busyConversationIDs: Set<UUID> = []
     private var activeConversationID: UUID?
     private weak var store: HostStore?
 
@@ -130,6 +135,21 @@ final class SessionController: ObservableObject {
 
     func bind(store: HostStore) {
         self.store = store
+    }
+
+    /// `isAgentBusy` describes whichever conversation is active *now*, so every write to it is
+    /// attributed to the active row. Background turns are cleared from the event handlers instead.
+    private func mirrorBusyState() {
+        guard let id = activeConversationID else { return }
+        setBusy(isAgentBusy, conversationID: id)
+    }
+
+    private func setBusy(_ busy: Bool, conversationID: UUID) {
+        if busy {
+            busyConversationIDs.insert(conversationID)
+        } else {
+            busyConversationIDs.remove(conversationID)
+        }
     }
 
     func selectConversation(id: UUID?, store: HostStore) {
@@ -241,6 +261,7 @@ final class SessionController: ObservableObject {
 
     func removeConversation(id: UUID, store: HostStore) {
         let snap = workspaces.removeValue(forKey: id)
+        busyConversationIDs.remove(id)
         store.removeConversation(id: id)
         Task {
             await snap?.bridge?.stop()
@@ -257,6 +278,7 @@ final class SessionController: ObservableObject {
         let convIDs = store.conversations(projectID: id).map(\.id)
         for cid in convIDs {
             let snap = workspaces.removeValue(forKey: cid)
+            busyConversationIDs.remove(cid)
             Task {
                 await snap?.bridge?.stop()
                 snap?.terminals.forEach { $0.stop() }
@@ -274,6 +296,7 @@ final class SessionController: ObservableObject {
         let convIDs = store.conversations.filter { $0.hostID == id }.map(\.id)
         for cid in convIDs {
             let snap = workspaces.removeValue(forKey: cid)
+            busyConversationIDs.remove(cid)
             Task {
                 await snap?.bridge?.stop()
                 snap?.terminals.forEach { $0.stop() }
@@ -906,9 +929,11 @@ final class SessionController: ObservableObject {
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
             snap.isAgentBusy = false
+            setBusy(false, conversationID: conversationID)
         case .done:
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
             snap.isAgentBusy = false
+            setBusy(false, conversationID: conversationID)
         case .slashCommands:
             break
         case .contextUsage(let used, let total, let isEstimate):

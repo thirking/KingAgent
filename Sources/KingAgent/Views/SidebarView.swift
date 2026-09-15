@@ -263,13 +263,16 @@ struct SidebarView: View {
     @ViewBuilder
     private func conversationRow(_ conv: ConversationItem) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            Image(systemName: conv.agentKind.systemImage)
+            AgentKindIcon(kind: conv.agentKind)
                 .foregroundStyle(session.selectedConversationID == conv.id ? Color.accentColor : .secondary)
-                .frame(width: 16, height: 16)
             Text(conv.title)
                 .font(.callout)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if session.busyConversationIDs.contains(conv.id) {
+                ProgressView()
+                    .controlSize(.mini)
+            }
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
@@ -481,7 +484,12 @@ struct NewConversationSheet: View {
             Form {
                 Picker("Agent", selection: $session.newConversationAgentKind) {
                     ForEach(AgentKind.allCases) { kind in
-                        Label(kind.displayName, systemImage: kind.systemImage).tag(kind)
+                        Label {
+                            Text(kind.displayName)
+                        } icon: {
+                            AgentKindIcon(kind: kind, size: 14)
+                        }
+                        .tag(kind)
                     }
                 }
 

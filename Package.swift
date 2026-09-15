@@ -15,7 +15,10 @@ let package = Package(
             ],
             path: "Sources/KingAgent",
             resources: [
-                .copy("Resources/AppIcon.png")
+                .copy("Resources/AppIcon.png"),
+                .copy("Resources/claude.png"),
+                .copy("Resources/grok.png"),
+                .copy("Resources/codex.png"),
             ]
         )
     ]
