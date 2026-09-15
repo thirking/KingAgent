@@ -164,7 +164,14 @@ final class HostStore: ObservableObject {
     func updateConversation(_ item: ConversationItem) {
         guard let idx = conversations.firstIndex(where: { $0.id == item.id }) else { return }
         var next = item
-        next.updatedAt = Date()
+        let old = conversations[idx]
+        // Sidebar order is driven by updatedAt; only re-stamp on real content
+        // changes so switch-away persists / claudeSessionID syncs don't reorder.
+        if next.messages == old.messages && next.title == old.title {
+            next.updatedAt = old.updatedAt
+        } else {
+            next.updatedAt = Date()
+        }
         conversations[idx] = next
         save()
     }
@@ -177,7 +184,6 @@ final class HostStore: ObservableObject {
     func renameConversation(id: UUID, title: String) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[idx].title = title
-        conversations[idx].updatedAt = Date()
         save()
     }
 
