@@ -1072,11 +1072,11 @@ struct ToolBatchCard: View {
             }
         }
         var parts: [String] = []
-        if read > 0 { parts.append("读取 \(read) 文件") }
+        if read > 0 { parts.append("读取 \(read) 个文件") }
         if search > 0 { parts.append("搜索 \(search) 次") }
-        if edit > 0 { parts.append("编辑 \(edit) 文件") }
-        if run > 0 { parts.append("运行 \(run) 命令") }
-        if other > 0 { parts.append("其他 \(other)") }
+        if edit > 0 { parts.append("编辑 \(edit) 个文件") }
+        if run > 0 { parts.append("运行 \(run) 个命令") }
+        if other > 0 { parts.append("执行 \(other) 个其他操作") }
         var text = parts.joined(separator: "，")
         if runningCount > 0 {
             text += " · 运行中 \(runningCount)"
@@ -1131,10 +1131,6 @@ private struct ToolListRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                if tool.isRunning {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
                 Image(systemName: tool.systemImage)
                     .font(.body)
                     .frame(width: 16)
@@ -1142,6 +1138,10 @@ private struct ToolListRow: View {
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if tool.isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.body.weight(.semibold))
             }
