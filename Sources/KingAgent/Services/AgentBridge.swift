@@ -399,10 +399,35 @@ actor AgentBridge {
                 let err = (obj["error"] as? String) ?? "agent error"
                 return [.error(err)]
             }
-            return [.done]
+            var events: [RemoteAgentEvent] = []
+            if let usage = contextUsage(from: obj) {
+                events.append(usage)
+            }
+            events.append(.done)
+            return events
         default:
             return [.system(raw)]
         }
+    }
+
+    /// `result` carries the turn's final API usage plus a window size per model. The three
+    /// input counters are disjoint, so their sum is the whole prompt; adding the output gives
+    /// how much of the window the conversation now occupies.
+    private static func contextUsage(from result: [String: Any]) -> RemoteAgentEvent? {
+        guard let usage = result["usage"] as? [String: Any] else { return nil }
+        let used = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
+            .compactMap { usage[$0] as? Int }
+            .reduce(0, +)
+        guard used > 0 else { return nil }
+        // Subagents log their own entry; the widest window is the one the conversation runs in.
+        guard let modelUsage = result["modelUsage"] as? [String: Any] else { return nil }
+        var total = 0
+        for entry in modelUsage.values {
+            guard let window = (entry as? [String: Any])?["contextWindow"] as? Int else { continue }
+            total = max(total, window)
+        }
+        guard total > 0 else { return nil }
+        return .contextUsage(used: used, total: total)
     }
 
     private static func parseGrok(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {

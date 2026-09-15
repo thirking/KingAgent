@@ -374,6 +374,10 @@ struct ChatView: View {
 
                     Spacer(minLength: 0)
 
+                    if let usage = session.contextUsage {
+                        ContextUsageRing(usage: usage)
+                    }
+
                     if host.agentKind != .shell {
                         modelMenu
                     }
@@ -503,6 +507,48 @@ struct ChatView: View {
                 .help("发送（Enter）")
             }
         }
+    }
+}
+
+/// Context-window fill for the live conversation; hovering reveals the exact numbers.
+private struct ContextUsageRing: View {
+    let usage: ContextUsage
+    @State private var showDetail = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.primary.opacity(0.12), lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: usage.fraction)
+                .stroke(Color.primary.opacity(0.6), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 18, height: 18)
+        .contentShape(Circle())
+        .onHover { showDetail = $0 }
+        .popover(isPresented: $showDetail, arrowEdge: .bottom) {
+            ContextUsageDetail(usage: usage)
+        }
+    }
+}
+
+private struct ContextUsageDetail: View {
+    let usage: ContextUsage
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("上下文用量")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text("\(usage.usedPercentLabel)%已用(剩余\(usage.remainingPercentLabel)%)")
+                .font(.system(.callout, design: .monospaced))
+            Text("已用\(usage.usedTokensLabel),共\(usage.totalTokensLabel)")
+                .font(.system(.callout, design: .monospaced))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .fixedSize()
     }
 }
 

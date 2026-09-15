@@ -61,6 +61,7 @@ struct ConversationWorkspace {
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
     var thinkingEffort: ThinkingEffort = .high
+    var contextUsage: ContextUsage? = nil
 }
 
 @MainActor
@@ -100,6 +101,8 @@ final class SessionController: ObservableObject {
     @Published var modelStatus: String = ""
     @Published var modelError: String?
     @Published var thinkingEffort: ThinkingEffort = .high
+    /// Context-window fill for the active conversation; nil until Claude reports a `result`.
+    @Published var contextUsage: ContextUsage?
 
     @Published var terminal: TerminalSession?
 
@@ -329,7 +332,8 @@ final class SessionController: ObservableObject {
             modelError: modelError,
             agentKind: agentKind,
             streamBuffer: streamBuffer,
-            thinkingEffort: thinkingEffort
+            thinkingEffort: thinkingEffort,
+            contextUsage: contextUsage
         )
     }
 
@@ -374,6 +378,7 @@ final class SessionController: ObservableObject {
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
         thinkingEffort = s.thinkingEffort
+        contextUsage = s.contextUsage
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
@@ -821,6 +826,8 @@ final class SessionController: ObservableObject {
             snap.isAgentBusy = false
         case .slashCommands:
             break
+        case .contextUsage(let used, let total):
+            snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total)
         }
         workspaces[conversationID] = snap
         if let store {
@@ -906,6 +913,8 @@ final class SessionController: ObservableObject {
             isAgentBusy = false
         case .slashCommands(let names):
             remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
+        case .contextUsage(let used, let total):
+            contextUsage = ContextUsage(usedTokens: used, totalTokens: total)
         }
     }
 

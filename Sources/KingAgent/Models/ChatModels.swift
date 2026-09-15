@@ -56,6 +56,43 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var createdAt = Date()
 }
 
+/// How full the model's context window is. Only built when both numbers are known,
+/// so the ring never renders a percentage of an unknown window.
+struct ContextUsage: Equatable, Sendable {
+    var usedTokens: Int
+    var totalTokens: Int
+
+    var fraction: Double {
+        guard totalTokens > 0 else { return 0 }
+        return min(1, max(0, Double(usedTokens) / Double(totalTokens)))
+    }
+
+    var usedPercentLabel: String { Self.percentLabel(fraction) }
+
+    var remainingPercentLabel: String { Self.percentLabel(1 - fraction) }
+
+    var usedTokensLabel: String { Self.tokenLabel(usedTokens) }
+
+    var totalTokensLabel: String { Self.tokenLabel(totalTokens) }
+
+    /// `0.1864` → `"18.6"`.
+    private static func percentLabel(_ value: Double) -> String {
+        String(format: "%.1f", value * 100)
+    }
+
+    /// `186_400` → `"186.4K"`, `1_000_000` → `"1.0M"`.
+    private static func tokenLabel(_ count: Int) -> String {
+        switch count {
+        case 1_000_000...:
+            return String(format: "%.1fM", Double(count) / 1_000_000)
+        case 1_000...:
+            return String(format: "%.1fK", Double(count) / 1_000)
+        default:
+            return "\(count)"
+        }
+    }
+}
+
 enum RemoteAgentEvent: Sendable {
     case textDelta(String)
     case assistantText(String)
@@ -67,4 +104,6 @@ enum RemoteAgentEvent: Sendable {
     case done
     /// Names from Claude `system/init` `slash_commands`.
     case slashCommands([String])
+    /// Context-window fill, reported by Claude's `result` event.
+    case contextUsage(used: Int, total: Int)
 }
