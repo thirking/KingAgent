@@ -1013,7 +1013,12 @@ private extension ToolCallRecord {
         }
     }
 
-    /// Compact label for the tool list row, e.g. "读取 xx.cs" / "搜索 foo" / "运行命令".
+    /// Model-authored one-liner for the call, e.g. "查找所有未使用的导入".
+    var toolDescription: String? {
+        Self.jsonStringValue(in: input, key: "description").flatMap(Self.trimmedNonEmpty)
+    }
+
+    /// The argument that names the call — shown as the title when there is no `description`.
     var listLabel: String {
         let hint = Self.pathHint(from: input)
         switch category {
@@ -1030,31 +1035,47 @@ private extension ToolCallRecord {
         }
     }
 
-    private static func pathHint(from input: String) -> String? {
+    /// Expanded input half: the model's `description` as a leading `#` line, then the
+    /// argument that identifies the call. Falls back to the raw input when there is no
+    /// recognizable argument key, so the block never hides what was actually sent.
+    var inputBlockText: String {
+        guard !input.isEmpty else { return "" }
+        var lines: [String] = []
+        if let description = toolDescription {
+            lines.append("# \(description)")
+        }
+        lines.append(Self.pathHint(from: input, limit: nil) ?? input)
+        return lines.joined(separator: "\n")
+    }
+
+    private static func pathHint(from input: String, limit: Int? = 48) -> String? {
         guard !input.isEmpty else { return nil }
-        let keys = ["file_path", "filePath", "path", "notebook_path", "command", "cmd", "pattern", "query", "glob"]
+        // `description` is the title, not the identifier — skip it when picking one.
+        let keys = ["command", "cmd", "file_path", "filePath", "path", "notebook_path", "pattern", "query", "glob"]
         for key in keys {
-            if let value = firstJSONStringValue(in: input, key: key) {
+            if let value = jsonStringValue(in: input, key: key) {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                if trimmed.count > 48 {
-                    return "…" + String(trimmed.suffix(47))
-                }
-                return trimmed
+                guard let limit, trimmed.count > limit else { return trimmed }
+                return "…" + String(trimmed.suffix(limit - 1))
             }
         }
         return nil
     }
 
-    private static func firstJSONStringValue(in text: String, key: String) -> String? {
-        // Input is pretty-printed JSON from the bridge; pull "key" : "value" without a full parse.
-        let pattern = "\"\(key)\"\\s*:\\s*\"([^\"]+)\""
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges >= 2,
-              let valueRange = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[valueRange])
+    private static func trimmedNonEmpty(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func jsonStringValue(in text: String, key: String) -> String? {
+        // Input is pretty-printed JSON from the bridge. Parse it instead of regex-matching:
+        // a pattern that stops at the first `"` truncates every command containing a quote.
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = object[key] as? String else { return nil }
+        return value
     }
 }
 
@@ -1146,7 +1167,7 @@ private struct ToolListRow: View {
                 Image(systemName: tool.systemImage)
                     .font(.body)
                     .frame(width: 16)
-                Text(tool.listLabel)
+                Text(tool.toolDescription ?? tool.listLabel)
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -1163,7 +1184,6 @@ private struct ToolListRow: View {
 
             if isExpanded {
                 tool.detailBody
-                    .padding(.leading, 12)
             }
         }
         .padding(.vertical, 2)
@@ -1171,34 +1191,52 @@ private struct ToolListRow: View {
 }
 
 private extension ToolCallRecord {
+    /// The two halves of an expanded call: what was sent, then what came back.
     @ViewBuilder
     var detailBody: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !input.isEmpty {
-                Text("输入")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    Text(input)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 120)
+            if !inputBlockText.isEmpty {
+                ToolDetailBlock(kind: .input, text: inputBlockText)
             }
             if !output.isEmpty {
-                Text("输出")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    Text(output)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 160)
+                ToolDetailBlock(kind: .output, text: output)
             }
         }
+    }
+}
+
+/// One half of an expanded call. Stretches to the available width and grows with its
+/// content up to `maxHeight`, past which it scrolls.
+private struct ToolDetailBlock: View {
+    enum Kind {
+        case input
+        case output
+    }
+
+    let kind: Kind
+    let text: String
+
+    var body: some View {
+        ScrollView(.vertical) {
+            Text(text)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Without this the block stays height-flexible and a sibling VStack splits the
+        // available height between the input and output blocks, clipping both.
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: kind == .input ? 200 : 280, alignment: .top)
+        .padding(.all, 6)
+        .background(kind == .input ? Color.primary.opacity(0.03) : Color.secondary.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
+        )
     }
 }
 
