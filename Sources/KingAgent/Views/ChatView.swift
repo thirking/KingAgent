@@ -45,12 +45,18 @@ final class PasteAwareTextView: NSTextView {
 }
 
 /// Text editor that maps Return to send and Control-Return to newline.
+/// When the slash picker is open, Return confirms a command and arrows move the selection.
 struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var isEditable: Bool
     var onSubmit: () -> Void
     var canSubmit: () -> Bool
     var onPasteImages: ([AttachedImage]) -> Void
+    var isSlashMenuOpen: () -> Bool = { false }
+    var onSlashMoveUp: () -> Void = {}
+    var onSlashMoveDown: () -> Void = {}
+    var onSlashConfirm: () -> Void = {}
+    var onSlashCancel: () -> Void = {}
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -100,10 +106,9 @@ struct ComposerEditor: NSViewRepresentable {
             coordinator?.parent.onPasteImages(images)
         }
         if textView.string != text {
-            let selected = textView.selectedRange()
+            // External replace (slash confirm, clear): keep caret at end.
             textView.string = text
-            let length = (textView.string as NSString).length
-            textView.setSelectedRange(NSRange(location: min(selected.location, length), length: 0))
+            textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
         }
         textView.isEditable = isEditable
     }
@@ -128,6 +133,24 @@ struct ComposerEditor: NSViewRepresentable {
                 textView.insertText("\n", replacementRange: textView.selectedRange())
                 return true
             }
+            if parent.isSlashMenuOpen() {
+                switch commandSelector {
+                case #selector(NSResponder.moveUp(_:)):
+                    parent.onSlashMoveUp()
+                    return true
+                case #selector(NSResponder.moveDown(_:)):
+                    parent.onSlashMoveDown()
+                    return true
+                case #selector(NSResponder.insertNewline(_:)):
+                    parent.onSlashConfirm()
+                    return true
+                case #selector(NSResponder.cancelOperation(_:)):
+                    parent.onSlashCancel()
+                    return true
+                default:
+                    return false
+                }
+            }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
                 return false
             }
@@ -144,6 +167,35 @@ struct ChatView: View {
     @ObservedObject var session: SessionController
     let host: HostProfile
     @State private var previewImage: AttachedImage?
+    @State private var slashIndex = 0
+
+    private var slashCatalog: [SlashCommand] {
+        SlashCommands.resolved(remoteNames: session.remoteSlashCommandNames)
+    }
+
+    private var slashMatches: [SlashCommand] {
+        guard let query = SlashCommands.query(from: session.composerText) else { return [] }
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return slashCatalog }
+        return slashCatalog.filter {
+            $0.name.lowercased().hasPrefix(q) || $0.name.lowercased().contains(q)
+        }
+    }
+
+    private var showSlashMenu: Bool {
+        !slashMatches.isEmpty
+    }
+
+    private func confirmSlashCommand() {
+        guard slashIndex >= 0, slashIndex < slashMatches.count else { return }
+        session.composerText = slashMatches[slashIndex].display + " "
+    }
+
+    private func moveSlashSelection(_ delta: Int) {
+        guard !slashMatches.isEmpty else { return }
+        let count = slashMatches.count
+        slashIndex = ((slashIndex + delta) % count + count) % count
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -183,12 +235,17 @@ struct ChatView: View {
         .sheet(item: $previewImage) { img in
             ImagePreviewSheet(image: img)
         }
+        .onChange(of: session.composerText) { _, _ in
+            if slashIndex >= slashMatches.count {
+                slashIndex = 0
+            }
+        }
     }
 
     /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
     private var visibleMessages: [ChatMessage] {
         session.chatMessages.filter { message in
-            message.role != .system || message.isError
+            message.role != .system || message.isError || message.isTip
         }
     }
 
@@ -245,77 +302,97 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        VStack(spacing: 0) {
-            if !session.composerImages.isEmpty {
-                ComposerImageStrip(
-                    images: session.composerImages,
-                    onRemove: { session.removeComposerImage(id: $0) },
-                    onPreview: { previewImage = $0 }
-                )
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-            }
-
-            ComposerEditor(
-                text: $session.composerText,
-                isEditable: true,
-                onSubmit: {
-                    Task { await session.sendPrompt(session.composerText, host: host) }
-                },
-                canSubmit: { canSend },
-                onPasteImages: { session.addComposerImages($0) }
-            )
-            .font(.body)
-            .frame(minHeight: 56, maxHeight: 120)
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-
-            HStack(spacing: 10) {
-                Button {
-                    let images = ImagePasteSupport.images(from: NSPasteboard.general)
-                    if images.isEmpty {
-                        NSSound.beep()
-                    } else {
-                        session.addComposerImages(images)
+        VStack(alignment: .leading, spacing: 0) {
+            if showSlashMenu {
+                SlashCommandMenu(
+                    commands: slashMatches,
+                    selectedIndex: slashIndex,
+                    onSelect: { cmd in
+                        session.composerText = cmd.display + " "
                     }
-                } label: {
-                    Image(systemName: "doc.on.clipboard")
-                }
-                .buttonStyle(.borderless)
-                .help("从剪贴板粘贴图片（截图 / 复制的图片文件）")
-
-                Button {
-                    chooseImageFiles()
-                } label: {
-                    Image(systemName: "photo.on.rectangle")
-                }
-                .buttonStyle(.borderless)
-                .help("选择本地图片文件")
-
-                Text("可粘贴截图或图片文件")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-
-                Spacer(minLength: 0)
-
-                if host.agentKind != .shell {
-                    modelMenu
-                }
-                thinkingMenu
-                sendButton
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+
+            VStack(alignment: .leading, spacing: 0) {
+                if !session.composerImages.isEmpty {
+                    ComposerImageStrip(
+                        images: session.composerImages,
+                        onRemove: { session.removeComposerImage(id: $0) },
+                        onPreview: { previewImage = $0 }
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                }
+
+                ComposerEditor(
+                    text: $session.composerText,
+                    isEditable: true,
+                    onSubmit: {
+                        Task { await session.sendPrompt(session.composerText, host: host) }
+                    },
+                    canSubmit: { canSend },
+                    onPasteImages: { session.addComposerImages($0) },
+                    isSlashMenuOpen: { showSlashMenu },
+                    onSlashMoveUp: { moveSlashSelection(-1) },
+                    onSlashMoveDown: { moveSlashSelection(1) },
+                    onSlashConfirm: { confirmSlashCommand() },
+                    onSlashCancel: { session.composerText = "" }
+                )
+                .font(.body)
+                .frame(minHeight: 56, maxHeight: 120)
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+
+                HStack(spacing: 10) {
+                    Button {
+                        let images = ImagePasteSupport.images(from: NSPasteboard.general)
+                        if images.isEmpty {
+                            NSSound.beep()
+                        } else {
+                            session.addComposerImages(images)
+                        }
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("从剪贴板粘贴图片（截图 / 复制的图片文件）")
+
+                    Button {
+                        chooseImageFiles()
+                    } label: {
+                        Image(systemName: "photo.on.rectangle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("选择本地图片文件")
+
+                    Text("可粘贴截图或图片文件")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+
+                    Spacer(minLength: 0)
+
+                    if host.agentKind != .shell {
+                        modelMenu
+                    }
+                    thinkingMenu
+                    sendButton
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.primary.opacity(0.1))
+            )
+            .padding(12)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color(nsColor: .textBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.primary.opacity(0.1))
-        )
-        .padding(12)
         .background(.bar)
     }
 
@@ -429,46 +506,134 @@ struct ChatView: View {
     }
 }
 
+struct SlashCommandMenu: View {
+    let commands: [SlashCommand]
+    let selectedIndex: Int
+    let onSelect: (SlashCommand) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("命令")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
+                            SlashCommandRow(command: command, isSelected: index == selectedIndex)
+                                .id(command.id)
+                                .contentShape(Rectangle())
+                                .onTapGesture { onSelect(command) }
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(maxHeight: 300)
+                .onChange(of: selectedIndex) { _, index in
+                    guard index >= 0, index < commands.count else { return }
+                    proxy.scrollTo(commands[index].id, anchor: .center)
+                }
+            }
+        }
+        .frame(minWidth: 440, maxWidth: 640, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color(nsColor: .windowBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.12))
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
+    }
+}
+
+private struct SlashCommandRow: View {
+    let command: SlashCommand
+    let isSelected: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(command.display)
+                .font(.system(.callout, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+
+            if !command.summary.isEmpty {
+                Text(command.summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(command.category.label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.primary.opacity(0.10) : Color.clear)
+        )
+    }
+}
+
 struct MessageBubble: View {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            avatar
-            VStack(alignment: .leading, spacing: 6) {
-                Text(roleTitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if !message.images.isEmpty {
-                    MessageImageStrip(images: message.images, onPreview: onPreviewImage)
-                } else if message.imagePlaceholderCount > 0 {
-                    Label("\(message.imagePlaceholderCount) 张图片（未随会话持久化）", systemImage: "photo")
+        if message.isTip {
+            CenteredTipView(message: message)
+        } else {
+            HStack(alignment: .top, spacing: 10) {
+                avatar
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(roleTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
-                }
 
-                if !message.text.isEmpty {
-                    Group {
-                        if message.role == .assistant {
-                            MarkdownBody(source: message.text)
-                        } else {
-                            Text(message.text)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    if !message.images.isEmpty {
+                        MessageImageStrip(images: message.images, onPreview: onPreviewImage)
+                    } else if message.imagePlaceholderCount > 0 {
+                        Label("\(message.imagePlaceholderCount) 张图片（未随会话持久化）", systemImage: "photo")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
                     }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(bubbleBackground))
-                    .foregroundStyle(message.isError ? Color.red : Color.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
 
-                if !message.toolCalls.isEmpty {
-                    ToolBatchCard(tools: message.toolCalls)
+                    if !message.text.isEmpty {
+                        Group {
+                            if message.role == .assistant {
+                                MarkdownBody(source: message.text)
+                            } else {
+                                Text(message.text)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(bubbleBackground))
+                        .foregroundStyle(message.isError ? Color.red : Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if !message.toolCalls.isEmpty {
+                        ToolBatchCard(tools: message.toolCalls)
+                    }
                 }
             }
         }
@@ -515,6 +680,58 @@ struct MessageBubble: View {
         case .system: return Color.secondary.opacity(0.08)
         default: return Color.primary.opacity(0.04)
         }
+    }
+}
+
+/// Centered status pill for compact progress / success / failure.
+struct CenteredTipView: View {
+    let message: ChatMessage
+
+    private var tint: Color {
+        message.isError ? Color.orange : Color.secondary
+    }
+
+    private var isProgress: Bool {
+        !message.isError && message.text.contains("正在")
+    }
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 32)
+            HStack(spacing: 6) {
+                if isProgress {
+                    SpinningIcon()
+                } else {
+                    Image(systemName: message.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                }
+                Text(message.text)
+                    .textSelection(.enabled)
+            }
+            .font(.callout)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Capsule().fill(tint.opacity(0.12)))
+            Spacer(minLength: 32)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct SpinningIcon: View {
+    @State private var spin = false
+
+    var body: some View {
+        Image(systemName: "arrow.triangle.2.circlepath")
+            .rotationEffect(.degrees(spin ? 360 : 0))
+            .task {
+                // Start after the first frame; a repeatForever animation attached during
+                // the initial render is sometimes dropped by SwiftUI.
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                withAnimation(.linear(duration: 1).repeatForever(autoreverses: false)) {
+                    spin = true
+                }
+            }
     }
 }
 

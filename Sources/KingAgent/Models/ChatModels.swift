@@ -51,6 +51,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     /// Restored-from-disk count when `images` is empty (bytes not persisted).
     var imagePlaceholderCount: Int = 0
     var isError: Bool = false
+    /// Centered status pill (compact result, etc.) instead of a left bubble.
+    var isTip: Bool = false
     var createdAt = Date()
 }
 
@@ -63,4 +65,6 @@ enum RemoteAgentEvent: Sendable {
     case system(String)
     case error(String)
     case done
+    /// Names from Claude `system/init` `slash_commands`.
+    case slashCommands([String])
 }

@@ -74,18 +74,6 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let projectID = session.selectedProjectID,
-                      let project = store.project(id: projectID) {
-                ContentUnavailableView {
-                    Label(project.name, systemImage: "folder")
-                } description: {
-                    Text("已选中项目")
-                } actions: {
-                    Button("新建对话") {
-                        session.createConversationInProject(projectID: project.id, store: store)
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
             } else {
                 ContentUnavailableView(
                     "选择一个对话",

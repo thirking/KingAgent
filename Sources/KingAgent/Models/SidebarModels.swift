@@ -35,6 +35,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     var text: String
     var thinking: String = ""
     var isError: Bool = false
+    var isTip: Bool = false
     /// Legacy single-tool fields; kept so old tree.json still decodes.
     var toolName: String = ""
     var toolInput: String = ""
@@ -48,6 +49,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.text = message.text
         self.thinking = message.thinking
         self.isError = message.isError
+        self.isTip = message.isTip
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.toolCalls = message.toolCalls.map {
             StoredToolCall(name: $0.name, input: $0.input, output: $0.output)
@@ -61,6 +63,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
 
     func asChatMessage() -> ChatMessage {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
+        msg.isTip = isTip
         msg.imagePlaceholderCount = imageCount
         if !toolCalls.isEmpty {
             msg.toolCalls = toolCalls.map {

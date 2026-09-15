@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
-/// Rows are flattened; conversation and project rows are selectable.
+/// Rows are flattened; only conversation rows are selectable. Host/project rows expand/collapse.
 struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
@@ -12,7 +12,7 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: Binding(
-            get: { session.selectedConversationID ?? session.selectedProjectID },
+            get: { session.selectedConversationID },
             set: { newValue in
                 guard let newValue else {
                     session.selectedConversationID = nil
@@ -20,8 +20,6 @@ struct SidebarView: View {
                 }
                 if store.conversation(id: newValue) != nil {
                     session.selectConversation(id: newValue, store: store)
-                } else if store.project(id: newValue) != nil {
-                    session.selectProject(id: newValue, store: store)
                 }
             }
         )) {
@@ -93,7 +91,8 @@ struct SidebarView: View {
                 .selectionDisabled()
         case .project(let project):
             projectLabel(project, isExpanded: row.isExpanded)
-                .tag(project.id)
+                // Project rows only expand/collapse; never change conversation selection.
+                .selectionDisabled()
                 .padding(.leading, 12)
         case .conversation(let conv):
             conversationRow(conv)
@@ -190,22 +189,33 @@ struct SidebarView: View {
     private func projectLabel(_ project: ProjectItem, isExpanded: Bool) -> some View {
         let isHovered = session.hoveredProjectID == project.id
         HStack(alignment: .center, spacing: 6) {
-            SidebarDisclosureChevron(isExpanded: isExpanded) {
-                toggleProject(project.id)
+            HStack(alignment: .center, spacing: 6) {
+                // Chevron is visual-only; the whole title area toggles expansion.
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 32)
+                Image(systemName: "folder")
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 16, height: 16)
+                if renamingProjectID == project.id {
+                    TextField("项目名称", text: $renameProjectText)
+                        .textFieldStyle(.plain)
+                        .font(.callout.weight(.medium))
+                        .onSubmit { commitProjectRename(project.id) }
+                        .onExitCommand { renamingProjectID = nil }
+                } else {
+                    Text(project.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                }
             }
-            Image(systemName: "folder")
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 16, height: 16)
-            if renamingProjectID == project.id {
-                TextField("项目名称", text: $renameProjectText)
-                    .textFieldStyle(.plain)
-                    .font(.callout.weight(.medium))
-                    .onSubmit { commitProjectRename(project.id) }
-                    .onExitCommand { renamingProjectID = nil }
-            } else {
-                Text(project.name)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if renamingProjectID != project.id {
+                    toggleProject(project.id)
+                }
             }
             Spacer(minLength: 0)
 
@@ -313,23 +323,6 @@ private struct SidebarRow: Identifiable {
         case .emptyHostAction(let h): return "eh-\(h.id.uuidString)"
         case .emptyProjectAction(let p): return "ep-\(p.id.uuidString)"
         }
-    }
-}
-
-/// Disclosure chevron with a larger hit target, vertically centered against two-line rows.
-private struct SidebarDisclosureChevron: View {
-    let isExpanded: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }
 

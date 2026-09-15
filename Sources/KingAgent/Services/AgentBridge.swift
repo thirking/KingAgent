@@ -303,7 +303,29 @@ actor AgentBridge {
             switch subtype {
             case "init":
                 let sid = obj["session_id"] as? String
-                return [.system("会话已就绪" + (sid.map { " · \($0.prefix(8))" } ?? ""))]
+                var events: [RemoteAgentEvent] = []
+                if let cmds = obj["slash_commands"] as? [String], !cmds.isEmpty {
+                    events.append(.slashCommands(cmds))
+                }
+                events.append(.system("会话已就绪" + (sid.map { " · \($0.prefix(8))" } ?? "")))
+                return events
+            case "status":
+                // `/compact` reports progress/failure here; without this the UI looks silent.
+                if obj["status"] as? String == "compacting" {
+                    return [.system("正在压缩上下文…")]
+                }
+                if let compactResult = obj["compact_result"] as? String {
+                    if compactResult == "failed" {
+                        let err = (obj["compact_error"] as? String) ?? "未知原因"
+                        return [.system("压缩失败：\(err)")]
+                    }
+                    return [.system("上下文已压缩")]
+                }
+                return []
+            case "compact_boundary":
+                // Successful `/compact` reports here (not via status).
+                let pre = (obj["compact_metadata"] as? [String: Any])?["pre_tokens"] as? Int
+                return [.system(pre.map { "上下文已压缩（压缩前 \($0) tokens）" } ?? "上下文已压缩")]
             case "api_retry":
                 let attempt = obj["attempt"] as? Int ?? 0
                 let max = obj["max_retries"] as? Int ?? 0

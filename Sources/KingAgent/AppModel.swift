@@ -83,6 +83,8 @@ final class SessionController: ObservableObject {
     @Published var composerText: String = ""
     @Published var composerImages: [AttachedImage] = []
     @Published var isAgentBusy = false
+    /// Slash command names reported by the remote Claude `system/init` payload.
+    @Published var remoteSlashCommandNames: [String] = []
     /// Only the in-flight thinking stream; past thinking stays on messages but is not shown.
     @Published var liveThinking: String = ""
 
@@ -115,6 +117,10 @@ final class SessionController: ObservableObject {
     private var streamBuffer: ChatMessage?
     private var bridgeIsStarted = false
     private var agentKind: AgentKind = .claude
+    /// After a failed `/compact`, the next assistant line often repeats the same reason — skip it.
+    private var suppressNextAssistantContaining: String?
+    /// The single in-flight `/compact` tip, updated in place as the turn progresses.
+    private var compactTipID: UUID?
     private var workspaces: [UUID: ConversationWorkspace] = [:]
     private var hostSSH: [UUID: SSHClient] = [:]
     private var connectingHostIDs: Set<UUID> = []
@@ -171,24 +177,6 @@ final class SessionController: ObservableObject {
             applyWorkspace(fresh)
             Task { await ensureConnected(host: host, conversationID: id, projectPath: project.remotePath, store: store) }
         }
-    }
-
-    /// Project row selection: highlight project, clear active conversation workspace.
-    func selectProject(id: UUID, store: HostStore) {
-        self.store = store
-        if let oldID = activeConversationID {
-            persistChatIfNeeded(conversationID: oldID, store: store)
-            workspaces[oldID] = captureWorkspace()
-            activeConversationID = nil
-        }
-        selectedConversationID = nil
-        selectedProjectID = id
-        if let project = store.project(id: id) {
-            selectedHostID = project.hostID
-            store.expandedHostIDs.insert(project.hostID)
-            store.expandedProjectIDs.insert(project.id)
-        }
-        applyWorkspace(nil)
     }
 
     /// Create a new conversation under a project without opening the sheet.
@@ -387,6 +375,8 @@ final class SessionController: ObservableObject {
         streamBuffer = s.streamBuffer
         thinkingEffort = s.thinkingEffort
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
+        // Refilled by Claude `system/init`; don't leak another conversation's list.
+        remoteSlashCommandNames = []
     }
 
     private func saveWorkspaceIfNeeded() {
@@ -539,7 +529,30 @@ final class SessionController: ObservableObject {
     // MARK: - Chat
 
     private func appendSystem(_ text: String, isError: Bool = false) {
-        chatMessages.append(ChatMessage(role: .system, text: text, isError: isError))
+        chatMessages.append(Self.makeSystemMessage(text, isError: isError))
+    }
+
+    private static func makeSystemMessage(_ text: String, isError: Bool) -> ChatMessage {
+        var msg = ChatMessage(role: .system, text: text, isError: isError)
+        msg.isTip = text.contains("压缩")
+        return msg
+    }
+
+    /// `/compact` emits several events per turn (compacting → success boundary); keep one pill
+    /// that updates in place instead of stacking a new row for each event.
+    private func showCompactTip(_ text: String, isError: Bool) {
+        var msg = Self.makeSystemMessage(text, isError: isError)
+        if let id = compactTipID,
+           let index = chatMessages.firstIndex(where: { $0.id == id }) {
+            let existing = chatMessages[index].text
+            // Don't downgrade a token-bearing result to the plain one that follows it.
+            if existing.contains("tokens"), !text.contains("tokens") { return }
+            msg.id = id
+            chatMessages[index] = msg
+        } else {
+            compactTipID = msg.id
+            chatMessages.append(msg)
+        }
     }
 
     func addComposerImages(_ images: [AttachedImage]) {
@@ -593,7 +606,11 @@ final class SessionController: ObservableObject {
     func sendPrompt(_ text: String, host: HostProfile) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = composerImages
-        guard !trimmed.isEmpty || !images.isEmpty, let bridge else { return }
+        guard !trimmed.isEmpty || !images.isEmpty else { return }
+        guard let bridge else {
+            appendSystem("尚未连接 Agent，请先连接主机", isError: true)
+            return
+        }
         composerText = ""
         composerImages = []
 
@@ -791,8 +808,8 @@ final class SessionController: ObservableObject {
         case .toolEnd(_, _, let output):
             Self.applyToolEnd(output: output, to: &snap.chatMessages)
         case .system(let s):
-            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") {
-                snap.chatMessages.append(ChatMessage(role: .system, text: s, isError: s.contains("error") || s.contains("Error") || s.contains("失败")))
+            if Self.shouldShowSystemMessage(s) {
+                snap.chatMessages.append(Self.makeSystemMessage(s, isError: Self.systemLooksLikeError(s)))
             }
         case .error(let e):
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
@@ -802,11 +819,22 @@ final class SessionController: ObservableObject {
         case .done:
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
             snap.isAgentBusy = false
+        case .slashCommands:
+            break
         }
         workspaces[conversationID] = snap
         if let store {
             persistChatIfNeeded(conversationID: conversationID, store: store)
         }
+    }
+
+    private static func shouldShowSystemMessage(_ s: String) -> Bool {
+        s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error")
+            || s.contains("失败") || s.contains("压缩") || s.contains("就绪")
+    }
+
+    private static func systemLooksLikeError(_ s: String) -> Bool {
+        s.contains("error") || s.contains("Error") || s.contains("失败")
     }
 
     private static func compactError(_ e: String) -> String {
@@ -822,6 +850,13 @@ final class SessionController: ObservableObject {
     private func applyEventToLive(_ event: RemoteAgentEvent) {
         switch event {
         case .assistantText(let text):
+            if let expected = suppressNextAssistantContaining {
+                suppressNextAssistantContaining = nil
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !expected.isEmpty, trimmed.contains(expected) || expected.contains(trimmed) {
+                    return
+                }
+            }
             if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
             streamBuffer?.text += text
             liveThinking = ""
@@ -849,18 +884,28 @@ final class SessionController: ObservableObject {
                 chatMessages.append(msg)
             }
         case .system(let s):
-            if s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error") || s.contains("失败") {
-                appendSystem(s, isError: s.contains("error") || s.contains("Error") || s.contains("失败"))
+            if s.contains("压缩") {
+                showCompactTip(s, isError: Self.systemLooksLikeError(s))
+                if let range = s.range(of: "压缩失败：") {
+                    suppressNextAssistantContaining = String(s[range.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else if Self.shouldShowSystemMessage(s) {
+                appendSystem(s, isError: Self.systemLooksLikeError(s))
             }
         case .error(let e):
             flushStreamBuffer()
             liveThinking = ""
             appendSystem(Self.compactError(e), isError: true)
+            compactTipID = nil
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
             liveThinking = ""
+            compactTipID = nil
             isAgentBusy = false
+        case .slashCommands(let names):
+            remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
         }
     }
 
