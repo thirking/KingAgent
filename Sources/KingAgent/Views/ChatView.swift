@@ -1116,7 +1116,7 @@ struct ToolBatchCard: View {
                         }
                     }
                 }
-                .padding(.leading, 10)
+                .padding(.leading, 24)
             }
         }
     }
