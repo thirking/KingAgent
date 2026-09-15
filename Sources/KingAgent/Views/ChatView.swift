@@ -936,7 +936,7 @@ private extension ToolCallRecord {
         switch category {
         case .read: return "doc"
         case .search: return "magnifyingglass"
-        case .edit: return "pencil"
+        case .edit: return "pencil.line"
         case .run: return "terminal"
         case .other: return "wrench"
         }
@@ -1086,7 +1086,7 @@ private struct ToolListRow: View {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.body.weight(.semibold))
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
             .onTapGesture(perform: onToggle)
 
