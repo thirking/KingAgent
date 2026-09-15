@@ -226,7 +226,7 @@ struct ChatView: View {
                     // Not LazyVStack: its estimated content size for the same rows swung between
                     // ~1x and ~5x the real height while scrolling, which resized the scrollbar
                     // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 24) {
                         ForEach(chatRows) { row in
                             rowView(row)
                                 .id(row.id)
@@ -726,7 +726,7 @@ struct MessageBubble: View {
         } else {
             HStack(alignment: .top, spacing: 10) {
                 avatar
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(roleTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -914,7 +914,7 @@ struct AgentTurnBubble: View {
                 .background(Circle().fill(Color.purple.opacity(0.15)))
                 .foregroundStyle(Color.purple)
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 16) {
                 Text("Agent")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1097,7 +1097,7 @@ struct ToolBatchCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "wrench")
                     .font(.body)
@@ -1108,14 +1108,14 @@ struct ToolBatchCard: View {
                         .controlSize(.mini)
                 }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.body.weight(.semibold))
+                    .font(.body)
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
             .onTapGesture { isExpanded.toggle() }
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(tools) { tool in
                         ToolListRow(
                             tool: tool,
@@ -1141,7 +1141,7 @@ private struct ToolListRow: View {
     let onToggle: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: tool.systemImage)
                     .font(.body)
@@ -1155,7 +1155,7 @@ private struct ToolListRow: View {
                         .controlSize(.mini)
                 }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.body.weight(.semibold))
+                    .font(.body)
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
