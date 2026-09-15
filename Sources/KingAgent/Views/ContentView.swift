@@ -82,13 +82,14 @@ struct ContentView: View {
     }
 }
 
-/// macOS 26's native Liquid Glass icon button; older systems keep the plain icon button.
-/// The 30×30 circle lives inside the button's label so the whole area is clickable —
-/// a frame applied outside a `.plain` button leaves the margins non-interactive.
+/// macOS 26 Liquid Glass circle, Finder-style, with an explicit hover tint —
+/// `Glass.interactive()` alone never registered hover behind a `.plain` button,
+/// so the fill is driven by `onHover`. Older systems get the tint without the glass.
 private struct HeaderIconButton: View {
     let systemImage: String
     let help: String
     let action: () -> Void
+    @State private var isHovered = false
 
     var body: some View {
         if #available(macOS 26.0, *) {
@@ -103,9 +104,15 @@ private struct HeaderIconButton: View {
             Image(systemName: systemImage)
                 .frame(width: 30, height: 30)
                 .contentShape(Circle())
+                .background {
+                    Circle()
+                        .fill(Color.primary.opacity(isHovered ? 0.12 : 0))
+                }
         }
         .buttonStyle(.plain)
         .help(help)
+        .onHover { isHovered = $0 }
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
 }
 
