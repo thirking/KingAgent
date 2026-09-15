@@ -1086,14 +1086,14 @@ struct ToolBatchCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                if runningCount > 0 {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
                 Image(systemName: "wrench")
                     .font(.body)
                 Text(summary)
                     .font(.body)
+                if runningCount > 0 {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.body.weight(.semibold))
             }

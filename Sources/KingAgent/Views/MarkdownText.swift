@@ -42,11 +42,9 @@ struct MarkdownBody: View {
     private func view(for block: Block) -> some View {
         switch block {
         case .heading(let level, let text):
-            Text(text)
+            MarkdownText(markdown: text)
                 .font(headingFont(level))
                 .fontWeight(.semibold)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
         case .code(let lang, let code):
             VStack(alignment: .leading, spacing: 4) {
                 if !lang.isEmpty {
@@ -77,7 +75,111 @@ struct MarkdownBody: View {
                     }
                 }
             }
+        case .table(let header, let alignments, let rows):
+            Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 6) {
+                GridRow {
+                    ForEach(Array(header.enumerated()), id: \.offset) { index, cell in
+                        tableCell(cell, alignment: alignments[index])
+                            .fontWeight(.semibold)
+                    }
+                }
+                Divider().gridCellUnsizedAxes(.horizontal)
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { index, cell in
+                            tableCell(cell, alignment: alignments[index])
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.primary.opacity(0.05))
+            )
         }
+    }
+
+    /// 单元格撑满列宽，列对齐才有可见效果。
+    private func tableCell(_ text: String, alignment: ColumnAlignment) -> some View {
+        MarkdownText(markdown: text)
+            .frame(maxWidth: .infinity, alignment: alignment.frameAlignment)
+    }
+
+    /// ``` 或 ~~~ 围栏，长度可变，闭合围栏不短于开启围栏。
+    private struct Fence {
+        let marker: Character
+        let length: Int
+        let lang: String
+
+        static func opening(_ line: String) -> Fence? {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let marker = trimmed.first, marker == "`" || marker == "~" else { return nil }
+            let length = trimmed.prefix { $0 == marker }.count
+            guard length >= 3 else { return nil }
+            let info = trimmed.dropFirst(length).trimmingCharacters(in: .whitespaces)
+            return Fence(marker: marker, length: length, lang: info.split(separator: " ").first.map(String.init) ?? "")
+        }
+
+        func isClosing(_ line: String) -> Bool {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let run = trimmed.prefix { $0 == marker }.count
+            return run >= length && trimmed.dropFirst(run).trimmingCharacters(in: .whitespaces).isEmpty
+        }
+    }
+
+    private static func parseTable(_ lines: [String]) -> Block? {
+        guard lines.count >= 2 else { return nil }
+        let header = splitRow(lines[0])
+        let delimiters = splitRow(lines[1])
+        guard !header.isEmpty,
+              delimiters.count == header.count,
+              delimiters.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0 == "-" || $0 == ":" } })
+        else { return nil }
+        let rows = lines.dropFirst(2).map { line -> [String] in
+            var cells = splitRow(line)
+            while cells.count < header.count { cells.append("") }
+            return cells.count > header.count ? Array(cells.prefix(header.count)) : cells
+        }
+        return .table(header: header, alignments: delimiters.map(alignment(for:)), rows: rows)
+    }
+
+    /// `:--` 左对齐、`:-:` 居中、`--:` 右对齐，无冒号按左对齐。
+    private static func alignment(for delimiter: String) -> ColumnAlignment {
+        let leading = delimiter.hasPrefix(":")
+        let trailing = delimiter.hasSuffix(":")
+        if leading && trailing { return .center }
+        return trailing ? .trailing : .leading
+    }
+
+    /// 按未转义的 `|` 拆分表格行，并去掉首尾由管道符产生的空单元格。
+    private static func splitRow(_ line: String) -> [String] {
+        var cells: [String] = []
+        var cell = ""
+        var escaped = false
+        for ch in line.trimmingCharacters(in: .whitespaces) {
+            if escaped {
+                if ch != "|" { cell.append("\\") }
+                cell.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                continue
+            }
+            if ch == "|" {
+                cells.append(cell.trimmingCharacters(in: .whitespaces))
+                cell = ""
+                continue
+            }
+            cell.append(ch)
+        }
+        if escaped { cell.append("\\") }
+        cells.append(cell.trimmingCharacters(in: .whitespaces))
+        if cells.first?.isEmpty == true { cells.removeFirst() }
+        if cells.last?.isEmpty == true { cells.removeLast() }
+        return cells
     }
 
     private func headingFont(_ level: Int) -> Font {
@@ -94,14 +196,26 @@ struct MarkdownBody: View {
         case code(lang: String, code: String)
         case paragraph(String)
         case bullets([String])
+        case table(header: [String], alignments: [ColumnAlignment], rows: [[String]])
+    }
+
+    enum ColumnAlignment: Hashable {
+        case leading, center, trailing
+
+        var frameAlignment: Alignment {
+            switch self {
+            case .leading: return .leading
+            case .center: return .center
+            case .trailing: return .trailing
+            }
+        }
     }
 
     static func parse(_ source: String) -> [Block] {
         var blocks: [Block] = []
         var paragraph: [String] = []
         var bullets: [String] = []
-        var inCode = false
-        var codeLang = ""
+        var fence: Fence?
         var codeLines: [String] = []
 
         func flushParagraph() {
@@ -120,31 +234,49 @@ struct MarkdownBody: View {
             flushBullets()
         }
 
+        var pendingTable: [String] = []
+
+        func flushTable() {
+            guard let table = parseTable(pendingTable) else {
+                paragraph.append(contentsOf: pendingTable)
+                pendingTable.removeAll()
+                return
+            }
+            flushAll()
+            blocks.append(table)
+            pendingTable.removeAll()
+        }
+
         for rawLine in source.components(separatedBy: "\n") {
             let line = rawLine
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                if inCode {
-                    blocks.append(.code(lang: codeLang, code: codeLines.joined(separator: "\n")))
+            if let open = fence {
+                if open.isClosing(line) {
+                    blocks.append(.code(lang: open.lang, code: codeLines.joined(separator: "\n")))
                     codeLines = []
-                    codeLang = ""
-                    inCode = false
+                    fence = nil
                 } else {
-                    flushAll()
-                    inCode = true
-                    codeLang = String(line.trimmingCharacters(in: .whitespaces).dropFirst(3))
+                    codeLines.append(line)
                 }
                 continue
             }
-            if inCode {
-                codeLines.append(line)
+            if let open = Fence.opening(line) {
+                flushTable()
+                flushAll()
+                fence = open
                 continue
             }
 
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
+                flushTable()
                 flushAll()
                 continue
             }
+            if !pendingTable.isEmpty, trimmed.contains("|") {
+                pendingTable.append(line)
+                continue
+            }
+            flushTable()
             if trimmed.hasPrefix("### ") {
                 flushAll()
                 blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
@@ -173,11 +305,17 @@ struct MarkdownBody: View {
                 continue
             }
             flushBullets()
+            if trimmed.contains("|") {
+                flushAll()
+                pendingTable = [line]
+                continue
+            }
             paragraph.append(line)
         }
-        if inCode {
-            blocks.append(.code(lang: codeLang, code: codeLines.joined(separator: "\n")))
+        if let open = fence {
+            blocks.append(.code(lang: open.lang, code: codeLines.joined(separator: "\n")))
         }
+        flushTable()
         flushAll()
         if blocks.isEmpty && !source.isEmpty {
             blocks.append(.paragraph(source))
