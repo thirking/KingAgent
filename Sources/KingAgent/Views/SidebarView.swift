@@ -35,6 +35,10 @@ struct SidebarView: View {
                     root.showHostEditor = true
                 } label: {
                     Label("添加主机", systemImage: "plus")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .sidebarHoverHighlight()
                 }
                 .buttonStyle(.borderless)
                 Spacer()
@@ -109,20 +113,30 @@ struct SidebarView: View {
                     }
                 }
         case .emptyHostAction(let host):
-            Button("新建对话") {
+            Button {
                 session.openNewConversationSheet(hostID: host.id)
+            } label: {
+                Text("新建对话")
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .sidebarHoverHighlight()
             }
             .buttonStyle(.borderless)
-            .padding(.leading, 34)
-            .padding(.vertical, 4)
+            .padding(.leading, 28)
             .selectionDisabled()
         case .emptyProjectAction(let project):
-            Button("新建对话") {
+            Button {
                 session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
+            } label: {
+                Text("新建对话")
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .sidebarHoverHighlight()
             }
             .buttonStyle(.borderless)
-            .padding(.leading, 34)
-            .padding(.vertical, 4)
+            .padding(.leading, 28)
             .selectionDisabled()
         }
     }
@@ -227,6 +241,7 @@ struct SidebarView: View {
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                         .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
+                        .sidebarHoverHighlight()
                 }
                 .buttonStyle(.plain)
                 .help("在此项目新建对话")
@@ -366,11 +381,36 @@ private struct SidebarRowMenu<Content: View>: View {
                 .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
+                .sidebarHoverHighlight()
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
+    }
+}
+
+/// Tinted fill for sidebar action controls, matching `HeaderIconButton`.
+/// `.plain` / `.borderless` labels never report hover on their own, so an
+/// explicit `onHover` drives the fill.
+private struct SidebarHoverHighlight: ViewModifier {
+    var cornerRadius: CGFloat = 6
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(isHovered ? 0.12 : 0))
+            }
+            .onHover { isHovered = $0 }
+            .animation(.easeInOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private extension View {
+    func sidebarHoverHighlight(cornerRadius: CGFloat = 6) -> some View {
+        modifier(SidebarHoverHighlight(cornerRadius: cornerRadius))
     }
 }
 
