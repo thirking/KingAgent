@@ -1120,8 +1120,8 @@ struct ToolBatchCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "wrench")
-                    .font(.body)
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 12))
                 Text(summary)
                     .font(.body)
                 if runningCount > 0 {
@@ -1129,7 +1129,7 @@ struct ToolBatchCard: View {
                         .controlSize(.mini)
                 }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.body)
+                    .font(.system(size: 10))
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
@@ -1165,7 +1165,7 @@ private struct ToolListRow: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: tool.systemImage)
-                    .font(.body)
+                    .font(.system(size: 12))
                     .frame(width: 16)
                 Text(tool.toolDescription ?? tool.listLabel)
                     .font(.body)
@@ -1176,7 +1176,7 @@ private struct ToolListRow: View {
                         .controlSize(.mini)
                 }
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.body)
+                    .font(.system(size: 10))
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())

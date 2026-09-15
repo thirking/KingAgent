@@ -75,6 +75,10 @@ struct ContentView: View {
                     systemImage: "bubble.left.and.bubble.right",
                     description: Text("左侧选择主机下的项目对话，或新建对话")
                 )
+                // Must fill the pane, otherwise the stack shrinks to this view's
+                // intrinsic size and the `.background` below paints a small opaque
+                // rectangle instead of covering the whole detail column.
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .ignoresSafeArea(.container, edges: .top)
