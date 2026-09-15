@@ -591,7 +591,7 @@ private struct ContextUsageRing: View {
                 .stroke(Color.primary.opacity(0.6), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
-        .frame(width: 18, height: 18)
+        .frame(width: 16, height: 16)
         .contentShape(Circle())
         .onHover { showDetail = $0 }
         .popover(isPresented: $showDetail, arrowEdge: .bottom) {
@@ -614,7 +614,7 @@ private struct ContextUsageDetail: View {
                 .font(.system(.callout, design: .monospaced))
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.vertical, 8)
         .fixedSize()
     }
 }
