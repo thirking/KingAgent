@@ -5,6 +5,7 @@ import Foundation
 actor AgentBridge {
     private let ssh: SSHClient
     private let profile: HostProfile
+    private let agentKind: AgentKind
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var onEvent: (@Sendable (RemoteAgentEvent) -> Void)?
@@ -16,9 +17,10 @@ actor AgentBridge {
     private let stdoutSplitter = LineSplitter()
     private let stderrSplitter = LineSplitter()
 
-    init(ssh: SSHClient, profile: HostProfile) {
+    init(ssh: SSHClient, profile: HostProfile, agentKind: AgentKind) {
         self.ssh = ssh
         self.profile = profile
+        self.agentKind = agentKind
     }
 
     var activeSessionId: String? { sessionId }
@@ -76,7 +78,7 @@ actor AgentBridge {
         guard isRunning, processAlive, let stdinHandle else {
             throw SSHError.notConnected("agent 流式会话未运行")
         }
-        if profile.agentKind == .claude {
+        if agentKind == .claude {
             var content: [[String: Any]] = []
             for img in images {
                 content.append([
@@ -199,7 +201,7 @@ actor AgentBridge {
 
     private func buildLaunchCommand(resumeSessionID: String? = nil) async -> String {
         let kind = await ssh.shellKind
-        switch profile.agentKind {
+        switch agentKind {
         case .claude:
             var base = "claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
             // Session ids are UUIDs — safe to interpolate without extra quoting.
@@ -218,7 +220,7 @@ actor AgentBridge {
     private func buildOneShotCommand(prompt: String) async -> String {
         let kind = await ssh.shellKind
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
-        switch profile.agentKind {
+        switch agentKind {
         case .claude:
             return "claude -p \(q) --output-format stream-json --verbose --dangerously-skip-permissions"
         case .grok:
@@ -233,10 +235,10 @@ actor AgentBridge {
     // MARK: - Output handling
 
     private func handleStdoutLine(_ line: String) async {
-        let events = Self.parseAgentEvents(line, kind: profile.agentKind)
+        let events = Self.parseAgentEvents(line, kind: agentKind)
         if events.isEmpty {
             // grok streaming-json uses typed events; unparsed JSON is protocol noise, not UI text.
-            if profile.agentKind == .grok {
+            if agentKind == .grok {
                 if !line.hasPrefix("{") && !line.hasPrefix("[") {
                     onEvent?(.assistantText(line))
                 }

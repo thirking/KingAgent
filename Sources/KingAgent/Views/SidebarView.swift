@@ -118,7 +118,7 @@ struct SidebarView: View {
             .selectionDisabled()
         case .emptyProjectAction(let project):
             Button("新建对话") {
-                session.createConversationInProject(projectID: project.id, store: store)
+                session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
             }
             .buttonStyle(.borderless)
             .padding(.leading, 34)
@@ -221,7 +221,7 @@ struct SidebarView: View {
 
             if isHovered || renamingProjectID == project.id {
                 Button {
-                    session.createConversationInProject(projectID: project.id, store: store)
+                    session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
                 } label: {
                     Image(systemName: "plus")
                         .foregroundStyle(Color(nsColor: .secondaryLabelColor))
@@ -401,11 +401,6 @@ struct HostEditSheet: View {
                 TextField("端口", value: $model.host.port, format: .number)
                 TextField("Identity 文件（可选）", text: $model.host.identityFile, prompt: Text("~/.ssh/id_ed25519"))
                 TextField("默认项目路径", text: $model.host.remotePath, prompt: Text("~/projects/app"))
-                Picker("远程 Agent", selection: $model.host.agentKind) {
-                    ForEach(AgentKind.allCases) { kind in
-                        Text(kind.displayName).tag(kind)
-                    }
-                }
                 TextField("备注", text: $model.host.notes)
             }
             .formStyle(.columns)
@@ -479,11 +474,17 @@ struct NewConversationSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("新建对话")
                 .font(.title2.weight(.semibold))
-            Text("选择主机与项目目录后创建对话")
+            Text("选择主机、项目与 Agent 后创建对话")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             Form {
+                Picker("Agent", selection: $session.newConversationAgentKind) {
+                    ForEach(AgentKind.allCases) { kind in
+                        Label(kind.displayName, systemImage: kind.systemImage).tag(kind)
+                    }
+                }
+
                 Picker("主机", selection: Binding(
                     get: { session.newConversationHostID },
                     set: { session.newConversationHostID = $0 }

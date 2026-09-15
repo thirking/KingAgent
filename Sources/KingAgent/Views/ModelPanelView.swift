@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ModelPanelView: View {
     @ObservedObject var session: SessionController
-    let host: HostProfile
 
     var body: some View {
         ScrollView {
@@ -16,7 +15,7 @@ struct ModelPanelView: View {
                             .foregroundStyle(.secondary)
 
                         LabeledContent("Agent") {
-                            Text(host.agentKind.displayName)
+                            Text(session.selectedAgentKind.displayName)
                         }
                         LabeledContent("配置路径") {
                             Text(session.modelSnapshot?.configPath ?? "—")
@@ -50,7 +49,6 @@ struct ModelPanelView: View {
 
                         HStack {
                             Button("刷新远程配置") {
-                                session.rememberAgent(host.agentKind)
                                 Task { await session.refreshModel() }
                             }
                             Button("应用到远程") {
@@ -97,7 +95,6 @@ struct ModelPanelView: View {
             .padding(16)
         }
         .onAppear {
-            session.rememberAgent(host.agentKind)
             Task { await session.refreshModel() }
         }
     }

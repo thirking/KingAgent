@@ -64,13 +64,13 @@ struct ContentView: View {
                 Group {
                     switch session.activeTab {
                     case .agent:
-                        ChatView(session: session, host: host)
+                        ChatView(session: session)
                     case .files:
                         FilesView(session: session)
                     case .terminal:
                         TerminalView(session: session, host: host)
                     case .model:
-                        ModelPanelView(session: session, host: host)
+                        ModelPanelView(session: session)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -127,7 +127,6 @@ struct HeaderView: View {
 
             ConnectionControls(
                 session: session,
-                host: host,
                 conversation: conversation
             )
         }
@@ -139,7 +138,6 @@ struct HeaderView: View {
 /// 标题栏右侧：状态点 + 连接/断开
 struct ConnectionControls: View {
     @ObservedObject var session: SessionController
-    let host: HostProfile
     let conversation: ConversationItem
 
     var body: some View {
@@ -164,7 +162,6 @@ struct ConnectionControls: View {
 
             default:
                 Button {
-                    session.rememberAgent(host.agentKind)
                     session.selectConversation(
                         id: conversation.id,
                         store: AppRoot.shared.store

@@ -184,7 +184,6 @@ private final class ChatScrollFollow {
 
 struct ChatView: View {
     @ObservedObject var session: SessionController
-    let host: HostProfile
     @State private var previewImage: AttachedImage?
     @State private var slashIndex = 0
     /// Follow state lives in a plain class on purpose: it is written on every scroll tick, and
@@ -399,7 +398,7 @@ struct ChatView: View {
                     text: $session.composerText,
                     isEditable: true,
                     onSubmit: {
-                        Task { await session.sendPrompt(session.composerText, host: host) }
+                        Task { await session.sendPrompt(session.composerText) }
                     },
                     canSubmit: { canSend },
                     onPasteImages: { session.addComposerImages($0) },
@@ -446,7 +445,7 @@ struct ChatView: View {
                         ContextUsageRing(usage: usage)
                     }
 
-                    if host.agentKind != .shell {
+                    if session.selectedAgentKind != .shell {
                         modelMenu
                     }
                     thinkingMenu
@@ -565,7 +564,7 @@ struct ChatView: View {
                 .help("停止 Agent")
             } else {
                 Button {
-                    Task { await session.sendPrompt(session.composerText, host: host) }
+                    Task { await session.sendPrompt(session.composerText) }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 24))

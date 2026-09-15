@@ -171,35 +171,28 @@ final class SessionController: ObservableObject {
                 snap.remotePath = project.remotePath
             }
             applyWorkspace(snap)
-            Task { await ensureConnected(host: host, conversationID: id, projectPath: project.remotePath, store: store) }
+            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
         } else {
             var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
             fresh.agentKind = conv.agentKind
             fresh.remotePath = project.remotePath
             fresh.chatMessages = conv.messages.map { $0.asChatMessage() }
             applyWorkspace(fresh)
-            Task { await ensureConnected(host: host, conversationID: id, projectPath: project.remotePath, store: store) }
+            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
         }
     }
 
-    /// Create a new conversation under a project without opening the sheet.
-    func createConversationInProject(projectID: UUID, store: HostStore) {
-        self.store = store
-        guard let project = store.project(id: projectID),
-              let host = store.host(id: project.hostID) else { return }
-        let conv = store.createConversation(
-            hostID: project.hostID,
-            projectID: project.id,
-            agentKind: host.agentKind,
-            title: "新对话"
-        )
-        selectConversation(id: conv.id, store: store)
-    }
+    /// Agent selection in the new-conversation sheet; remembers the last choice.
+    @Published var newConversationAgentKind: AgentKind = .claude
 
-    func openNewConversationSheet(hostID: UUID?) {
+    func openNewConversationSheet(hostID: UUID?, projectID: UUID? = nil) {
         newConversationHostID = hostID ?? selectedHostID
         newConversationUseExistingProject = true
-        if let hostID, let first = store?.projects(hostID: hostID).first {
+        if let projectID, let project = store?.project(id: projectID) {
+            newConversationSelectedProjectID = project.id
+            newConversationProjectName = project.name
+            newConversationProjectPath = project.remotePath
+        } else if let hostID, let first = store?.projects(hostID: hostID).first {
             newConversationSelectedProjectID = first.id
             newConversationProjectName = first.name
             newConversationProjectPath = first.remotePath
@@ -214,7 +207,7 @@ final class SessionController: ObservableObject {
     func createConversation(store: HostStore) {
         self.store = store
         guard let hostID = newConversationHostID,
-              let host = store.host(id: hostID) else { return }
+              store.host(id: hostID) != nil else { return }
 
         let project: ProjectItem
         if newConversationUseExistingProject,
@@ -238,7 +231,7 @@ final class SessionController: ObservableObject {
         let conv = store.createConversation(
             hostID: hostID,
             projectID: project.id,
-            agentKind: host.agentKind,
+            agentKind: newConversationAgentKind,
             title: "新对话"
         )
         showNewConversation = false
@@ -440,7 +433,7 @@ final class SessionController: ObservableObject {
         connectedHostIDs.remove(hostID)
     }
 
-    private func ensureConnected(host: HostProfile, conversationID: UUID, projectPath: String, store: HostStore) async {
+    private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore) async {
         if let client = hostSSH[host.id] {
             ssh = client
             if remoteFS == nil {
@@ -456,12 +449,12 @@ final class SessionController: ObservableObject {
                 remotePath = expanded
             }
             if bridge == nil {
-                bridge = AgentBridge(ssh: client, profile: host)
+                bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
             }
             await refreshFiles()
             await refreshModel()
-            if host.agentKind == .claude, !bridgeIsStarted {
-                await startPersistentClaude(host: host)
+            if agentKind == .claude, !bridgeIsStarted {
+                await startPersistentClaude()
             }
             saveWorkspaceIfNeeded()
             if conversationID == activeConversationID {
@@ -473,7 +466,6 @@ final class SessionController: ObservableObject {
         if connectingHostIDs.contains(host.id) { return }
         connectingHostIDs.insert(host.id)
         status = .connecting
-        agentKind = host.agentKind
         let client = SSHClient(profile: host)
         do {
             try await client.connect()
@@ -483,7 +475,7 @@ final class SessionController: ObservableObject {
                 return
             }
             ssh = client
-            bridge = AgentBridge(ssh: client, profile: host)
+            bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
             remoteFS = RemoteFS(ssh: client, profile: host)
             terminal = TerminalSession(profile: host, controlPath: client.controlPath)
             status = .connected
@@ -492,8 +484,8 @@ final class SessionController: ObservableObject {
             }
             await refreshFiles()
             await refreshModel()
-            if host.agentKind == .claude {
-                await startPersistentClaude(host: host)
+            if agentKind == .claude {
+                await startPersistentClaude()
             }
         } catch {
             markHostNotConnected(host.id)
@@ -608,7 +600,7 @@ final class SessionController: ObservableObject {
         return remotePaths
     }
 
-    func sendPrompt(_ text: String, host: HostProfile) async {
+    func sendPrompt(_ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = composerImages
         guard !trimmed.isEmpty || !images.isEmpty else { return }
@@ -662,11 +654,11 @@ final class SessionController: ObservableObject {
         }
 
         do {
-            switch host.agentKind {
+            switch agentKind {
             case .claude:
                 let alive = await bridge.processAlive
                 if !bridgeIsStarted || !alive {
-                    await startPersistentClaude(host: host)
+                    await startPersistentClaude()
                 }
                 let alive2 = await bridge.processAlive
                 if bridgeIsStarted, alive2 {
@@ -716,8 +708,8 @@ final class SessionController: ObservableObject {
         }
     }
 
-    func startPersistentClaude(host: HostProfile) async {
-        guard host.agentKind == .claude, let bridge else { return }
+    func startPersistentClaude() async {
+        guard agentKind == .claude, let bridge else { return }
         let convID = selectedConversationID
         let workdir = remotePath
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
@@ -1099,10 +1091,6 @@ final class SessionController: ObservableObject {
             modelError = error.localizedDescription
             modelStatus = "应用失败"
         }
-    }
-
-    func rememberAgent(_ kind: AgentKind) {
-        agentKind = kind
     }
 
     var selectedAgentKind: AgentKind { agentKind }

@@ -28,7 +28,6 @@ final class HostStore: ObservableObject {
                 user: NSUserName(),
                 identityFile: "~/.ssh/id_rsa",
                 remotePath: "~/Source/KingAgent",
-                agentKind: .claude,
                 notes: "密钥已配置，便于先跑通链路"
             )
             hosts = [local]
@@ -39,7 +38,7 @@ final class HostStore: ObservableObject {
                     hostID: local.id,
                     projectID: project.id,
                     title: "新对话",
-                    agentKind: local.agentKind
+                    agentKind: .claude
                 ),
             ]
             expandedHostIDs = [local.id]

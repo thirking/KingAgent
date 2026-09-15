@@ -8,7 +8,6 @@ struct HostProfile: Codable, Identifiable, Hashable, Sendable {
     var port: Int = 22
     var identityFile: String = ""
     var remotePath: String = "~"
-    var agentKind: AgentKind = .claude
     var notes: String = ""
 
     var sshTarget: String {
