@@ -234,10 +234,14 @@ struct ChatView: View {
                         }
                         if !session.liveThinking.isEmpty {
                             LiveThinkingView(text: session.liveThinking)
-                                .id("live-thinking")
                         }
                     }
                     .padding(16)
+                    // Follow target at the true content bottom: anchoring to the last row's
+                    // bottom stops 16pt short of the padded edge, so the knob never reached max.
+                    Color.clear
+                        .frame(height: 1)
+                        .id("chat-bottom")
                 }
                 .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
                     ChatScrollMetrics(
@@ -262,14 +266,19 @@ struct ChatView: View {
                     if session.chatMessages.last?.role == .user {
                         follow.stick = true
                     }
-                    guard follow.stick, let last = chatRows.last else { return }
-                    withAnimation {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
+                    scrollToLatest(proxy)
                 }
-                .onChange(of: session.liveThinking) { _, newValue in
-                    guard !newValue.isEmpty, follow.stick else { return }
-                    proxy.scrollTo("live-thinking", anchor: .bottom)
+                // Streaming rewrites the last message in place (same id): text and tool calls
+                // grow without a new row appearing, so watching the row id alone always
+                // landed a token behind and left the newest content below the fold.
+                .onChange(of: session.chatMessages.last?.text) { _, _ in
+                    scrollToLatest(proxy)
+                }
+                .onChange(of: session.chatMessages.last?.toolCalls) { _, _ in
+                    scrollToLatest(proxy)
+                }
+                .onChange(of: session.liveThinking) { _, _ in
+                    scrollToLatest(proxy)
                 }
             }
 
@@ -289,6 +298,14 @@ struct ChatView: View {
             follow.stick = true
             follow.lastOffset = 0
         }
+    }
+
+    /// Follow the newest content only while the user hasn't scrolled away, by scrolling to the
+    /// bottom sentinel past the padding. Instant, not animated: a follow animation gets
+    /// overtaken by the next layout change mid-flight and stops short of the bottom.
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        guard follow.stick else { return }
+        proxy.scrollTo("chat-bottom", anchor: .bottom)
     }
 
     /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
