@@ -578,6 +578,7 @@ struct ChatView: View {
 }
 
 /// Context-window fill for the live conversation; hovering reveals the exact numbers.
+/// A projected fill is drawn dashed and faint until the CLI reports a real figure.
 private struct ContextUsageRing: View {
     let usage: ContextUsage
     @State private var showDetail = false
@@ -588,7 +589,14 @@ private struct ContextUsageRing: View {
                 .stroke(Color.primary.opacity(0.12), lineWidth: 2.5)
             Circle()
                 .trim(from: 0, to: usage.fraction)
-                .stroke(Color.primary.opacity(0.6), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .stroke(
+                    Color.primary.opacity(usage.isEstimate ? 0.3 : 0.6),
+                    style: StrokeStyle(
+                        lineWidth: 2.5,
+                        lineCap: .round,
+                        dash: usage.isEstimate ? [2, 2] : []
+                    )
+                )
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: 16, height: 16)
@@ -612,6 +620,11 @@ private struct ContextUsageDetail: View {
                 .font(.system(.callout, design: .monospaced))
             Text("已用\(usage.usedTokensLabel),共\(usage.totalTokensLabel)")
                 .font(.system(.callout, design: .monospaced))
+            if usage.isEstimate {
+                Text("估算中，等待下一次上报校准")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)

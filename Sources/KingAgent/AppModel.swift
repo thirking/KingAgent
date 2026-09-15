@@ -864,8 +864,8 @@ final class SessionController: ObservableObject {
             snap.isAgentBusy = false
         case .slashCommands:
             break
-        case .contextUsage(let used, let total):
-            snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total)
+        case .contextUsage(let used, let total, let isEstimate):
+            snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         }
         workspaces[conversationID] = snap
         if let store {
@@ -951,8 +951,8 @@ final class SessionController: ObservableObject {
             isAgentBusy = false
         case .slashCommands(let names):
             remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
-        case .contextUsage(let used, let total):
-            contextUsage = ContextUsage(usedTokens: used, totalTokens: total)
+        case .contextUsage(let used, let total, let isEstimate):
+            contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         }
     }
 

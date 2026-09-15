@@ -12,6 +12,24 @@ actor AgentBridge {
     private var sessionId: String?
     private var isRunning = false
     private var isPersistent = false
+    /// Prompt size of the most recent API call. A call opens with a partial figure and closes
+    /// with its full one, so the largest seen is the true current size — until `/compact`, which
+    /// shrinks the prompt and clears the baseline.
+    private var lastCallTokens: Int?
+    /// Figure from the call currently streaming, held back until that call closes.
+    private var provisionalCallTokens: Int?
+    /// Model window size, learned from `result`. Constant for the session's model, so it is
+    /// kept across turns — that is what lets the ring update mid-turn instead of once at the end.
+    private var contextWindow: Int?
+    /// Characters produced since that figure was reported — the growth its successor will carry.
+    /// Only ever feeds a projection, which the next report replaces.
+    private var unmeasuredChars = 0
+    private var lastContextPublishAt: ContinuousClock.Instant?
+
+    /// Rough English/code ratio, for the projection only.
+    private static let charsPerToken = 4
+    /// Streaming fires per token; the ring does not need to move that often.
+    private static let contextPublishInterval: Duration = .milliseconds(400)
 
     private let ioQueue = DispatchQueue(label: "kingagent.agent.io")
     private let stdoutSplitter = LineSplitter()
@@ -53,6 +71,11 @@ actor AgentBridge {
         stdinHandle = stdin.fileHandleForWriting
         isRunning = true
         isPersistent = true
+        lastCallTokens = nil
+        provisionalCallTokens = nil
+        contextWindow = nil
+        unmeasuredChars = 0
+        lastContextPublishAt = nil
         stdoutSplitter.reset()
         stderrSplitter.reset()
 
@@ -79,6 +102,9 @@ actor AgentBridge {
             throw SSHError.notConnected("agent 流式会话未运行")
         }
         if agentKind == .claude {
+            lastCallTokens = nil
+            provisionalCallTokens = nil
+            unmeasuredChars = 0
             var content: [[String: Any]] = []
             for img in images {
                 content.append([
@@ -120,6 +146,9 @@ actor AgentBridge {
         onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
     ) async throws {
         self.onEvent = onEvent
+        lastCallTokens = nil
+        provisionalCallTokens = nil
+        unmeasuredChars = 0
         let cmd = await buildOneShotCommand(prompt: prompt)
         let proc = try await ssh.makeExecProcess(cmd, cwd: resolveWorkdir(workdir), forceTTY: false)
         let stdout = Pipe()
@@ -131,6 +160,7 @@ actor AgentBridge {
         process = proc
         isRunning = true
         isPersistent = false
+        contextWindow = nil
         stdoutSplitter.reset()
         stderrSplitter.reset()
 
@@ -203,7 +233,7 @@ actor AgentBridge {
         let kind = await ssh.shellKind
         switch agentKind {
         case .claude:
-            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --replay-user-messages"
+            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages"
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             if let resumeSessionID, !resumeSessionID.isEmpty {
                 base += " --resume \(resumeSessionID)"
@@ -222,7 +252,7 @@ actor AgentBridge {
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
         switch agentKind {
         case .claude:
-            return "claude -p \(q) --output-format stream-json --verbose --dangerously-skip-permissions"
+            return "claude -p \(q) --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions"
         case .grok:
             return "grok --single \(q) --output-format streaming-json"
         case .codex:
@@ -235,8 +265,12 @@ actor AgentBridge {
     // MARK: - Output handling
 
     private func handleStdoutLine(_ line: String) async {
-        let events = Self.parseAgentEvents(line, kind: agentKind)
+        let parsed = Self.parseAgentEvents(line, kind: agentKind)
+        publishContextUsage(from: parsed)
+        let events = parsed.events
         if events.isEmpty {
+            // Partial-message chatter: recognized, deliberately silent.
+            if parsed.isProtocol { return }
             // grok streaming-json uses typed events; unparsed JSON is protocol noise, not UI text.
             if agentKind == .grok {
                 if !line.hasPrefix("{") && !line.hasPrefix("[") {
@@ -259,6 +293,57 @@ actor AgentBridge {
         }
     }
 
+    /// The CLI's own counts are authoritative. Anything counted between two of its reports is a
+    /// projection, marked as such, that the next report replaces — so the ring can move while a
+    /// long turn streams without ever inventing a number the CLI would contradict.
+    private func publishContextUsage(from parsed: ParsedAgentLine) {
+        if parsed.resetsContext {
+            lastCallTokens = nil
+            provisionalCallTokens = nil
+            unmeasuredChars = 0
+        }
+        if let provisional = parsed.provisionalPromptTokens {
+            provisionalCallTokens = provisional
+        }
+        if parsed.finalizesCall {
+            // Prefer the closing figure; where a provider's delta reports only output tokens the
+            // opening one stands. Publishing here rather than at the open keeps a partial count
+            // off screen — the two differ by the whole cached prefix.
+            if let tokens = parsed.callPromptTokens ?? provisionalCallTokens {
+                lastCallTokens = max(lastCallTokens ?? 0, tokens)
+            }
+            provisionalCallTokens = nil
+            unmeasuredChars = 0
+        } else if parsed.streamedChars > 0 {
+            unmeasuredChars += parsed.streamedChars
+        }
+        if let window = parsed.contextWindow {
+            contextWindow = window
+        }
+        // Both halves are known from the second turn on, so the ring tracks each API call
+        // rather than waiting for `result`. The first turn still reports once, at the end.
+        guard let window = contextWindow, let measured = lastCallTokens else { return }
+        let reported = parsed.finalizesCall || parsed.contextWindow != nil
+        guard reported || claimContextPublishSlot() else { return }
+        onEvent?(
+            .contextUsage(
+                used: measured + unmeasuredChars / Self.charsPerToken,
+                total: window,
+                isEstimate: unmeasuredChars > 0
+            )
+        )
+    }
+
+    /// Rate-limits the projected updates only; a reported figure always goes straight through.
+    private func claimContextPublishSlot() -> Bool {
+        let now = ContinuousClock.now
+        if let last = lastContextPublishAt, now - last < Self.contextPublishInterval {
+            return false
+        }
+        lastContextPublishAt = now
+        return true
+    }
+
     private func handleStderrLine(_ line: String) async {
         let cleaned = ANSI.strip(line)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -276,28 +361,28 @@ actor AgentBridge {
         onEvent?(.done)
     }
 
-    static func parseAgentEvents(_ line: String, kind: AgentKind) -> [RemoteAgentEvent] {
+    static func parseAgentEvents(_ line: String, kind: AgentKind) -> ParsedAgentLine {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
+            return ParsedAgentLine()
         }
         switch kind {
         case .claude:
             return parseClaudeEvents(obj, raw: line)
         case .grok:
-            if let e = parseGrok(obj, raw: line) { return [e] }
-            return []
+            if let e = parseGrok(obj, raw: line) { return ParsedAgentLine(events: [e]) }
+            return ParsedAgentLine()
         case .codex, .shell:
-            if let e = parseGeneric(obj, raw: line) { return [e] }
-            return []
+            if let e = parseGeneric(obj, raw: line) { return ParsedAgentLine(events: [e]) }
+            return ParsedAgentLine()
         }
     }
 
     static func parseAgentLine(_ line: String, kind: AgentKind) -> RemoteAgentEvent? {
-        parseAgentEvents(line, kind: kind).first
+        parseAgentEvents(line, kind: kind).events.first
     }
 
-    private static func parseClaudeEvents(_ obj: [String: Any], raw: String) -> [RemoteAgentEvent] {
+    private static func parseClaudeEvents(_ obj: [String: Any], raw: String) -> ParsedAgentLine {
         let type = obj["type"] as? String ?? ""
         switch type {
         case "system":
@@ -310,35 +395,42 @@ actor AgentBridge {
                     events.append(.slashCommands(cmds))
                 }
                 events.append(.system("会话已就绪" + (sid.map { " · \($0.prefix(8))" } ?? "")))
-                return events
+                return ParsedAgentLine(events: events)
             case "status":
                 // `/compact` reports progress/failure here; without this the UI looks silent.
                 if obj["status"] as? String == "compacting" {
-                    return [.system("正在压缩上下文…")]
+                    return ParsedAgentLine(events: [.system("正在压缩上下文…")])
                 }
                 if let compactResult = obj["compact_result"] as? String {
                     if compactResult == "failed" {
                         let err = (obj["compact_error"] as? String) ?? "未知原因"
-                        return [.system("压缩失败：\(err)")]
+                        return ParsedAgentLine(events: [.system("压缩失败：\(err)")])
                     }
-                    return [.system("上下文已压缩")]
+                    return ParsedAgentLine(events: [.system("上下文已压缩")])
                 }
-                return []
+                // Other ticks (`requesting`, …) carry nothing for the UI.
+                return ParsedAgentLine(isProtocol: true)
             case "compact_boundary":
                 // Successful `/compact` reports here (not via status).
                 let pre = (obj["compact_metadata"] as? [String: Any])?["pre_tokens"] as? Int
-                return [.system(pre.map { "上下文已压缩（压缩前 \($0) tokens）" } ?? "上下文已压缩")]
+                return ParsedAgentLine(
+                    events: [.system(pre.map { "上下文已压缩（压缩前 \($0) tokens）" } ?? "上下文已压缩")],
+                    resetsContext: true
+                )
             case "api_retry":
                 let attempt = obj["attempt"] as? Int ?? 0
                 let max = obj["max_retries"] as? Int ?? 0
                 let status = obj["error_status"] as? Int ?? 0
                 let err = obj["error"] as? String ?? ""
-                return [.system("API 重试 \(attempt)/\(max) status=\(status) \(err)")]
+                return ParsedAgentLine(events: [.system("API 重试 \(attempt)/\(max) status=\(status) \(err)")])
+            case "thinking_tokens":
+                // Progress ticks from extended thinking; the text itself arrives in `assistant`.
+                return ParsedAgentLine(isProtocol: true)
             case "error":
                 let msg = (obj["error"] as? String) ?? raw
-                return [.error(msg)]
+                return ParsedAgentLine(events: [.error(msg)])
             default:
-                return [.system("system:\(subtype)")]
+                return ParsedAgentLine(events: [.system("system:\(subtype)")])
             }
         case "assistant":
             var out: [RemoteAgentEvent] = []
@@ -369,21 +461,35 @@ actor AgentBridge {
             } else if let text = obj["text"] as? String {
                 out.append(.assistantText(text))
             }
-            return out
+            return ParsedAgentLine(events: out)
         case "stream_event":
-            if let event = obj["event"] as? [String: Any] {
-                let et = event["type"] as? String ?? ""
-                if et == "content_block_delta",
-                   let delta = event["delta"] as? [String: Any] {
-                    if let text = delta["text"] as? String {
-                        return [.assistantText(text)]
-                    }
-                    if let thinking = delta["thinking"] as? String {
-                        return [.thinking(thinking)]
-                    }
-                }
+            // Streaming events are the only place the live prompt size appears. Text still
+            // arrives whole via `assistant`, so nothing here reaches the UI.
+            guard let event = obj["event"] as? [String: Any] else {
+                return ParsedAgentLine(isProtocol: true)
             }
-            return []
+            switch event["type"] as? String ?? "" {
+            case "message_start":
+                // Partial: the full count only lands once the call closes.
+                return ParsedAgentLine(
+                    provisionalPromptTokens: Self.promptTokens(from: event),
+                    isProtocol: true
+                )
+            case "message_delta":
+                return ParsedAgentLine(
+                    callPromptTokens: Self.promptTokens(from: event),
+                    finalizesCall: true,
+                    isProtocol: true
+                )
+            default:
+                // Everything the model streams — answer, thinking, tool arguments — becomes part
+                // of the next prompt, so its size is what a projection grows by.
+                let delta = event["delta"] as? [String: Any]
+                let chars = ["text", "thinking", "partial_json"]
+                    .compactMap { delta?[$0] as? String }
+                    .reduce(0) { $0 + $1.count }
+                return ParsedAgentLine(streamedChars: chars, isProtocol: true)
+            }
         case "user":
             if let message = obj["message"] as? [String: Any],
                let content = message["content"] as? [[String: Any]] {
@@ -391,36 +497,28 @@ actor AgentBridge {
                     if block["type"] as? String == "tool_result",
                        let contentVal = block["content"] {
                         let output = stringifyToolResult(contentVal)
-                        return [.toolEnd(name: "tool", input: "", output: output)]
+                        return ParsedAgentLine(
+                            events: [.toolEnd(name: "tool", input: "", output: output)],
+                            streamedChars: output.count
+                        )
                     }
                 }
             }
-            return []
+            return ParsedAgentLine()
         case "result":
             if let subtype = obj["subtype"] as? String, subtype == "error" {
                 let err = (obj["error"] as? String) ?? "agent error"
-                return [.error(err)]
+                return ParsedAgentLine(events: [.error(err)])
             }
-            var events: [RemoteAgentEvent] = []
-            if let usage = contextUsage(from: obj) {
-                events.append(usage)
-            }
-            events.append(.done)
-            return events
+            return ParsedAgentLine(events: [.done], contextWindow: contextWindow(from: obj), isProtocol: true)
         default:
-            return [.system(raw)]
+            return ParsedAgentLine(events: [.system(raw)])
         }
     }
 
-    /// `result` carries the turn's final API usage plus a window size per model. The three
-    /// input counters are disjoint, so their sum is the whole prompt; adding the output gives
-    /// how much of the window the conversation now occupies.
-    private static func contextUsage(from result: [String: Any]) -> RemoteAgentEvent? {
-        guard let usage = result["usage"] as? [String: Any] else { return nil }
-        let used = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
-            .compactMap { usage[$0] as? Int }
-            .reduce(0, +)
-        guard used > 0 else { return nil }
+    /// Model window size, as `result` reports it. The numerator cannot come from `result.usage`:
+    /// that sums every API call the turn made, so a turn with tool calls over-reports.
+    private static func contextWindow(from result: [String: Any]) -> Int? {
         // Subagents log their own entry; the widest window is the one the conversation runs in.
         guard let modelUsage = result["modelUsage"] as? [String: Any] else { return nil }
         var total = 0
@@ -428,8 +526,23 @@ actor AgentBridge {
             guard let window = (entry as? [String: Any])?["contextWindow"] as? Int else { continue }
             total = max(total, window)
         }
-        guard total > 0 else { return nil }
-        return .contextUsage(used: used, total: total)
+        return total > 0 ? total : nil
+    }
+
+    /// Prompt size carried by one streaming event, or nil when it carries none. `message_start`
+    /// opens an API call and `message_delta` closes it; either may hold the counters, and a
+    /// delta that reports only output tokens leaves the last measurement standing.
+    ///
+    /// The three input counters are disjoint, so their sum is the whole prompt. Output is left
+    /// out, matching how Claude Code's status line computes its percentage.
+    private static func promptTokens(from event: [String: Any]) -> Int? {
+        let usage = (event["usage"] as? [String: Any])
+            ?? ((event["message"] as? [String: Any])?["usage"] as? [String: Any])
+        guard let usage else { return nil }
+        let total = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+            .compactMap { usage[$0] as? Int }
+            .reduce(0, +)
+        return total > 0 ? total : nil
     }
 
     private static func parseGrok(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {
@@ -526,6 +639,26 @@ actor AgentBridge {
               let s = String(data: data, encoding: .utf8) else { return nil }
         return s
     }
+}
+
+/// One parsed stdout line. Carries the events to publish plus the context numbers that only
+/// this line knows, so the parsers stay pure and the bridge owns the running state.
+struct ParsedAgentLine {
+    var events: [RemoteAgentEvent] = []
+    /// Prompt size from `message_start` — partial, held until the call closes.
+    var provisionalPromptTokens: Int?
+    /// Prompt size from `message_delta`, the figure that closes an API call.
+    var callPromptTokens: Int?
+    /// This line ends an API call, so its prompt count is final and publishable.
+    var finalizesCall = false
+    /// Model window size, from Claude's `result`.
+    var contextWindow: Int?
+    /// `/compact` shrank the conversation, so the running baseline no longer applies.
+    var resetsContext = false
+    /// Characters this line added to the conversation, which the next prompt will carry.
+    var streamedChars = 0
+    /// The line is recognized protocol, so an empty `events` is not unparsed noise.
+    var isProtocol = false
 }
 
 /// Thread-safe line accumulator for process pipes.

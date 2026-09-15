@@ -61,6 +61,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
 struct ContextUsage: Equatable, Sendable {
     var usedTokens: Int
     var totalTokens: Int
+    /// True while `usedTokens` is a local projection that the next API report will correct.
+    var isEstimate: Bool = false
 
     var fraction: Double {
         guard totalTokens > 0 else { return 0 }
@@ -104,6 +106,7 @@ enum RemoteAgentEvent: Sendable {
     case done
     /// Names from Claude `system/init` `slash_commands`.
     case slashCommands([String])
-    /// Context-window fill, reported by Claude's `result` event.
-    case contextUsage(used: Int, total: Int)
+    /// Context-window fill: the last API call's prompt size against the model's window.
+    /// `isEstimate` marks a projection made while streaming, before the API reports back.
+    case contextUsage(used: Int, total: Int, isEstimate: Bool)
 }
