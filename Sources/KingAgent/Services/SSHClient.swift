@@ -50,10 +50,14 @@ actor SSHClient {
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
-            "-p", "\(profile.port)",
         ]
-        if !profile.identityFile.isEmpty {
-            args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+        // An alias carries its own port and keys, so passing them here would
+        // override whatever ~/.ssh/config resolved.
+        if !profile.usesSSHConfigAlias {
+            args += ["-p", "\(profile.port)"]
+            if !profile.identityFile.isEmpty {
+                args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+            }
         }
         args += extra
         return args
@@ -216,10 +220,12 @@ actor SSHClient {
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=15",
-            "-P", "\(profile.port)",
         ]
-        if !profile.identityFile.isEmpty {
-            args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+        if !profile.usesSSHConfigAlias {
+            args += ["-P", "\(profile.port)"]
+            if !profile.identityFile.isEmpty {
+                args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+            }
         }
         args += [localPath, "\(profile.sshTarget):\(remotePath)"]
         process.arguments = args

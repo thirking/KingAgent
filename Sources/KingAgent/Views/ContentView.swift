@@ -7,6 +7,9 @@ final class AppRoot: ObservableObject {
     let session = SessionController()
     @Published var showHostEditor = false
     @Published var editingHost: HostProfile?
+    /// `showHostEditor` opened from「添加主机」rather than「编辑主机」, which is
+    /// what selects the ssh config picker over the blank form.
+    @Published var isAddingHost = false
     @Published var showProjectEditor = false
     @Published var editingProject: ProjectItem?
 }
@@ -34,7 +37,11 @@ struct ContentView: View {
         }
         .sheet(isPresented: $root.showHostEditor) {
             if let host = root.editingHost {
-                HostEditSheet(host: host) { updated in
+                HostEditSheet(
+                    host: host,
+                    isAddingHost: root.isAddingHost,
+                    existingAliases: Set(store.hosts.compactMap(\.sshConfigAlias))
+                ) { updated in
                     store.upsert(updated)
                 }
             }

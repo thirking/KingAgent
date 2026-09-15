@@ -9,9 +9,19 @@ struct HostProfile: Codable, Identifiable, Hashable, Sendable {
     var identityFile: String = ""
     var remotePath: String = "~"
     var notes: String = ""
+    /// Set when the host came from an entry in `~/.ssh/config`. Connecting by
+    /// alias lets the system ssh resolve HostName/User/Port/IdentityFile itself,
+    /// which is the only way to honour ProxyCommand and friends.
+    var sshConfigAlias: String? = nil
 
+    var usesSSHConfigAlias: Bool {
+        !(sshConfigAlias ?? "").isEmpty
+    }
+
+    /// Destination handed to `ssh` / `scp`.
     var sshTarget: String {
-        "\(user)@\(host)"
+        if usesSSHConfigAlias, let alias = sshConfigAlias { return alias }
+        return "\(user)@\(host)"
     }
 
     var displayTarget: String {

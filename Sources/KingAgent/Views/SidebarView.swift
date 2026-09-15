@@ -32,6 +32,7 @@ struct SidebarView: View {
             HStack {
                 Button {
                     root.editingHost = HostProfile(name: "新主机", host: "", user: NSUserName())
+                    root.isAddingHost = true
                     root.showHostEditor = true
                 } label: {
                     Label("添加主机", systemImage: "plus")
@@ -188,6 +189,7 @@ struct SidebarView: View {
                     }
                     Button("编辑主机") {
                         root.editingHost = host
+                        root.isAddingHost = false
                         root.showHostEditor = true
                     }
                     Divider()
@@ -423,26 +425,234 @@ final class HostEditModel: ObservableObject {
 }
 
 struct HostEditSheet: View {
+    /// Adding a host starts on the `~/.ssh/config` list; editing goes straight
+    /// to the form, since there is an existing host to change.
+    private enum Mode {
+        case pickFromConfig
+        case manual
+    }
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var model: HostEditModel
-    var onSave: (HostProfile) -> Void
+    private let isAddingHost: Bool
+    private let existingAliases: Set<String>
+    private var onSave: (HostProfile) -> Void
 
-    init(host: HostProfile, onSave: @escaping (HostProfile) -> Void) {
+    @State private var mode: Mode
+    @State private var configHosts: [SSHConfigHost] = []
+    @State private var selectedAlias: SSHConfigHost.ID?
+
+    init(
+        host: HostProfile,
+        isAddingHost: Bool = false,
+        existingAliases: Set<String> = [],
+        onSave: @escaping (HostProfile) -> Void
+    ) {
         self.model = HostEditModel(host: host)
+        self.isAddingHost = isAddingHost
+        self.existingAliases = existingAliases
+        self._mode = State(initialValue: isAddingHost ? .pickFromConfig : .manual)
         self.onSave = onSave
     }
 
     var body: some View {
+        Group {
+            switch mode {
+            case .pickFromConfig: picker
+            case .manual: form
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    // MARK: - ssh config picker
+
+    private var picker: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(model.host.name.isEmpty ? "添加主机" : "编辑主机")
+            HStack {
+                Text("添加 SSH 连接")
+                    .font(.title2.weight(.semibold))
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭")
+            }
+
+            if configHosts.isEmpty {
+                Text("未在 ~/.ssh/config 中找到主机")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 28)
+            } else {
+                hostList
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    reloadConfigHosts()
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("重新读取 ~/.ssh/config")
+                // The symbol's own accessibility name is「正在同步」, which
+                // describes nothing here.
+                .accessibilityLabel("重新读取 SSH 配置")
+
+                Button("手动添加") {
+                    mode = .manual
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
+
+                Button("添加") {
+                    importSelectedHost()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedAlias == nil)
+            }
+        }
+        .onAppear { reloadConfigHosts() }
+    }
+
+    private var hostList: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(Array(configHosts.enumerated()), id: \.element.id) { index, entry in
+                    if index > 0 {
+                        Divider().padding(.leading, 44)
+                    }
+                    configHostRow(entry)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .frame(height: min(CGFloat(configHosts.count) * 52 + 8, 320))
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+    }
+
+    @ViewBuilder
+    private func configHostRow(_ entry: SSHConfigHost) -> some View {
+        let isSelected = selectedAlias == entry.id
+        // Already imported once; picking it again would just add a second,
+        // identical host.
+        let isAdded = existingAliases.contains(entry.alias)
+        Button {
+            selectedAlias = entry.id
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "display")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.alias)
+                        .font(.callout.weight(.medium))
+                    Text(entry.hostName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if isAdded {
+                    Text("已添加")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: isSelected ? "circle.inset.filled" : "circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color(nsColor: .tertiaryLabelColor))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 52)
+            .contentShape(Rectangle())
+            .opacity(isAdded ? 0.45 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isAdded)
+    }
+
+    private func reloadConfigHosts() {
+        let hosts = SSHConfigReader.loadEntries()
+        configHosts = hosts
+        if let alias = selectedAlias, !hosts.contains(where: { $0.id == alias }) {
+            selectedAlias = nil
+        }
+    }
+
+    private func importSelectedHost() {
+        guard let alias = selectedAlias,
+              let entry = configHosts.first(where: { $0.id == alias }) else {
+            return
+        }
+        var host = HostProfile(
+            name: entry.alias,
+            host: entry.hostName,
+            user: entry.user,
+            port: entry.port,
+            identityFile: entry.identityFile
+        )
+        // Connecting by alias is what makes ProxyCommand and the rest of the
+        // config entry take effect; the fields above are for display only.
+        host.sshConfigAlias = entry.alias
+        onSave(host)
+        dismiss()
+    }
+
+    // MARK: - Manual form
+
+    /// Non-empty only while the host connects through a `~/.ssh/config` alias,
+    /// which is why the address fields below it are read-only.
+    private var configAlias: String? {
+        model.host.usesSSHConfigAlias ? model.host.sshConfigAlias : nil
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(isAddingHost ? "添加主机" : "编辑主机")
                 .font(.title2.weight(.semibold))
 
             Form {
+                if let alias = configAlias {
+                    LabeledContent("连接方式") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("~/.ssh/config 别名「\(alias)」")
+                            Text("主机 / 用户 / 端口 / Identity 由该别名决定，仅用于显示。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("改用手填参数") {
+                                model.host.sshConfigAlias = nil
+                            }
+                            .buttonStyle(.link)
+                            .font(.callout)
+                        }
+                    }
+                }
                 TextField("名称", text: $model.host.name)
                 TextField("主机 / IP", text: $model.host.host)
+                    .disabled(configAlias != nil)
                 TextField("用户", text: $model.host.user)
+                    .disabled(configAlias != nil)
                 TextField("端口", value: $model.host.port, format: .number)
+                    .disabled(configAlias != nil)
                 TextField("Identity 文件（可选）", text: $model.host.identityFile, prompt: Text("~/.ssh/id_ed25519"))
+                    .disabled(configAlias != nil)
                 TextField("默认项目路径", text: $model.host.remotePath, prompt: Text("~/projects/app"))
                 TextField("备注", text: $model.host.notes)
             }
@@ -450,7 +660,13 @@ struct HostEditSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") {
+                    if isAddingHost {
+                        mode = .pickFromConfig
+                    } else {
+                        dismiss()
+                    }
+                }
                 Button("保存") {
                     onSave(model.host)
                     dismiss()
@@ -459,8 +675,6 @@ struct HostEditSheet: View {
                 .disabled(model.host.name.isEmpty || model.host.host.isEmpty || model.host.user.isEmpty)
             }
         }
-        .padding(24)
-        .frame(width: 480)
     }
 }
 

@@ -73,17 +73,21 @@ final class TerminalSession: Identifiable, ObservableObject {
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
-            "-p", "\(profile.port)",
         ]
+        // A config alias resolves its own port and keys; overriding them here
+        // would defeat ~/.ssh/config.
+        if !profile.usesSSHConfigAlias {
+            args += ["-p", "\(profile.port)"]
+            if !profile.identityFile.isEmpty {
+                args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
+            }
+        }
         // Reuse ControlMaster when available so terminal doesn't re-auth.
         if !controlPath.isEmpty {
             args += [
                 "-o", "ControlMaster=auto",
                 "-o", "ControlPath=\(controlPath)",
             ]
-        }
-        if !profile.identityFile.isEmpty {
-            args += ["-i", NSString(string: profile.identityFile).expandingTildeInPath]
         }
         args.append(profile.sshTarget)
         if let initialCommand, !initialCommand.isEmpty {

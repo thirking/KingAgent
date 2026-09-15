@@ -16,6 +16,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 - `AppModel.swift` — `SessionController`，唯一的 UI 状态中枢（已约 800 行，加东西前先想好该不该放这里）
 - `Services/HostStore.swift` — `@MainActor`，主机 / 项目 / 对话三级模型与 JSON 持久化
+- `Services/SSHConfigReader.swift` — 解析 `~/.ssh/config`（含 `Include`），供「添加主机」挑主机；导入的主机记录别名并据此直连
 - `Models/SidebarModels.swift` — `ProjectItem` / `ConversationItem` / `StoredChatMessage`
 - `Views/SidebarView.swift` — 侧边栏三级树 + `HostEditSheet` / `NewConversationSheet`
 - `Services/SSHClient.swift` — actor，ControlMaster 多路复用 + `wrap()` 命令拼装
