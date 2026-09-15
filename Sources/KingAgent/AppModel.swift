@@ -112,6 +112,12 @@ final class SessionController: ObservableObject {
     private var suppressNextAssistantContaining: String?
     /// The single in-flight `/compact` tip, updated in place as the turn progresses.
     private var compactTipID: UUID?
+    /// Streaming fires 30–80 events/s, and persisting each one re-encoded the whole
+    /// conversation tree. Coalesce to at most one write per interval.
+    private var persistFlushTask: Task<Void, Never>?
+    private var pendingPersistConversationID: UUID?
+    private var lastPersistAt: ContinuousClock.Instant?
+    private static let persistMinInterval: Duration = .milliseconds(500)
     private var workspaces: [UUID: ConversationWorkspace] = [:]
     private var hostSSH: [UUID: SSHClient] = [:]
     private var connectingHostIDs: Set<UUID> = []
@@ -134,6 +140,8 @@ final class SessionController: ObservableObject {
         if let oldID = activeConversationID {
             persistChatIfNeeded(conversationID: oldID, store: store)
             workspaces[oldID] = captureWorkspace()
+            // Just written synchronously — drop any pending flush so it can't re-write it.
+            cancelPendingPersist()
         }
         activeConversationID = id
 
@@ -821,8 +829,47 @@ final class SessionController: ObservableObject {
         }
         applyEventToLive(event)
         saveWorkspaceIfNeeded()
-        if let store {
-            persistChatIfNeeded(conversationID: conversationID, store: store)
+        schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
+    }
+
+    /// Persist at most once per `persistMinInterval` while a turn streams, with a trailing
+    /// flush so the last delta still lands. Turn boundaries write immediately.
+    private func schedulePersistChat(conversationID: UUID, immediate: Bool = false) {
+        guard store != nil else { return }
+        pendingPersistConversationID = conversationID
+        if !immediate,
+           let last = lastPersistAt,
+           ContinuousClock.now - last < Self.persistMinInterval {
+            persistFlushTask = persistFlushTask ?? Task { [weak self] in
+                try? await Task.sleep(for: Self.persistMinInterval)
+                guard !Task.isCancelled else { return }
+                self?.flushPersistChat()
+            }
+            return
+        }
+        flushPersistChat()
+    }
+
+    private func flushPersistChat() {
+        persistFlushTask?.cancel()
+        persistFlushTask = nil
+        guard let store, let id = pendingPersistConversationID else { return }
+        lastPersistAt = ContinuousClock.now
+        persistChatIfNeeded(conversationID: id, store: store)
+    }
+
+    private func cancelPendingPersist() {
+        persistFlushTask?.cancel()
+        persistFlushTask = nil
+        pendingPersistConversationID = nil
+        lastPersistAt = nil
+    }
+
+    /// `done`/`error` end the turn — nothing follows to trigger the trailing flush.
+    private static func isTurnBoundary(_ event: RemoteAgentEvent) -> Bool {
+        switch event {
+        case .done, .error: return true
+        default: return false
         }
     }
 
@@ -868,9 +915,7 @@ final class SessionController: ObservableObject {
             snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         }
         workspaces[conversationID] = snap
-        if let store {
-            persistChatIfNeeded(conversationID: conversationID, store: store)
-        }
+        schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
     }
 
     private static func shouldShowSystemMessage(_ s: String) -> Bool {
