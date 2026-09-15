@@ -19,6 +19,7 @@ struct ContentView: View {
     @ObservedObject private var store = AppRoot.shared.store
     @ObservedObject private var session = AppRoot.shared.session
     @State private var showTerminal = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     private var selectedHost: HostProfile? {
         store.hosts.first { $0.id == session.selectedHostID }
@@ -29,7 +30,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(store: store, session: session, root: root)
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 360)
         } detail: {
@@ -64,6 +65,7 @@ struct ContentView: View {
                 HeaderView(
                     title: conv.title,
                     subtitle: "\(host.name) · \(host.displayTarget)",
+                    isSidebarCollapsed: columnVisibility == .detailOnly,
                     session: session,
                     showTerminal: $showTerminal
                 )
@@ -130,10 +132,15 @@ private struct HeaderIconButton: View {
 struct HeaderView: View {
     let title: String
     let subtitle: String
+    let isSidebarCollapsed: Bool
 
     @ObservedObject var session: SessionController
     @Binding var showTerminal: Bool
     @State private var showModel = false
+
+    /// 侧边栏收起后详情栏从窗口左缘起，系统红绿灯（到 79pt）和浮动在标题栏带里的
+    /// 侧边栏按钮（100–148pt，macOS 26 实测）会压住顶栏文字；留到 156pt 让开它们。
+    private static let collapsedLeadingInset: CGFloat = 156
 
     var body: some View {
         HStack(spacing: 12) {
@@ -177,7 +184,8 @@ struct HeaderView: View {
                 .frame(width: 480, height: 560)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)
+        .padding(.trailing, 16)
         .frame(height: 56)
     }
 }
