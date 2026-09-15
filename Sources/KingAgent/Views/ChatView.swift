@@ -267,8 +267,10 @@ struct ChatView: View {
         var turn: [ChatMessage] = []
 
         func flushTurn() {
-            guard let last = turn.last else { return }
-            rows.append(.agentTurn(id: last.id, messages: turn))
+            // The turn's id must stay put while messages are appended to it; using the last
+            // message re-identified the row on every append and rebuilt the whole bubble.
+            guard let first = turn.first else { return }
+            rows.append(.agentTurn(id: first.id, messages: turn))
             turn = []
         }
 
@@ -786,19 +788,13 @@ struct AgentTurnBubble: View {
     let messages: [ChatMessage]
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
 
-    private enum Section: Identifiable {
+    /// Identity comes from position, not content. A streaming token rewrites the text on every
+    /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
+    /// per token — which showed up as the transcript scrollbar moving on its own.
+    private enum Section {
         case text(String, isError: Bool)
         case tools([ToolCallRecord])
         case images([AttachedImage], placeholder: Int)
-
-        var id: String {
-            switch self {
-            case .text(let text, _): return "text-\(text.hashValue)"
-            case .tools(let tools): return "tools-\(tools.map(\.id.uuidString).joined(separator: ","))"
-            case .images(let images, let placeholder):
-                return "img-\(images.map(\.id.uuidString).joined(separator: ","))-\(placeholder)"
-            }
-        }
     }
 
     /// Merge tools across messages; past thinking is ignored so batches stay together.
@@ -831,6 +827,8 @@ struct AgentTurnBubble: View {
     }
 
     var body: some View {
+        let items = sections
+
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "sparkles")
                 .font(.system(size: 14, weight: .semibold))
@@ -843,8 +841,8 @@ struct AgentTurnBubble: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                ForEach(sections) { section in
-                    switch section {
+                ForEach(items.indices, id: \.self) { index in
+                    switch items[index] {
                     case .images(let images, let placeholder):
                         if !images.isEmpty {
                             MessageImageStrip(images: images, onPreview: onPreviewImage)
