@@ -39,30 +39,37 @@ enum ShellQuoting {
         }
     }
 
-    /// Build a remote `cd` prefix. Leading `~` must expand via the shell, so it is not single-quoted.
-    static func cdPrefix(for path: String, kind: RemoteShellKind) -> String? {
+    /// Change directory for the remote shell, without a trailing separator: usable as a
+    /// prefix for another command and as the line typed into an interactive terminal.
+    static func cdCommand(for path: String, kind: RemoteShellKind) -> String? {
         let p = path.trimmingCharacters(in: .whitespaces)
         guard !p.isEmpty else { return nil }
         switch kind {
         case .unix:
             if p == "~" {
-                return "cd && "
+                return "cd"
             }
             if p.hasPrefix("~/") {
                 let rest = String(p.dropFirst(2))
-                return "cd \"$HOME\"/\(quote(rest)) && "
+                return "cd \"$HOME\"/\(quote(rest))"
             }
-            return "cd \(quote(p)) && "
+            return "cd \(quote(p))"
         case .powershell:
             if p == "~" {
-                return "Set-Location $HOME; "
+                return "Set-Location $HOME"
             }
             if p.hasPrefix("~/") {
                 let rest = String(p.dropFirst(2)).replacingOccurrences(of: "/", with: "\\")
-                return "Set-Location (Join-Path $HOME \(psQuote(rest))); "
+                return "Set-Location (Join-Path $HOME \(psQuote(rest)))"
             }
-            return "Set-Location -LiteralPath \(psQuote(p)); "
+            return "Set-Location -LiteralPath \(psQuote(p))"
         }
+    }
+
+    /// Build a remote `cd` prefix. Leading `~` must expand via the shell, so it is not single-quoted.
+    static func cdPrefix(for path: String, kind: RemoteShellKind) -> String? {
+        guard let cmd = cdCommand(for: path, kind: kind) else { return nil }
+        return cmd + (kind == .unix ? " && " : "; ")
     }
 }
 

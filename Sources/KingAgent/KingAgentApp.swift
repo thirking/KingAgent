@@ -6,6 +6,11 @@ struct KingAgentApp: App {
     init() {
         // SPM 可执行文件默认不是前台 GUI 应用，窗口会“隐身”。
         NSApplication.shared.setActivationPolicy(.regular)
+        // swift-run 没有 .app bundle，只能在运行时设 Dock/应用图标。
+        if let iconURL = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
+           let icon = NSImage(contentsOf: iconURL) {
+            NSApplication.shared.applicationIconImage = icon
+        }
     }
 
     var body: some Scene {
