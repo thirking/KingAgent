@@ -163,11 +163,34 @@ struct ComposerEditor: NSViewRepresentable {
     }
 }
 
+/// Offset + at-bottom flag, because the two are read in one callback and must not be
+/// split into separate `onScrollGeometryChange` observers (a growth-only change would
+/// then look like the user arriving back at the bottom).
+private struct ChatScrollMetrics: Equatable {
+    var offset: CGFloat
+    var atBottom: Bool
+    var contentHeight: CGFloat
+    var containerHeight: CGFloat
+}
+
+/// Follow state lives in a plain class on purpose: it is written on every scroll tick, and
+/// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
+/// invalidate the view, and the onChange closures read it at call time.
+@MainActor
+private final class ChatScrollFollow {
+    var stick = true
+    var lastOffset: CGFloat = 0
+}
+
 struct ChatView: View {
     @ObservedObject var session: SessionController
     let host: HostProfile
     @State private var previewImage: AttachedImage?
     @State private var slashIndex = 0
+    /// Follow state lives in a plain class on purpose: it is written on every scroll tick, and
+    /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
+    /// invalidate the view, and the onChange closures read it at call time.
+    @State private var follow = ChatScrollFollow()
 
     private var slashCatalog: [SlashCommand] {
         SlashCommands.resolved(remoteNames: session.remoteSlashCommandNames)
@@ -201,7 +224,10 @@ struct ChatView: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    // Not LazyVStack: its estimated content size for the same rows swung between
+                    // ~1x and ~5x the real height while scrolling, which resized the scrollbar
+                    // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
+                    VStack(alignment: .leading, spacing: 12) {
                         ForEach(chatRows) { row in
                             rowView(row)
                                 .id(row.id)
@@ -213,19 +239,37 @@ struct ChatView: View {
                     }
                     .padding(16)
                 }
+                .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
+                    ChatScrollMetrics(
+                        offset: geo.contentOffset.y,
+                        atBottom: geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 4,
+                        contentHeight: geo.contentSize.height,
+                        containerHeight: geo.containerSize.height
+                    )
+                } action: { _, metrics in
+                    // Disarm only on a clear upward drag through history: the rubber-band recoil
+                    // at the bottom also moves the offset up, but only by a few points.
+                    let distanceFromBottom = metrics.contentHeight - metrics.containerHeight - metrics.offset
+                    if metrics.offset < follow.lastOffset - 2, distanceFromBottom > 30 {
+                        follow.stick = false
+                    } else if metrics.offset > follow.lastOffset + 2, metrics.atBottom {
+                        follow.stick = true
+                    }
+                    follow.lastOffset = metrics.offset
+                }
                 .onChange(of: session.chatMessages.last?.id) { _, _ in
-                    if let last = chatRows.last {
-                        withAnimation {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
+                    // Sending a message always jumps to it, even from mid-history.
+                    if session.chatMessages.last?.role == .user {
+                        follow.stick = true
+                    }
+                    guard follow.stick, let last = chatRows.last else { return }
+                    withAnimation {
+                        proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
                 .onChange(of: session.liveThinking) { _, newValue in
-                    if !newValue.isEmpty {
-                        withAnimation {
-                            proxy.scrollTo("live-thinking", anchor: .bottom)
-                        }
-                    }
+                    guard !newValue.isEmpty, follow.stick else { return }
+                    proxy.scrollTo("live-thinking", anchor: .bottom)
                 }
             }
 
@@ -239,6 +283,11 @@ struct ChatView: View {
             if slashIndex >= slashMatches.count {
                 slashIndex = 0
             }
+        }
+        .onChange(of: session.selectedConversationID) { _, _ in
+            // Fresh transcript: the old offset is meaningless and must not disarm following.
+            follow.stick = true
+            follow.lastOffset = 0
         }
     }
 
