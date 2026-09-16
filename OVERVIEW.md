@@ -34,7 +34,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 ### 聊天区（`ChatView`，1363 行，全项目最大视图）
 
 - **Agent 回合聚合**：连续的 assistant / tool / 子代理卡片消息合并进一个 `AgentTurnBubble`，工具调用留在同一进程块里。
-- **Markdown**（`MarkdownBody`）：消息按块分成若干**片段**——连续的非代码块合成一个正文片段，渲染进**一个 `NSTextView`**（TextKit 1），所以段落之间、段落与表格之间的选择与 ⌘C 走 AppKit 原生路径；代码块是独立 SwiftUI 视图（`MarkdownCodeBlock`，圆角面板 + 横向滚动，长行不折行），代价是它把正文切开、**跨代码块的选择不再连续**（这是「横向滚动」与「整条跨块选择」的取舍）。支持标题、代码围栏（语言标签 + 横向滚动）、列表、**表格**（`NSTextTable` + 列对齐）、行内样式（加粗 / 斜体 / 链接，行内代码带圆角底色块 —— 由 `MarkdownLayoutManager` 自绘，并用 `kern` 让相邻文字让开：底色块不占排版空间）。`tint` 参数替代了调用点的 `.foregroundStyle`。
+- **Markdown**（`MarkdownBody`）：消息按块分成若干**片段**——连续的非代码块合成一个正文片段，渲染进**一个 `NSTextView`**（TextKit 1），所以段落之间、段落与表格之间的选择与 ⌘C 走 AppKit 原生路径；代码块是独立 SwiftUI 视图（`MarkdownCodeBlock`，圆角面板 + 横向滚动，长行不折行），代价是它把正文切开、**跨代码块的选择不再连续**（这是「横向滚动」与「整条跨块选择」的取舍）。支持标题、代码围栏（`</>` + 语言名 + 复制按钮的卡片，圆角 12，横向滚动、长行不折行，带基础语法高亮：注释 / 字符串 / 数字 / 关键字，认不出的语言不高亮）、列表、**表格**（`NSTextTable` + 列对齐，无底色、只在行间画细线，首列对齐正文左边缘）、行内样式（加粗 / 斜体 / 链接，行内代码带圆角底色块 —— 由 `MarkdownLayoutManager` 自绘，并用 `kern` 让相邻文字让开：底色块不占排版空间）。`tint` 参数替代了调用点的 `.foregroundStyle`。
 - **工具卡**（`ToolBatchCard`）：默认折叠，标题形如「读取 3 个文件，运行 2 个命令」；展开后每个调用一行（`ToolListRow`），优先显示模型写的 `description`，否则按 `command` / `file_path` / `pattern` 等参数推断「读取 xxx」；再展开是输入/输出两块（`ToolDetailBlock`，限高 200 / 280）。**上下文用量环**（`ContextUsageRing`）悬停弹 popover，估算值画虚线且更淡，CLI 上报值实线。
 - **图片**：⌘V 粘贴截图 / 剪贴板取图 / `NSOpenPanel` 选图 → `AttachedImage` 缩略图条 → scp 到远端临时目录，路径写进 prompt 让 Agent 自己 Read；claude 同时走原生 vision block。
 - **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。
@@ -288,6 +288,7 @@ Sources/KingAgent/
   Services/TerminalSession.swift  @MainActor；openpty + posix_spawn ssh -tt，原始字节 + 512KB backlog
   Support/ShellQuoting.swift      引号、登录 shell 包装、cd、PATH 前缀 + ANSI.strip
   Support/ImagePasteSupport.swift 剪贴板图片识别/抓取、缩放（最长边 2048）、png↔jpeg 选择
+  Support/SyntaxHighlight.swift   极简语法高亮：注释/字符串/数字/关键字，按围栏语言挑词法表
   Views/ContentView.swift     AppRoot（store + session + 各 sheet 开关）、NavigationSplitView、
                               .inspector 挂 SubagentPanelView、三个 sheet、HeaderView
   Views/SidebarView.swift     三级扁平树 + HostEditSheet / RenameConversationSheet /

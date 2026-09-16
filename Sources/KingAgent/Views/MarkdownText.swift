@@ -78,28 +78,54 @@ private struct MarkdownCodeBlock: View {
     let lang: String
     let code: String
 
+    @State private var copied = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !lang.isEmpty {
-                Text(lang)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-            }
+            header
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
+                Text(SyntaxHighlight.attributed(code, language: lang))
                     .font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.top, lang.isEmpty ? 10 : 0)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                     .fixedSize()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06)))
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: 11, weight: .medium))
+            Text(lang.isEmpty ? "代码" : lang)
+                .font(.system(size: 13, weight: .semibold))
+            Spacer(minLength: 12)
+            Button(action: copy) {
+                Image(systemName: copied ? "checkmark" : "square.on.square")
+                    .font(.system(size: 12))
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(copied ? Color.green : Color.secondary)
+            .help("复制代码")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
     }
 }
 
@@ -166,8 +192,8 @@ private final class MarkdownLayoutManager: NSLayoutManager {
             }
 
             for (index, rect) in rects.enumerated() {
-                // 横向留出 padding 当内边距，纵向收 1pt 免得贴着上下行。
-                var chip = rect.insetBy(dx: -MarkdownInlineCode.padding, dy: 1)
+                // 横向留出 padding 当内边距。
+                var chip = rect.insetBy(dx: -MarkdownInlineCode.padding, dy: 0)
                 if index == rects.count - 1 { chip.size.width -= trailingKern }
                 // 跨行时包围矩形会给到行片段边缘，别让色块越过正文列（否则左右各出血一点）。
                 chip.origin.x = max(chip.origin.x, 0)
@@ -372,10 +398,10 @@ private enum MarkdownRenderer {
         table.collapsesBorders = true
         table.hidesEmptyCells = false
 
-        let background = NSColor.labelColor.withAlphaComponent(0.05)
         let out = NSMutableAttributedString()
 
         func appendRow(_ cells: [String], row: Int, isHeader: Bool) {
+            let isLastRow = row == (rows.isEmpty ? 0 : rows.count)
             for (column, cell) in cells.enumerated() {
                 let block = NSTextTableBlock(
                     table: table,
@@ -384,17 +410,17 @@ private enum MarkdownRenderer {
                     startingColumn: column,
                     columnSpan: 1
                 )
-                block.backgroundColor = background
                 block.setBorderColor(.separatorColor)
-                // 只画横线（表头下沿 + 行间），跟原来的 Grid + Divider 一致，不画竖线。
-                block.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .minY)
-                block.setWidth(0.5, type: .absoluteValueType, for: .border, edge: .maxY)
+                // 照参考图：不要单元格底色，外框不画，只在行与行之间画一条细线。
+                block.setWidth(0, type: .absoluteValueType, for: .border, edge: .minY)
+                block.setWidth(isLastRow ? 0 : 0.5, type: .absoluteValueType, for: .border, edge: .maxY)
                 block.setWidth(0, type: .absoluteValueType, for: .border, edge: .minX)
                 block.setWidth(0, type: .absoluteValueType, for: .border, edge: .maxX)
-                block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minX)
-                block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxX)
-                block.setWidth(3, type: .absoluteValueType, for: .padding, edge: .minY)
-                block.setWidth(3, type: .absoluteValueType, for: .padding, edge: .maxY)
+                // 首列／末列不留内边距，表格文字才和正文左边缘对齐，横线也正好铺满正文列。
+                block.setWidth(column == 0 ? 0 : 12, type: .absoluteValueType, for: .padding, edge: .minX)
+                block.setWidth(column == cells.count - 1 ? 0 : 12, type: .absoluteValueType, for: .padding, edge: .maxX)
+                block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minY)
+                block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxY)
 
                 let style = NSMutableParagraphStyle()
                 style.textBlocks = [block]

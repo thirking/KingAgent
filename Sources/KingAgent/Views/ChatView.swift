@@ -209,13 +209,14 @@ private final class ChatScrollFollow {
 /// highlight. `.plain` / `.borderless` labels never report hover themselves, so an explicit
 /// `onHover` drives the fill — and it has to wrap the Menu from outside: a Menu renders its
 /// label through the menu control, where hover never reaches SwiftUI's tracking.
+/// The capsule's padding and height live in the label instead. A `.borderlessButton` menu sizes
+/// its control to the label's text, so padding applied out here tinted a wider area than it made
+/// clickable; `.button` + `.buttonStyle(.plain)` lays the control out over the whole padded label.
 private struct ComposerHoverChip: ViewModifier {
     @State private var isHovered = false
 
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 8)
-            .frame(height: 28)
             .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
             .contentShape(Capsule())
             .onHover { isHovered = $0 }
@@ -629,8 +630,12 @@ struct ChatView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 160, alignment: .trailing)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .composerHoverChip()
@@ -654,8 +659,12 @@ struct ChatView: View {
             Text(session.thinkingEffort.displayName)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .composerHoverChip()
