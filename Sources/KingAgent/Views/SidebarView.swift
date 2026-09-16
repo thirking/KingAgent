@@ -242,6 +242,9 @@ struct SidebarView: View {
                         session.newConversationUseExistingProject = false
                         session.newConversationProjectName = ""
                         session.newConversationProjectPath = host.remotePath
+                        // Set here rather than via openNewConversationSheet, so clear the
+                        // project lock it may have left behind from a project-row open.
+                        session.newConversationProjectFixed = false
                         session.showNewConversation = true
                     }
                     Button("编辑主机") {
@@ -784,6 +787,55 @@ struct NewConversationSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        if session.newConversationProjectFixed {
+            agentChoices
+        } else {
+            scopeForm
+        }
+    }
+
+    // MARK: - Project already decided
+
+    /// Opened from a project row: host and project are fixed, so the only question left
+    /// is which agent to run. Picking a card creates the conversation straight away.
+    private var agentChoices: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("新建对话")
+                    .font(.title2.weight(.semibold))
+                Text(fixedScopeLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(AgentKind.allCases) { kind in
+                    AgentChoiceCard(kind: kind) {
+                        session.newConversationAgentKind = kind
+                        session.createConversation(store: store)
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    /// The fixed target, as "主机 · 项目"; either side may be missing.
+    private var fixedScopeLabel: String {
+        let hostName = session.newConversationHostID.flatMap { store.host(id: $0)?.name }
+        let projectName = session.newConversationSelectedProjectID.flatMap { store.project(id: $0)?.name }
+        return [hostName, projectName].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    // MARK: - Host / project still to choose
+
+    private var scopeForm: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("新建对话")
                 .font(.title2.weight(.semibold))
@@ -867,5 +919,42 @@ struct NewConversationSheet: View {
             return session.newConversationSelectedProjectID != nil
         }
         return !session.newConversationProjectPath.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
+/// One agent as a clickable tile, for the sheet that has nothing else left to ask.
+private struct AgentChoiceCard: View {
+    let kind: AgentKind
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                AgentKindIcon(kind: kind, size: 26)
+                Text(kind.displayName)
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .contentShape(Rectangle())
+            .background {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(isHovered ? 0.10 : 0.05))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isHovered ? Color.accentColor : Color.primary.opacity(0.08),
+                        lineWidth: 1
+                    )
+            }
+            .foregroundStyle(isHovered ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
 }

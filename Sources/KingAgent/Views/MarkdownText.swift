@@ -157,10 +157,19 @@ private struct MarkdownTextView: NSViewRepresentable {
 private enum MarkdownInlineCode {
     /// 底色块在代码墨迹左右各外扩多少
     static let padding: CGFloat = 3.5
+    /// 底色块纵向取代码字体自身的行盒，再整体下移这一点：字体的上缘留了音标空档
+    /// （ascender ≈ 0.97em，而代码里最高的墨迹只到 ≈ 0.8em），照搬行盒会偏上。
+    static let verticalShift: CGFloat = 0.5
     /// 底色块外缘与相邻文字之间要留出的空隙
     static let gap: CGFloat = 3
     /// 相邻文字要挪开的距离：底色块已经外扩了 padding，所以是两者之和
     static var inset: CGFloat { padding + gap }
+}
+
+/// 段内行距：正文、列表、表格共用。按 CSS `line-height: 1.5` 折算，基准取中文回退字体的行高，
+/// 所以含中文的行才是正好 1.5 倍——纯拉丁行会略低于 1.5，这是取舍不是笔误。
+private enum MarkdownLineSpacing {
+    static let body: CGFloat = 3.5
 }
 
 /// 行内代码的圆角底色：`NSAttributedString.backgroundColor` 画出来是直角矩形，圆角只能自己画。
@@ -178,30 +187,44 @@ private final class MarkdownLayoutManager: NSLayoutManager {
         ) { value, range, _ in
             guard let color = value as? NSColor else { return }
             let glyphs = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let font = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+                ?? NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
             // 尾字上的 kern 是给相邻文字让位用的，会算进包围矩形；画的时候要扣回来，
             // 否则色块右侧会把刚让出来的空隙又吃掉。它只作用在**最后一行**上。
             let trailingKern = (storage.attribute(.kern, at: range.location + range.length - 1, effectiveRange: nil) as? CGFloat) ?? 0
 
-            var rects: [NSRect] = []
-            enumerateEnclosingRects(
-                forGlyphRange: glyphs,
-                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
-                in: container
-            ) { rect, _ in
-                rects.append(rect)
+            // 纵向不能照抄包围矩形：它是**行片段**的高度，段落行距被算在片段底部，色块在每行都会
+            // 整体下坠一截（行距越大越明显）。改成按行取基线，用代码字体自身的上下缘撑出色块。
+            var chips: [NSRect] = []
+            enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, lineGlyphs, _ in
+                let onThisLine = NSIntersectionRange(lineGlyphs, glyphs)
+                guard onThisLine.length > 0 else { return }
+                self.enumerateEnclosingRects(
+                    forGlyphRange: onThisLine,
+                    withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                    in: container
+                ) { rect, _ in
+                    let baseline = rect.minY + self.location(forGlyphAt: onThisLine.location).y
+                    chips.append(NSRect(
+                        x: rect.minX,
+                        y: baseline - font.ascender + MarkdownInlineCode.verticalShift,
+                        width: rect.width,
+                        height: font.ascender - font.descender
+                    ))
+                }
             }
 
-            for (index, rect) in rects.enumerated() {
+            for (index, chip) in chips.enumerated() {
                 // 横向留出 padding 当内边距。
-                var chip = rect.insetBy(dx: -MarkdownInlineCode.padding, dy: 0)
-                if index == rects.count - 1 { chip.size.width -= trailingKern }
+                var box = chip.insetBy(dx: -MarkdownInlineCode.padding, dy: 0)
+                if index == chips.count - 1 { box.size.width -= trailingKern }
                 // 跨行时包围矩形会给到行片段边缘，别让色块越过正文列（否则左右各出血一点）。
-                chip.origin.x = max(chip.origin.x, 0)
-                chip.size.width = min(chip.maxX, container.size.width) - chip.origin.x
-                guard chip.width > 0 else { continue }
-                chip = chip.offsetBy(dx: origin.x, dy: origin.y)
+                box.origin.x = max(box.origin.x, 0)
+                box.size.width = min(box.maxX, container.size.width) - box.origin.x
+                guard box.width > 0 else { continue }
+                box = box.offsetBy(dx: origin.x, dy: origin.y)
                 color.setFill()
-                NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
+                NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             }
         }
     }
@@ -358,7 +381,7 @@ private enum MarkdownRenderer {
         let out = NSMutableAttributedString()
         for (index, item) in items.enumerated() {
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = 3
+            style.lineSpacing = MarkdownLineSpacing.body
             style.headIndent = 16
             style.tabStops = [NSTextTab(textAlignment: .left, location: 16)]
             style.paragraphSpacing = index == items.count - 1 ? 0 : 6
@@ -425,7 +448,7 @@ private enum MarkdownRenderer {
                 let style = NSMutableParagraphStyle()
                 style.textBlocks = [block]
                 style.alignment = textAlignment(alignments, column: column)
-                style.lineSpacing = 3
+                style.lineSpacing = MarkdownLineSpacing.body
 
                 let font = isHeader ? variant(of: bodyFont, bold: true, italic: false) : bodyFont
                 out.append(line(inline(cell.isEmpty ? " " : cell, font: font, color: color), style: style))
@@ -540,7 +563,7 @@ private enum MarkdownRenderer {
 
     private static func baseStyle(spacing: CGFloat = 0) -> NSMutableParagraphStyle {
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 3
+        style.lineSpacing = MarkdownLineSpacing.body
         style.paragraphSpacing = spacing
         return style
     }

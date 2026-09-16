@@ -143,7 +143,7 @@ actor AgentBridge {
         }
     }
 
-    /// Run a single-shot agent prompt (grok/codex/shell / claude one-shot).
+    /// Run a single-shot agent prompt (grok/codex / claude one-shot).
     func runOnce(
         prompt: String,
         workdir: String? = nil,
@@ -249,8 +249,6 @@ actor AgentBridge {
             return kind == .powershell ? base : "exec " + base
         case .grok, .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
-        case .shell:
-            return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc -l"
         }
     }
 
@@ -264,8 +262,6 @@ actor AgentBridge {
             return "grok --single \(q) --output-format streaming-json"
         case .codex:
             return "codex exec --skip-git-repo-check \(q)"
-        case .shell:
-            return prompt
         }
     }
 
@@ -393,7 +389,7 @@ actor AgentBridge {
         case .grok:
             if let e = parseGrok(obj, raw: line) { return ParsedAgentLine(events: [e]) }
             return ParsedAgentLine()
-        case .codex, .shell:
+        case .codex:
             if let e = parseGeneric(obj, raw: line) { return ParsedAgentLine(events: [e]) }
             return ParsedAgentLine()
         }

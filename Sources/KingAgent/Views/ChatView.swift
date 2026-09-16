@@ -553,9 +553,7 @@ struct ChatView: View {
                         ContextUsageRing(usage: usage)
                     }
 
-                    if session.selectedAgentKind != .shell {
-                        modelMenu
-                    }
+                    modelMenu
                     thinkingMenu
                     sendButton
                 }

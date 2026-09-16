@@ -20,8 +20,6 @@ struct ModelConfigService {
             return ["grok-4.6", "grok-4.5"]
         case .codex:
             return ["gpt-5.1-codex", "gpt-5-codex", "o4-mini"]
-        case .shell:
-            return []
         }
     }
 
@@ -33,14 +31,6 @@ struct ModelConfigService {
             return try await loadGrok()
         case .codex:
             return try await loadCodex()
-        case .shell:
-            return RemoteModelSnapshot(
-                agentKind: .shell,
-                currentModel: "",
-                availableModels: [],
-                configPath: "",
-                rawConfig: ""
-            )
         }
     }
 
@@ -52,8 +42,6 @@ struct ModelConfigService {
             try await applyGrok(model)
         case .codex:
             try await applyCodex(model)
-        case .shell:
-            break
         }
     }
 

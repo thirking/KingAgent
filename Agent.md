@@ -44,7 +44,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **线程模型：** `SSHClient` / `AgentBridge` 是 actor，`SessionController` / `HostStore` / `TerminalSession` 是 `@MainActor`。跨边界改 UI 状态走 `Task { @MainActor in ... }`。
 
-**Agent 能力不对称：** 只有 claude 有持久多轮流式会话（`--input-format stream-json`），grok / codex / shell 一律走 `runOnce` 单次调用。`AgentBridge.parseAgentEvents` 按 `AgentKind` 分派，返回 `ParsedAgentLine`（事件 + 只有该行知道的用量数字）；解析不出的行由 `handleStdoutLine` 兜底为纯文本，但 claude 的 `stream_event` 等**协议行标记为 `isProtocol` 后静默丢弃**——开了 `--include-partial-messages` 后每个 token 都是一行，不能被当成噪声刷进聊天区。
+**Agent 能力不对称：** 只有 claude 有持久多轮流式会话（`--input-format stream-json`），grok / codex 一律走 `runOnce` 单次调用。`AgentBridge.parseAgentEvents` 按 `AgentKind` 分派，返回 `ParsedAgentLine`（事件 + 只有该行知道的用量数字）；解析不出的行由 `handleStdoutLine` 兜底为纯文本，但 claude 的 `stream_event` 等**协议行标记为 `isProtocol` 后静默丢弃**——开了 `--include-partial-messages` 后每个 token 都是一行，不能被当成噪声刷进聊天区。
 
 **Claude 会话续传：** 界面历史来自 `ConversationItem.messages`，远端上下文则依赖 Claude 自己的 session。`AgentBridge` 从流式事件抓 `session_id`，`SessionController` 写回 `ConversationItem.claudeSessionID`；重启进程时 `buildLaunchCommand` 拼 `--resume <id>`。resume 失败（远端 session 已清理）会清空 ID 并降级为新会话——**界面有历史 ≠ 模型有上下文**，两边是独立的。
 

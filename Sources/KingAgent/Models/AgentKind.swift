@@ -4,7 +4,6 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case claude
     case grok
     case codex
-    case shell
 
     var id: String { rawValue }
 
@@ -13,7 +12,6 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .claude: return "Claude Code"
         case .grok: return "Grok Build"
         case .codex: return "Codex"
-        case .shell: return "Shell"
         }
     }
 
@@ -22,7 +20,6 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .claude: return "sparkles"
         case .grok: return "bolt.fill"
         case .codex: return "curlybraces"
-        case .shell: return "terminal"
         }
     }
 
@@ -34,7 +31,6 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .claude: return ("claude", true)
         case .grok: return ("grok", false)
         case .codex: return ("codex", false)
-        case .shell: return nil
         }
     }
 
@@ -43,7 +39,6 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .claude: return "claude"
         case .grok: return "grok"
         case .codex: return "codex"
-        case .shell: return "bash"
         }
     }
 }

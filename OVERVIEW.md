@@ -9,7 +9,7 @@
 
 macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI 能力，只做两件事：
 
-1. 用**系统 `ssh`** 连远端主机（Linux/macOS/Windows 都行），在图形界面里**托管远端已装的编码 Agent CLI**：`claude` / `grok` / `codex` / `shell`。
+1. 用**系统 `ssh`** 连远端主机（Linux/macOS/Windows 都行），在图形界面里**托管远端已装的编码 Agent CLI**：`claude` / `grok` / `codex`。
 2. 读写远端的 **Agent 模型配置文件**（`~/.claude/settings.json`、`~/.grok/config.toml`、`~/.codex/config.toml`），在界面里切模型。
 
 **给谁用**：手上有远程开发机（或一台 Windows 机器跑编码 Agent）的人。工作流：添加主机（可从 `~/.ssh/config` 直接挑）→ 主机下建项目（远程目录）→ 项目下建对话并选定 Agent → 聊天区发任务、看流式回复与工具调用 → 配套模型切换 / 内置终端 / 子代理面板。
@@ -104,7 +104,7 @@ ChatView.ComposerEditor（Return 触发 onSubmit）
       4. onEvent = { e in Task { @MainActor in self.handle(e, conversationID: cid) } }
       5. claude → bridge.processAlive? 否 → startPersistentClaude()
                   bridge.send(text, images:)  ← 往 stdin 写一行 JSON；失败降级 runOnce
-         grok / codex / shell → bridge.runOnce(prompt:workdir:onEvent:)
+         grok / codex → bridge.runOnce(prompt:workdir:onEvent:)
 ```
 
 **进程怎么起**（`AgentBridge.start`）：
@@ -115,7 +115,7 @@ buildLaunchCommand(resumeSessionID:)
                   --include-partial-messages --dangerously-skip-permissions
                   --replay-user-messages --forward-subagent-text [--resume <uuid>]
            unix 前缀 "exec "（POSIX 内建，PowerShell 没有）
-  grok/codex: bash --noprofile --norc       shell: bash --noprofile --norc -l
+  grok/codex: bash --noprofile --norc
   └─► ssh.makeExecProcess(cmd, cwd:, forceTTY: false)   ← 拼 ControlMaster 参数 + wrap()
         └─► Process 三根 pipe
               ├─ stdout → LineSplitter.append(data) → handleStdoutLine(line)
@@ -149,7 +149,7 @@ claude 分支处理的 top-level type：
 | `stream_event` | **只喂用量**：`message_start` 存 provisional，`message_delta` 定稿，其余 delta 累 `streamedChars`；一律 `isProtocol` |
 | `user` / `result` | 前者里的 `tool_result` → `.toolEnd`；`result` → `.done` + `contextWindow`（subtype == error 时 → `.error`） |
 
-grok 两条路都认：ACP 的 `method: session/update`，和 headless `streaming-json` 逐行事件（`text` / `tool_call` / `tool_call_update`）。codex / shell 走 `parseGeneric`（只认 `text` / `message`）。
+grok 两条路都认：ACP 的 `method: session/update`，和 headless `streaming-json` 逐行事件（`text` / `tool_call` / `tool_call_update`）。codex 走 `parseGeneric`（只认 `text` / `message`）。
 
 **兜底**（`handleStdoutLine`）：`isProtocol` 直接丢；grok 的非 JSON 行当 `.assistantText`；非 claude/grok 且带 `{`/`[` 的行当 `.system(...)`（截 240 字）；其余当 `.assistantText`。
 
@@ -266,9 +266,9 @@ scripts/*.py     手工探测脚本（见 §9）
 Sources/KingAgent/
   KingAgentApp.swift      @main；设 .regular 激活策略（否则 SPM 可执行文件的窗口会「隐身」）；
                           运行时设 Dock 图标；WindowGroup + .hiddenTitleBar
-  AppModel.swift          SessionController（@MainActor，44 个 @Published，1407 行）
+  AppModel.swift          SessionController（@MainActor，45 个 @Published，1413 行）
                           + ConversationWorkspace + ConnectionStatus
-  Models/AgentKind.swift      claude/grok/codex/shell；displayName/systemImage/brandIcon/remoteBinary
+  Models/AgentKind.swift      claude/grok/codex；displayName/systemImage/brandIcon/remoteBinary
   Models/ChatModels.swift     ChatRole, ThinkingEffort, ToolCallRecord, SubagentStatus, SubagentCard,
                               SubagentRun, AttachedImage, ChatMessage, ContextUsage, SubagentEvent,
                               RemoteAgentEvent

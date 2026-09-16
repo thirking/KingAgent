@@ -131,6 +131,9 @@ final class SessionController: ObservableObject {
     @Published var newConversationProjectName: String = ""
     @Published var newConversationUseExistingProject = true
     @Published var newConversationSelectedProjectID: UUID?
+    /// Opened from a project row: host and project are already decided, so the sheet
+    /// only asks which agent to run.
+    @Published var newConversationProjectFixed = false
 
     private var streamBuffer: ChatMessage?
     private var bridgeIsStarted = false
@@ -234,14 +237,17 @@ final class SessionController: ObservableObject {
             newConversationSelectedProjectID = project.id
             newConversationProjectName = project.name
             newConversationProjectPath = project.remotePath
+            newConversationProjectFixed = true
         } else if let hostID, let first = store?.projects(hostID: hostID).first {
             newConversationSelectedProjectID = first.id
             newConversationProjectName = first.name
             newConversationProjectPath = first.remotePath
+            newConversationProjectFixed = false
         } else {
             newConversationSelectedProjectID = nil
             newConversationProjectName = ""
             newConversationProjectPath = ""
+            newConversationProjectFixed = false
         }
         showNewConversation = true
     }
@@ -794,7 +800,7 @@ final class SessionController: ObservableObject {
                     try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                     isAgentBusy = false
                 }
-            case .grok, .codex, .shell:
+            case .grok, .codex:
                 try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                 isAgentBusy = false
             }
