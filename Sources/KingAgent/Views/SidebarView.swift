@@ -7,8 +7,6 @@ struct SidebarView: View {
     @ObservedObject var session: SessionController
     @ObservedObject var root: AppRoot
 
-    @State private var renamingProjectID: UUID?
-    @State private var renameProjectText = ""
     /// Collapses the whole host section from the「主机」header row.
     @State private var hostsSectionExpanded = true
 
@@ -236,16 +234,9 @@ struct SidebarView: View {
                         session.openNewConversationSheet(hostID: host.id)
                     }
                     Button("添加项目") {
-                        root.editingProject = ProjectItem(hostID: host.id, name: "", remotePath: "")
-                        // reuse conversation sheet path via openNewConversation
-                        session.newConversationHostID = host.id
-                        session.newConversationUseExistingProject = false
-                        session.newConversationProjectName = ""
-                        session.newConversationProjectPath = host.remotePath
-                        // Set here rather than via openNewConversationSheet, so clear the
-                        // project lock it may have left behind from a project-row open.
-                        session.newConversationProjectFixed = false
-                        session.showNewConversation = true
+                        root.editingProject = ProjectItem(hostID: host.id, name: "", remotePath: host.remotePath)
+                        root.isAddingProject = true
+                        root.showProjectEditor = true
                     }
                     Button("编辑主机") {
                         root.editingHost = host
@@ -270,29 +261,19 @@ struct SidebarView: View {
                 Image(systemName: "folder")
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 16, height: 16)
-                if renamingProjectID == project.id {
-                    TextField("项目名称", text: $renameProjectText)
-                        .textFieldStyle(.plain)
-                        .font(.callout.weight(.medium))
-                        .onSubmit { commitProjectRename(project.id) }
-                        .onExitCommand { renamingProjectID = nil }
-                } else {
-                    Text(project.name)
-                        .font(.callout.weight(.medium))
-                        .padding(.horizontal, 4)
-                        .lineLimit(1)
-                }
+                Text(project.name)
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 4)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
-                if renamingProjectID != project.id {
-                    toggleProject(project.id)
-                }
+                toggleProject(project.id)
             }
             Spacer(minLength: 0)
 
-            if isHovered || renamingProjectID == project.id {
+            if isHovered {
                 Button {
                     session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
                 } label: {
@@ -306,9 +287,10 @@ struct SidebarView: View {
                 .help("在此项目新建对话")
 
                 SidebarRowMenu {
-                    Button("重命名") {
-                        renamingProjectID = project.id
-                        renameProjectText = project.name
+                    Button("编辑项目") {
+                        root.editingProject = project
+                        root.isAddingProject = false
+                        root.showProjectEditor = true
                     }
                     Button("删除项目", role: .destructive) {
                         session.removeProject(id: project.id, store: store)
@@ -326,14 +308,6 @@ struct SidebarView: View {
                 session.hoveredProjectID = nil
             }
         }
-    }
-
-    private func commitProjectRename(_ id: UUID) {
-        let name = renameProjectText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty {
-            store.renameProject(id: id, name: name)
-        }
-        renamingProjectID = nil
     }
 
     @ViewBuilder

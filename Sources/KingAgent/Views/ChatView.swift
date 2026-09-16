@@ -278,6 +278,17 @@ struct ChatView: View {
                 transcript
             }
 
+            // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：工具调用、
+            // 正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，用户才一眼知道还在跑。
+            if session.isAgentBusy {
+                AgentRunningView(thinking: session.liveThinking)
+                    .padding(.bottom, 8)
+                    // 与输入框共用同一条内容列（含让出传统滚动条宽度的 trailing），否则两者左右错开。
+                    .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.trailing, scrollerInset)
+            }
+
             composer
         }
         .sheet(item: $previewImage) { img in
@@ -308,9 +319,6 @@ struct ChatView: View {
                     ForEach(chatRows) { row in
                         rowView(row)
                             .id(row.id)
-                    }
-                    if !session.liveThinking.isEmpty {
-                        LiveThinkingView(text: session.liveThinking)
                     }
                 }
                 .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
@@ -356,6 +364,12 @@ struct ChatView: View {
                 scrollToLatest(proxy)
             }
             .onChange(of: session.liveThinking) { _, _ in
+                scrollToLatest(proxy)
+            }
+            // 页脚出现 / 消失会改掉滚动容器的高度：底边被顶上来，最新内容就落到可视区外，而
+            // offset 没变，上面那段跟随逻辑察觉不到。一个只调工具、迟迟不出正文的 turn 里没有
+            // 别的事件来带动滚动，只能在这里补一次。
+            .onChange(of: session.isAgentBusy) { _, _ in
                 scrollToLatest(proxy)
             }
         }
@@ -1071,30 +1085,6 @@ struct AgentTurnBubble: View {
                     SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
                 }
             }
-        }
-    }
-}
-
-/// Live thinking stream only — collapses away once tools/text take over.
-struct LiveThinkingView: View {
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("思考中")
-                    .font(.caption)
-            }
-            .foregroundStyle(.tertiary)
-
-            Text(text)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .lineLimit(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

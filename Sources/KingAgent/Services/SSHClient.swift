@@ -29,9 +29,13 @@ actor SSHClient {
     private(set) var isConnected = false
     private(set) var shellKind: RemoteShellKind = .unix
 
-    init(profile: HostProfile) {
+    /// `controlPathSuffix` gives a short-lived client its own ControlMaster socket.
+    /// `deinit` unlinks whatever socket it owns, so a client that is thrown away after
+    /// one screen must not share the socket the host's long-lived clients multiplex over.
+    init(profile: HostProfile, controlPathSuffix: String = "") {
         self.profile = profile
-        self.controlPath = NSTemporaryDirectory() + "kingagent-\(profile.id.uuidString.prefix(8)).sock"
+        let suffix = controlPathSuffix.isEmpty ? "" : "-\(controlPathSuffix)"
+        self.controlPath = NSTemporaryDirectory() + "kingagent-\(profile.id.uuidString.prefix(8))\(suffix).sock"
     }
 
     deinit {

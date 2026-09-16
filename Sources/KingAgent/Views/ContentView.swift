@@ -13,6 +13,9 @@ final class AppRoot: ObservableObject {
     @Published var isAddingHost = false
     @Published var showProjectEditor = false
     @Published var editingProject: ProjectItem?
+    /// `showProjectEditor` opened from「添加项目」rather than「编辑项目」, which is what
+    /// decides between creating a project and renaming an existing one.
+    @Published var isAddingProject = false
 }
 
 struct ContentView: View {
@@ -54,6 +57,17 @@ struct ContentView: View {
         }
         .sheet(isPresented: $session.showNewConversation) {
             NewConversationSheet(store: store, session: session)
+        }
+        .sheet(isPresented: $root.showProjectEditor) {
+            if let project = root.editingProject, let host = store.host(id: project.hostID) {
+                ProjectEditSheet(
+                    host: host,
+                    store: store,
+                    project: project,
+                    isAdding: root.isAddingProject
+                )
+                .id("\(project.id)-\(root.isAddingProject)")
+            }
         }
         .sheet(isPresented: $session.showRenameConversation) {
             RenameConversationSheet(store: store, session: session)

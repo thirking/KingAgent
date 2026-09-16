@@ -19,6 +19,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 - `Services/SSHConfigReader.swift` — 解析 `~/.ssh/config`（含 `Include`），供「添加主机」挑主机；导入的主机记录别名并据此直连
 - `Models/SidebarModels.swift` — `ProjectItem` / `ConversationItem` / `StoredChatMessage`
 - `Views/SidebarView.swift` — 侧边栏三级树 + `HostEditSheet` / `NewConversationSheet`
+- `Views/ProjectEditSheet.swift` — 项目弹窗，两种模式（`isAdding`）：**添加项目**＝项目名 + 远端目录浏览器，只建项目不建对话；**编辑项目**＝改名，路径只读不写回。浏览走一个短命 `SSHClient`（`controlPathSuffix` 给它独立 socket，避免 `deinit` 拆掉主机的共享连接）
 - `Services/SSHClient.swift` — actor，ControlMaster 多路复用 + `wrap()` 命令拼装
 - `Services/AgentBridge.swift` — actor，拉起远端 Agent 进程并解析流式事件
 - `Services/RemoteFS.swift` / `ModelConfigService.swift` — 远端文件与模型配置读写
@@ -56,9 +57,8 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 ## 已知缺口
 
-下面两处看起来能用、实际没有完整实现，改动前先确认是否已被修复：
+下面这处看起来能用、实际没有完整实现，改动前先确认是否已被修复：
 
-- `AppRoot.showProjectEditor` 声明后从未被读写；`editingProject` 只在 `SidebarView` 里被赋值、没有对应的 `.sheet` 消费。添加项目实际走 `NewConversationSheet` 的「新项目目录」分支。
 - `SidebarView.hostSSHAlive` 自身又要求 `selectedHostID == host.id`，导致未选中主机的状态灯恒为灰色，并非真正的「连接存活」提示。
 
 ## 安全

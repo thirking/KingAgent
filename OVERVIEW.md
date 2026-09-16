@@ -24,7 +24,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 
 - 行**扁平化**渲染（`SidebarView.visibleRows`），只有对话行可选中，主机/项目行只负责展开折叠；展开状态存在 `HostStore.expandedHostIDs` / `expandedProjectIDs`。底部是「添加主机」。
 - 主机行尾部：默认状态圆点，悬停变 `⋯` 菜单（`SidebarStatusOrMenu`）——新建对话 / 添加项目 / 编辑主机 / 删除主机；状态灯取 `SessionController.connectionStatus(hostID:)`。
-- 项目行悬停出现 `+`（在该项目下新建对话）和 `⋯`（重命名 / 删除），重命名是**行内 `TextField`** 不是弹窗；对话行是 `AgentKindIcon`（品牌图标，缺失回退 SF Symbol）+ 标题 + 运行中转圈（`busyConversationIDs`），右键可重命名 / 删除。
+- 项目行悬停出现 `+`（在该项目下新建对话）和 `⋯`（编辑项目 / 删除项目），编辑走 `ProjectEditSheet`（改名，路径只读）；对话行是 `AgentKindIcon`（品牌图标，缺失回退 SF Symbol）+ 标题 + 运行中转圈（`busyConversationIDs`），右键可重命名 / 删除。
 
 ### 添加 / 编辑主机（`HostEditSheet`）
 
@@ -68,6 +68,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
   KingAgentApp (@main)  设 .regular 激活策略；Bundle.module 的 AppIcon 作运行时图标
         │
   ContentView ──┬─ SidebarView / HostEditSheet / NewConversationSheet / RenameConversationSheet
+        │       │  / ProjectEditSheet（添加项目 / 编辑项目）
         │       ├─ ChatView（含 SubagentCardView）+ 右侧 .inspector（SubagentPanelView）
         │       ├─ TerminalView ──► SwiftTerm
         │       └─ ModelPanelView（sheet）
@@ -293,6 +294,9 @@ Sources/KingAgent/
                               .inspector 挂 SubagentPanelView、三个 sheet、HeaderView
   Views/SidebarView.swift     三级扁平树 + HostEditSheet / RenameConversationSheet /
                               NewConversationSheet + 悬停高亮修饰器
+  Views/ProjectEditSheet.swift  项目弹窗（`isAdding` 两态）：新增＝项目名 + 远端目录浏览器
+                              （ProjectBrowserModel），只建项目不建对话；编辑＝改名、路径只读。
+                              浏览用独立 ControlMaster socket 的短命 SSHClient
   Views/ChatView.swift        1363 行；聊天区 + composer + Markdown + 工具卡 + 图片 + 用量环 + 斜杠菜单
   Views/SubagentView.swift    【未跟踪】SubagentCardView / SubagentPanelView / 列表 / 详情
   Views/TerminalView.swift    SwiftTerm 终端、多标签、TerminalEmulatorStore、TerminalEmulator
@@ -336,7 +340,7 @@ Sources/KingAgent/
 以下是**当前代码的真实状态**，不是猜测：
 
 - **`Views/FilesView.swift` 没有入口**。在 `5078426`（终端改 SwiftTerm 那次）之前它是 `activeTab == .files` 的内容；改成「聊天常驻 + 终端抽屉 + 模型 sheet」后被摘掉，`session.activeTab` 也已删除。文件浏览与远程编辑器目前**从界面够不到**。`SessionController` 侧的 `remotePath` / `files` / `selectedFilePath` / `editorText` / `refreshFiles()` / `openFile()` / `saveFile()` / `enterDirectory()` / `goParent()` 都还在，接线成本不高。
-- **`AppRoot.showProjectEditor` 声明后从未被读写**；`AppRoot.editingProject` 只在 `SidebarView` 的「添加项目」里被赋值，没有 `.sheet` 消费它——那条路径实际借用 `NewConversationSheet` 的「新项目目录」分支，所以按钮点下去的效果是「打开新建对话 sheet」。
+- **`AppRoot.showProjectEditor` / `editingProject` / `isAddingProject` 现在是项目弹窗的唯一入口**：`SidebarView` 的「添加项目」置 `isAddingProject = true`、「⋯ → 编辑项目」置 `false`，`ContentView` 的 `.sheet` 打开 `ProjectEditSheet`。编辑只调 `HostStore.renameProject`，**路径只显示不写回**（`ProjectItem.remotePath` 不在编辑路径上）。`NewConversationSheet` 的「新项目目录」分支仍用于「新建对话」入口。
 - **`thinkingEffort` 是纯 UI 状态**：存进工作区、能在菜单里选，但 `buildLaunchCommand` 和 `buildOneShotCommand` 都没引用它，选择不会传到任何 CLI。
 - **`remoteSlashCommandNames` 不在工作区里**，且只由 `system/init` 填充，而 `system/init` 只在 bridge 启动时来一次。切走再切回同一对话时 bridge 没重启，列表就是空的，斜杠菜单退回本地 `SlashCommands.all`（功能不坏，只是少了远端真实命令）。
 - **若干死代码**：`AgentBridge.parseAgentLine(_:kind:)`（无调用者，`parseAgentEvents` 才是唯一在用入口）、`RemoteAgentEvent.textDelta`（`AppModel` 两个 switch 都处理了，但没有解析器会发出它）、`SlashCommands.matches(for:)`（ChatView 自己内联了同样的过滤）、`AgentKind.remoteBinary`（无人引用）。
