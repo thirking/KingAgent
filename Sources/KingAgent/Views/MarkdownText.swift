@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// 整条消息渲染进**一个** NSTextView。
+/// 一条消息分成若干片段渲染：正文片段进**一个** NSTextView（跨段落选择靠它），代码块是独立视图
+/// （单个文本视图里没法让代码块横向滚动）。
 ///
-/// 之前每个 markdown 块各是一个 SwiftUI `Text`，而 `textSelection` 的作用域就是那个 Text，
-/// 拖拽选不到相邻块里去——表现就是「一次只能选中一段」。改成一个 NSTextView 之后，
-/// 跨段落、跨代码块的选择与 ⌘C 都走 AppKit 原生路径。
+/// 早先每个 markdown 块各是一个 SwiftUI `Text`，而 `textSelection` 的作用域就是那个 Text，
+/// 拖拽选不到相邻块里去——表现就是「一次只能选中一段」。正文合成一个 NSTextView 之后，
+/// 段落之间、段落与表格之间的选择与 ⌘C 都走 AppKit 原生路径。
 struct MarkdownBody: View {
     let source: String
     /// 覆盖正文颜色（错误消息用红色）。nil 走 `NSColor.labelColor`。
@@ -14,28 +15,107 @@ struct MarkdownBody: View {
     /// 正文阅读宽度：窗口再宽也不让一行拉到近百字。聊天区和子代理面板都按它收窄。
     static let maxContentWidth: CGFloat = 720
 
+    private let segments: [Segment]
+
     init(source: String, tint: Color? = nil) {
         self.source = source
         self.tint = tint
+        self.segments = Self.segments(from: MarkdownParser.parse(source))
     }
 
     var body: some View {
-        MarkdownTextView(source: source, tint: tint)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case .prose(let blocks, let trailingGap):
+                    MarkdownTextView(blocks: blocks, trailingGap: trailingGap, tint: tint)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .code(let lang, let code, let bottomGap):
+                    MarkdownCodeBlock(lang: lang, code: code)
+                        .padding(.bottom, bottomGap)
+                }
+            }
+        }
+    }
+
+    /// 连续的非代码块合成一个正文片段，代码块各自成段。块间距一律由**前面**那块承担：
+    /// 正文片段挂在末段落的段落间距上，代码块挂在自己的下边距上，每个边界只出现一次。
+    private static func segments(from blocks: [MarkdownParser.Block]) -> [Segment] {
+        func gap(after index: Int) -> CGFloat {
+            index + 1 < blocks.count ? MarkdownParser.topSpacing(before: blocks[index + 1]) : 0
+        }
+
+        var out: [Segment] = []
+        var prose: [MarkdownParser.Block] = []
+
+        func flushProse(endingAt index: Int) {
+            guard !prose.isEmpty else { return }
+            out.append(.prose(blocks: prose, trailingGap: gap(after: index)))
+            prose.removeAll()
+        }
+
+        for (index, block) in blocks.enumerated() {
+            if case .code(let lang, let code) = block {
+                flushProse(endingAt: index - 1)
+                out.append(.code(lang: lang, code: code, bottomGap: gap(after: index)))
+            } else {
+                prose.append(block)
+            }
+        }
+        flushProse(endingAt: blocks.count - 1)
+        return out
+    }
+}
+
+private enum Segment {
+    case prose(blocks: [MarkdownParser.Block], trailingGap: CGFloat)
+    case code(lang: String, code: String, bottomGap: CGFloat)
+}
+
+/// 代码块：独立视图 + 横向滚动，长行不折行（单个 NSTextView 做不到）。代价是它把正文切成两段，
+/// 跨代码块的选择不再连续——这是「横向滚动」与「整条跨块选择」的取舍，不是可以两边都占的。
+private struct MarkdownCodeBlock: View {
+    let lang: String
+    let code: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !lang.isEmpty {
+                Text(lang)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.top, lang.isEmpty ? 10 : 0)
+                    .padding(.bottom, 10)
+                    .fixedSize()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.07)))
     }
 }
 
 private struct MarkdownTextView: NSViewRepresentable {
-    let source: String
+    let blocks: [MarkdownParser.Block]
+    let trailingGap: CGFloat
     let tint: Color?
 
     func makeNSView(context: Context) -> MarkdownNSTextView {
         let view = MarkdownNSTextView()
-        view.render(source: source, tint: tint)
+        view.render(blocks: blocks, trailingGap: trailingGap, tint: tint)
         return view
     }
 
     func updateNSView(_ nsView: MarkdownNSTextView, context: Context) {
-        nsView.render(source: source, tint: tint)
+        nsView.render(blocks: blocks, trailingGap: trailingGap, tint: tint)
     }
 
     /// 高度随宽度变（自动换行），所以必须由我们量给 SwiftUI，不能靠 NSTextView 自己的滚动。
@@ -46,9 +126,73 @@ private struct MarkdownTextView: NSViewRepresentable {
     }
 }
 
+/// 行内代码底色块：底色是画上去的、不占排版空间，所以相邻文字必须自己让开，
+/// 否则块的边缘会压到旁边的字上（看着就是「紧贴／重叠」）。
+private enum MarkdownInlineCode {
+    /// 底色块在代码墨迹左右各外扩多少
+    static let padding: CGFloat = 3.5
+    /// 底色块外缘与相邻文字之间要留出的空隙
+    static let gap: CGFloat = 3
+    /// 相邻文字要挪开的距离：底色块已经外扩了 padding，所以是两者之和
+    static var inset: CGFloat { padding + gap }
+}
+
+/// 行内代码的圆角底色：`NSAttributedString.backgroundColor` 画出来是直角矩形，圆角只能自己画。
+private final class MarkdownLayoutManager: NSLayoutManager {
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+
+        guard let storage = textStorage, let container = textContainers.first else { return }
+        let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+
+        storage.enumerateAttribute(
+            MarkdownAttributes.inlineCodeBackground,
+            in: characters,
+            options: []
+        ) { value, range, _ in
+            guard let color = value as? NSColor else { return }
+            let glyphs = glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            // 尾字上的 kern 是给相邻文字让位用的，会算进包围矩形；画的时候要扣回来，
+            // 否则色块右侧会把刚让出来的空隙又吃掉。它只作用在**最后一行**上。
+            let trailingKern = (storage.attribute(.kern, at: range.location + range.length - 1, effectiveRange: nil) as? CGFloat) ?? 0
+
+            var rects: [NSRect] = []
+            enumerateEnclosingRects(
+                forGlyphRange: glyphs,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: container
+            ) { rect, _ in
+                rects.append(rect)
+            }
+
+            for (index, rect) in rects.enumerated() {
+                // 横向留出 padding 当内边距，纵向收 1pt 免得贴着上下行。
+                var chip = rect.insetBy(dx: -MarkdownInlineCode.padding, dy: 1)
+                if index == rects.count - 1 { chip.size.width -= trailingKern }
+                // 跨行时包围矩形会给到行片段边缘，别让色块越过正文列（否则左右各出血一点）。
+                chip.origin.x = max(chip.origin.x, 0)
+                chip.size.width = min(chip.maxX, container.size.width) - chip.origin.x
+                guard chip.width > 0 else { continue }
+                chip = chip.offsetBy(dx: origin.x, dy: origin.y)
+                color.setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
+            }
+        }
+    }
+}
+
+/// 行内代码底色走自定义属性：`.backgroundColor` 只能刷直角矩形，圆角块交给
+/// `MarkdownLayoutManager.drawBackground` 画。
+private enum MarkdownAttributes {
+    static var inlineCodeBackground: NSAttributedString.Key {
+        NSAttributedString.Key("com.kingagent.markdown.inlineCodeBackground")
+    }
+}
+
 /// 只读、无内滚动的文本视图：TextKit 1（`NSLayoutManager`），表格要靠它。
-final class MarkdownNSTextView: NSTextView {
-    private var renderedSource: String?
+private final class MarkdownNSTextView: NSTextView {
+    private var renderedBlocks: [MarkdownParser.Block]?
+    private var renderedGap: CGFloat = 0
     private var renderedTint: Color?
     private var contentWidth: CGFloat = 0
     private var measuredWidth: CGFloat = 0
@@ -60,7 +204,7 @@ final class MarkdownNSTextView: NSTextView {
 
     init() {
         let storage = NSTextStorage()
-        let layout = NSLayoutManager()
+        let layout = MarkdownLayoutManager()
         storage.addLayoutManager(layout)
         let container = NSTextContainer(
             size: NSSize(width: MarkdownBody.maxContentWidth, height: CGFloat.greatestFiniteMagnitude)
@@ -87,11 +231,14 @@ final class MarkdownNSTextView: NSTextView {
         fatalError("MarkdownNSTextView 只支持代码创建")
     }
 
-    func render(source: String, tint: Color?) {
-        guard source != renderedSource || tint != renderedTint else { return }
-        renderedSource = source
+    func render(blocks: [MarkdownParser.Block], trailingGap: CGFloat, tint: Color?) {
+        guard blocks != renderedBlocks || trailingGap != renderedGap || tint != renderedTint else { return }
+        renderedBlocks = blocks
+        renderedGap = trailingGap
         renderedTint = tint
-        textStorage?.setAttributedString(MarkdownRenderer.build(source: source, tint: tint))
+        textStorage?.setAttributedString(
+            MarkdownRenderer.build(blocks: blocks, trailingGap: trailingGap, tint: tint)
+        )
         measuredHeight = 0
         measuredWidth = 0
         invalidateIntrinsicContentSize()
@@ -126,17 +273,18 @@ final class MarkdownNSTextView: NSTextView {
     }
 }
 
-/// markdown 块 → **一个** NSAttributedString。间距挂在前一块的末段落上，所以块与块之间
-/// 恰好一段间隔（表格自己算不了下边距，补一个固定高度的空段落）。
+/// 正文片段 → **一个** NSAttributedString。间距挂在前一块的末段落上，所以块与块之间恰好一段
+/// 间隔（表格自己算不了下边距，补一个固定高度的空段落）。
 private enum MarkdownRenderer {
 
-    static func build(source: String, tint: Color?) -> NSAttributedString {
+    static func build(blocks: [MarkdownParser.Block], trailingGap: CGFloat, tint: Color?) -> NSAttributedString {
         let color = tint.map { NSColor($0) } ?? .labelColor
-        let blocks = MarkdownParser.parse(source)
         let out = NSMutableAttributedString()
 
         for (index, block) in blocks.enumerated() {
-            let gap = index < blocks.count - 1 ? MarkdownParser.topSpacing(before: blocks[index + 1]) : 0
+            let gap = index + 1 < blocks.count
+                ? MarkdownParser.topSpacing(before: blocks[index + 1])
+                : trailingGap
             out.append(attributed(for: block, color: color))
             guard gap > 0 else { continue }
             if case .table = block {
@@ -151,9 +299,6 @@ private enum MarkdownRenderer {
     private static var bodyFont: NSFont { NSFont.preferredFont(forTextStyle: .body) }
     private static var codeFont: NSFont {
         NSFont.monospacedSystemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .regular)
-    }
-    private static var labelFont: NSFont {
-        NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize)
     }
 
     private static func headingFont(_ level: Int) -> NSFont {
@@ -175,8 +320,9 @@ private enum MarkdownRenderer {
             return line(inline(text, font: bodyFont, color: color), style: baseStyle())
         case .bullets(let items):
             return bullets(items, color: color)
-        case .code(let lang, let code):
-            return codeBlock(lang: lang, code: code, color: color)
+        case .code(_, let code):
+            // 代码块由 MarkdownCodeBlock 渲染（要横向滚动），这里只是 Block 穷尽所需的兜底。
+            return codeLines(code, color: color)
         case .table(let header, let alignments, let rows):
             return table(header: header, alignments: alignments, rows: rows, color: color)
         }
@@ -201,27 +347,14 @@ private enum MarkdownRenderer {
         return out
     }
 
-    /// 代码块原来是独立视图（语言标签 + 圆角底 + 横向滚动）。塞进单一样本后横向滚动没了，
-    /// 长行改为折行；底色只能刷在字符上，所以不再铺满整宽。
-    private static func codeBlock(lang: String, code: String, color: NSColor) -> NSAttributedString {
+    private static func codeLines(_ code: String, color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 0
         let out = NSMutableAttributedString()
-        if !lang.isEmpty {
-            out.append(line(NSAttributedString(string: lang, attributes: [
-                .font: labelFont,
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]), style: baseStyle()))
-        }
-
-        let background = NSColor.labelColor.withAlphaComponent(0.06)
         for raw in code.components(separatedBy: "\n") {
-            let style = NSMutableParagraphStyle()
-            style.lineSpacing = 0
-            style.firstLineHeadIndent = 10
-            style.headIndent = 10
             out.append(line(NSAttributedString(string: raw.isEmpty ? " " : raw, attributes: [
                 .font: codeFont,
                 .foregroundColor: color,
-                .backgroundColor: background,
             ]), style: style))
         }
         return out
@@ -302,13 +435,17 @@ private enum MarkdownRenderer {
             let intent = run.inlinePresentationIntent ?? []
             let bold = intent.contains(.stronglyEmphasized)
             let italic = intent.contains(.emphasized)
+            let isCode = intent.contains(.code)
 
             var attributes: [NSAttributedString.Key: Any] = [
-                .font: intent.contains(.code)
+                .font: isCode
                     ? NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: bold ? .semibold : .regular)
                     : variant(of: font, bold: bold, italic: italic),
                 .foregroundColor: color,
             ]
+            if isCode {
+                attributes[MarkdownAttributes.inlineCodeBackground] = NSColor.labelColor.withAlphaComponent(0.08)
+            }
             if intent.contains(.strikethrough) {
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
@@ -318,7 +455,53 @@ private enum MarkdownRenderer {
             }
             out.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
         }
+        applyInlineCodeSpacing(to: out)
         return out
+    }
+
+    /// 底色块的两侧给相邻文字加上真实间距。用 kern 而不是插空格：kern 是属性，
+    /// 复制出来的文本里不会多出可疑空白。
+    private static func applyInlineCodeSpacing(to out: NSMutableAttributedString) {
+        let text = out.string as NSString
+        guard text.length > 0 else { return }
+
+        var adjustments: [(index: Int, amount: CGFloat)] = []
+        out.enumerateAttribute(
+            MarkdownAttributes.inlineCodeBackground,
+            in: NSRange(location: 0, length: out.length),
+            options: []
+        ) { value, range, _ in
+            guard value != nil else { return }
+            if range.location > 0 {
+                let previous = text.character(at: range.location - 1)
+                adjustments.append((range.location - 1, spacing(besideWhitespace: isWhitespace(previous))))
+            }
+            let last = range.location + range.length - 1
+            if last + 1 < text.length {
+                let next = text.character(at: last + 1)
+                adjustments.append((last, spacing(besideWhitespace: isWhitespace(next))))
+            }
+        }
+
+        for adjustment in adjustments {
+            let existing = (out.attribute(.kern, at: adjustment.index, effectiveRange: nil) as? CGFloat) ?? 0
+            out.addAttribute(
+                .kern,
+                value: existing + adjustment.amount,
+                range: NSRange(location: adjustment.index, length: 1)
+            )
+        }
+    }
+
+    /// 相邻已经是空格时，那个空格自己让开了一点，只需补足到期望空隙；相邻是文字时，
+    /// 底色块占掉的内边距也要一并让出来，否则字会压到块上。
+    private static func spacing(besideWhitespace: Bool) -> CGFloat {
+        besideWhitespace ? MarkdownInlineCode.gap : MarkdownInlineCode.inset
+    }
+
+    private static func isWhitespace(_ character: unichar) -> Bool {
+        guard let scalar = UnicodeScalar(Int(character)) else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(scalar)
     }
 
     private static func variant(of font: NSFont, bold: Bool, italic: Bool) -> NSFont {
