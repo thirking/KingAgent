@@ -7,8 +7,8 @@ final class AppRoot: ObservableObject {
     let session = SessionController()
     @Published var showHostEditor = false
     @Published var editingHost: HostProfile?
-    /// `showHostEditor` opened from「添加主机」rather than「编辑主机」, which is
-    /// what selects the ssh config picker over the blank form.
+    /// `showHostEditor` opened from the「主机」header's「新建主机」button rather than
+    /// 「编辑主机」, which is what selects the ssh config picker over the blank form.
     @Published var isAddingHost = false
     @Published var showProjectEditor = false
     @Published var editingProject: ProjectItem?

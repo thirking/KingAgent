@@ -9,6 +9,8 @@ struct SidebarView: View {
 
     @State private var renamingProjectID: UUID?
     @State private var renameProjectText = ""
+    /// Collapses the whole host section from the「主机」header row.
+    @State private var hostsSectionExpanded = true
 
     var body: some View {
         List(selection: Binding(
@@ -29,25 +31,10 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .top, spacing: 0) {
-            brandHeader
-        }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Button {
-                    root.editingHost = HostProfile(name: "新主机", host: "", user: NSUserName())
-                    root.isAddingHost = true
-                    root.showHostEditor = true
-                } label: {
-                    Label("添加主机", systemImage: "plus")
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                        .sidebarHoverHighlight()
-                }
-                .buttonStyle(.borderless)
-                Spacer()
+            VStack(spacing: 0) {
+                brandHeader
+                hostsSectionHeader
             }
-            .padding(10)
         }
         .onAppear {
             // Expand path to current conversation
@@ -89,30 +76,70 @@ struct SidebarView: View {
         .padding(.bottom, 10)
     }
 
+    /// Section header above the host list: the title toggles the whole section,
+    /// the trailing `+` is the only entry point for adding a host.
+    private var hostsSectionHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                hostsSectionExpanded.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Text("主机")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 4)
+                    Image(systemName: hostsSectionExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+
+            Button {
+                root.editingHost = HostProfile(name: "新主机", host: "", user: NSUserName())
+                root.isAddingHost = true
+                root.showHostEditor = true
+            } label: {
+                Image(systemName: "plus")
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .sidebarHoverHighlight()
+            }
+            .buttonStyle(.plain)
+            .help("新建主机")
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
     private var visibleRows: [SidebarRow] {
+        guard hostsSectionExpanded else { return [] }
         var rows: [SidebarRow] = []
         for host in store.hosts {
             let hostExpanded = store.expandedHostIDs.contains(host.id)
-            rows.append(SidebarRow(payload: .host(host), isExpanded: hostExpanded, depth: 0))
+            rows.append(SidebarRow(payload: .host(host), depth: 0))
             guard hostExpanded else { continue }
 
             let projects = store.projects(hostID: host.id)
             if projects.isEmpty {
-                rows.append(SidebarRow(payload: .emptyHostAction(host), isExpanded: false, depth: 1))
+                rows.append(SidebarRow(payload: .emptyHostAction(host), depth: 1))
                 continue
             }
 
             for project in projects {
                 let projectExpanded = store.expandedProjectIDs.contains(project.id)
-                rows.append(SidebarRow(payload: .project(project), isExpanded: projectExpanded, depth: 1))
+                rows.append(SidebarRow(payload: .project(project), depth: 1))
                 guard projectExpanded else { continue }
 
                 let convs = store.conversations(projectID: project.id)
                 if convs.isEmpty {
-                    rows.append(SidebarRow(payload: .emptyProjectAction(project), isExpanded: false, depth: 2))
+                    rows.append(SidebarRow(payload: .emptyProjectAction(project), depth: 2))
                 } else {
                     for conv in convs {
-                        rows.append(SidebarRow(payload: .conversation(conv), isExpanded: false, depth: 2))
+                        rows.append(SidebarRow(payload: .conversation(conv), depth: 2))
                     }
                 }
             }
@@ -124,18 +151,18 @@ struct SidebarView: View {
     private func rowView(_ row: SidebarRow) -> some View {
         switch row.payload {
         case .host(let host):
-            hostLabel(host, isExpanded: row.isExpanded)
+            hostLabel(host)
                 // Host rows only expand/collapse; never change conversation selection.
                 .selectionDisabled()
         case .project(let project):
-            projectLabel(project, isExpanded: row.isExpanded)
+            projectLabel(project)
                 // Project rows only expand/collapse; never change conversation selection.
                 .selectionDisabled()
-                .padding(.leading, 12)
+                .padding(.leading, 24)
         case .conversation(let conv):
             conversationRow(conv)
                 .tag(conv.id)
-                .padding(.leading, 34)
+                .padding(.leading, 48)
                 .contextMenu {
                     Button("重命名") {
                         session.renamingConversationID = conv.id
@@ -176,19 +203,16 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func hostLabel(_ host: HostProfile, isExpanded: Bool) -> some View {
+    private func hostLabel(_ host: HostProfile) -> some View {
         HStack(alignment: .center, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
-                // Chevron is visual-only; the whole title area toggles expansion.
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 32)
+                // No chevron: the row itself toggles expansion on click.
                 Image(systemName: "server.rack")
                     .foregroundStyle(.secondary)
                     .frame(width: 16, height: 16)
                 Text(host.name)
                     .font(.body.weight(.medium))
+                    .padding(.horizontal, 4)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -235,15 +259,11 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func projectLabel(_ project: ProjectItem, isExpanded: Bool) -> some View {
+    private func projectLabel(_ project: ProjectItem) -> some View {
         let isHovered = session.hoveredProjectID == project.id
         HStack(alignment: .center, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
-                // Chevron is visual-only; the whole title area toggles expansion.
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 32)
+                // No chevron: the row itself toggles expansion on click.
                 Image(systemName: "folder")
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 16, height: 16)
@@ -256,6 +276,7 @@ struct SidebarView: View {
                 } else {
                     Text(project.name)
                         .font(.callout.weight(.medium))
+                        .padding(.horizontal, 4)
                         .lineLimit(1)
                 }
             }
@@ -292,7 +313,9 @@ struct SidebarView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // The hover actions are 28pt tall; pinning the row to the same height stops
+        // them from growing it and shifting every row below.
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
         .onHover { hovering in
             if hovering {
                 session.hoveredProjectID = project.id
@@ -317,6 +340,7 @@ struct SidebarView: View {
                 .foregroundStyle(session.selectedConversationID == conv.id ? Color.accentColor : .secondary)
             Text(conv.title)
                 .font(.callout)
+                .padding(.horizontal, 4)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if session.busyConversationIDs.contains(conv.id) {
@@ -365,7 +389,6 @@ private struct SidebarRow: Identifiable {
     }
 
     let payload: Payload
-    let isExpanded: Bool
     let depth: Int
 
     var id: String {
