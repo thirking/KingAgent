@@ -76,7 +76,10 @@ struct ContentView: View {
                     showTerminal: $showTerminal
                 )
 
-                ChatView(session: session)
+                ChatView(
+                    session: session,
+                    projectName: store.project(id: conv.projectID)?.name ?? ""
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if showTerminal {

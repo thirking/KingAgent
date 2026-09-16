@@ -231,6 +231,7 @@ private extension View {
 
 struct ChatView: View {
     @ObservedObject var session: SessionController
+    let projectName: String
     @State private var previewImage: AttachedImage?
     @State private var slashIndex = 0
     /// 编辑器上报的文字高度（空框为 0，靠下限兜成一行）。
@@ -270,65 +271,10 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    // Not LazyVStack: its estimated content size for the same rows swung between
-                    // ~1x and ~5x the real height while scrolling, which resized the scrollbar
-                    // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
-                    VStack(alignment: .leading, spacing: 24) {
-                        ForEach(chatRows) { row in
-                            rowView(row)
-                                .id(row.id)
-                        }
-                        if !session.liveThinking.isEmpty {
-                            LiveThinkingView(text: session.liveThinking)
-                        }
-                    }
-                    .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
-                    .padding(16)
-                    // Follow target at the true content bottom: anchoring to the last row's
-                    // bottom stops 16pt short of the padded edge, so the knob never reached max.
-                    Color.clear
-                        .frame(height: 1)
-                        .id("chat-bottom")
-                }
-                .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
-                    ChatScrollMetrics(
-                        offset: geo.contentOffset.y,
-                        atBottom: geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 4,
-                        contentHeight: geo.contentSize.height,
-                        containerHeight: geo.containerSize.height
-                    )
-                } action: { _, metrics in
-                    // Disarm only on a clear upward drag through history: the rubber-band recoil
-                    // at the bottom also moves the offset up, but only by a few points.
-                    let distanceFromBottom = metrics.contentHeight - metrics.containerHeight - metrics.offset
-                    if metrics.offset < follow.lastOffset - 2, distanceFromBottom > 30 {
-                        follow.stick = false
-                    } else if metrics.offset > follow.lastOffset + 2, metrics.atBottom {
-                        follow.stick = true
-                    }
-                    follow.lastOffset = metrics.offset
-                }
-                .onChange(of: session.chatMessages.last?.id) { _, _ in
-                    // Sending a message always jumps to it, even from mid-history.
-                    if session.chatMessages.last?.role == .user {
-                        follow.stick = true
-                    }
-                    scrollToLatest(proxy)
-                }
-                // Streaming rewrites the last message in place (same id): text and tool calls
-                // grow without a new row appearing, so watching the row id alone always
-                // landed a token behind and left the newest content below the fold.
-                .onChange(of: session.chatMessages.last?.text) { _, _ in
-                    scrollToLatest(proxy)
-                }
-                .onChange(of: session.chatMessages.last?.toolCalls) { _, _ in
-                    scrollToLatest(proxy)
-                }
-                .onChange(of: session.liveThinking) { _, _ in
-                    scrollToLatest(proxy)
-                }
+            if chatRows.isEmpty && session.liveThinking.isEmpty {
+                emptyState
+            } else {
+                transcript
             }
 
             composer
@@ -347,6 +293,99 @@ struct ChatView: View {
             follow.lastOffset = 0
         }
     }
+
+    /// The transcript scroller, kept out of `body` so a conversation with no rows can show
+    /// `emptyState` on its own: an empty scroll view still reserves scroller space and lets the
+    /// pane scroll, which is what drew a scrollbar over the blank pane.
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                // Not LazyVStack: its estimated content size for the same rows swung between
+                // ~1x and ~5x the real height while scrolling, which resized the scrollbar
+                // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
+                VStack(alignment: .leading, spacing: 24) {
+                    ForEach(chatRows) { row in
+                        rowView(row)
+                            .id(row.id)
+                    }
+                    if !session.liveThinking.isEmpty {
+                        LiveThinkingView(text: session.liveThinking)
+                    }
+                }
+                .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+                .padding(16)
+                // Follow target at the true content bottom: anchoring to the last row's
+                // bottom stops 16pt short of the padded edge, so the knob never reached max.
+                Color.clear
+                    .frame(height: 1)
+                    .id("chat-bottom")
+            }
+            .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
+                ChatScrollMetrics(
+                    offset: geo.contentOffset.y,
+                    atBottom: geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 4,
+                    contentHeight: geo.contentSize.height,
+                    containerHeight: geo.containerSize.height
+                )
+            } action: { _, metrics in
+                // Disarm only on a clear upward drag through history: the rubber-band recoil
+                // at the bottom also moves the offset up, but only by a few points.
+                let distanceFromBottom = metrics.contentHeight - metrics.containerHeight - metrics.offset
+                if metrics.offset < follow.lastOffset - 2, distanceFromBottom > 30 {
+                    follow.stick = false
+                } else if metrics.offset > follow.lastOffset + 2, metrics.atBottom {
+                    follow.stick = true
+                }
+                follow.lastOffset = metrics.offset
+            }
+            .onChange(of: session.chatMessages.last?.id) { _, _ in
+                // Sending a message always jumps to it, even from mid-history.
+                if session.chatMessages.last?.role == .user {
+                    follow.stick = true
+                }
+                scrollToLatest(proxy)
+            }
+            // Streaming rewrites the last message in place (same id): text and tool calls
+            // grow without a new row appearing, so watching the row id alone always
+            // landed a token behind and left the newest content below the fold.
+            .onChange(of: session.chatMessages.last?.text) { _, _ in
+                scrollToLatest(proxy)
+            }
+            .onChange(of: session.chatMessages.last?.toolCalls) { _, _ in
+                scrollToLatest(proxy)
+            }
+            .onChange(of: session.liveThinking) { _, _ in
+                scrollToLatest(proxy)
+            }
+        }
+    }
+
+    /// A fresh conversation has no rows, which left the pane a blank field. Show the KingAgent
+    /// mark over a project-scoped greeting instead, centred in the viewport.
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            if let mascot = Self.mascot {
+                Image(nsImage: mascot)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(height: 92)
+            }
+            Text(projectName.isEmpty ? "想做点什么？" : "在 \(projectName) 中想做点什么？")
+                .font(.system(size: 24))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Loaded once: the bundled mark never changes at runtime.
+    private static let mascot: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "mascot", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
 
     /// Follow the newest content only while the user hasn't scrolled away, by scrolling to the
     /// bottom sentinel past the padding. Instant, not animated: a follow animation gets
@@ -473,7 +512,7 @@ struct ChatView: View {
                 )
                 .font(.body)
                 // 空框只占一行的高度，随文字长到 120pt 为止；附件条在框内另占高度。
-                .frame(height: min(max(composerEditorHeight, 32), 120))
+                .frame(height: min(max(composerEditorHeight, 48), 120))
                 .padding(.horizontal, 10)
                 .padding(.top, 6)
 
@@ -530,7 +569,7 @@ struct ChatView: View {
                 RoundedRectangle(cornerRadius: 16)
                     .strokeBorder(Color.primary.opacity(0.1))
             )
-            .padding(.vertical, 12)
+            .padding(.bottom, 16)
         }
         // 与消息列同宽：正文列被 ScrollView 居中，这里也必须居中，否则两者左右错开。
         .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
