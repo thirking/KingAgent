@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 @MainActor
 final class AppRoot: ObservableObject {
@@ -70,6 +71,7 @@ struct ContentView: View {
                     title: conv.title,
                     subtitle: "\(host.name) · \(host.displayTarget)",
                     isSidebarCollapsed: columnVisibility == .detailOnly,
+                    store: store,
                     session: session,
                     showTerminal: $showTerminal
                 )
@@ -138,9 +140,16 @@ struct HeaderView: View {
     let subtitle: String
     let isSidebarCollapsed: Bool
 
+    @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
     @Binding var showTerminal: Bool
     @State private var showModel = false
+
+    @State private var isEditingTitle = false
+    @State private var titleDraft = ""
+    @State private var editingConversationID: UUID?
+    @State private var clickMonitor: Any?
+    @FocusState private var titleFocused: Bool
 
     /// 侧边栏收起后详情栏从窗口左缘起，系统红绿灯（到 79pt）和浮动在标题栏带里的
     /// 侧边栏按钮（100–148pt，macOS 26 实测）会压住顶栏文字；留到 156pt 让开它们。
@@ -149,10 +158,7 @@ struct HeaderView: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                titleRow
 
                 Text(subtitle)
                     .font(.caption)
@@ -191,5 +197,101 @@ struct HeaderView: View {
         .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)
         .padding(.trailing, 16)
         .frame(height: 56)
+        // 编辑中切走对话时收尾；鼠标点击已在事件监听里提交，这里是键盘切换等路径的兜底。
+        .onChange(of: session.selectedConversationID) { _, _ in
+            endTitleEdit()
+        }
+        .onDisappear { removeClickMonitor() }
+    }
+
+    @ViewBuilder
+    private var titleRow: some View {
+        if isEditingTitle {
+            TextField("对话名称", text: $titleDraft)
+                .textFieldStyle(.plain)
+                .font(.headline)
+                .focused($titleFocused)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.primary.opacity(0.06))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1)
+                }
+                .frame(maxWidth: 420, alignment: .leading)
+                .onSubmit { commitTitle() }
+                .onChange(of: titleFocused) { _, focused in
+                    if !focused { commitTitle() }
+                }
+                .onAppear { titleFocused = true }
+                // 这里没有真的「取消」按钮可以挂 Esc，用零尺寸按钮承载 cancelAction 快捷键。
+                .background {
+                    Button("", action: cancelTitleEdit)
+                        .keyboardShortcut(.cancelAction)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                }
+        } else {
+            Text(title)
+                .font(.headline)
+                .lineLimit(1)
+                .contentShape(Rectangle())
+                .onTapGesture { beginTitleEdit() }
+                .help("点击修改标题")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func beginTitleEdit() {
+        editingConversationID = session.selectedConversationID
+        titleDraft = title
+        isEditingTitle = true
+        installClickMonitor()
+    }
+
+    /// 回车、点框外（含失焦、切对话）都算保存；空标题原样放弃。
+    private func commitTitle() {
+        guard let id = editingConversationID, id == session.selectedConversationID else { return }
+        let name = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        endTitleEdit()
+        guard !name.isEmpty, name != title else { return }
+        store.renameConversation(id: id, title: name)
+    }
+
+    private func cancelTitleEdit() {
+        endTitleEdit()
+    }
+
+    private func endTitleEdit() {
+        editingConversationID = nil
+        isEditingTitle = false
+    }
+
+    /// macOS 上点到不可聚焦的空白处不会让文本框失焦，所以用它补上「点框外 = 提交」。
+    /// 监听只旁观事件不改写，因此不影响窗口拖拽、聊天选取和终端输入。
+    /// 编辑结束时不在这里移除：避免在回调内部移除自身监听。非编辑状态下它只是一次
+    /// 会被 guard 挡掉的空调用，改由下次编辑重装、视图消失时释放。
+    private func installClickMonitor() {
+        removeClickMonitor()
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            MainActor.assumeIsolated {
+                if !clickLandsOnTextEditor(event) { commitTitle() }
+            }
+            return event
+        }
+    }
+
+    private func removeClickMonitor() {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+    }
+
+    /// 命中测试落在文本编辑器上就是框内（判断不出来时一律当作框内，宁可漏提交也不误提交）。
+    private func clickLandsOnTextEditor(_ event: NSEvent) -> Bool {
+        guard let content = event.window?.contentView else { return true }
+        return content.hitTest(content.convert(event.locationInWindow, from: nil)) is NSTextView
     }
 }
