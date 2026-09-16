@@ -868,7 +868,7 @@ struct MessageBubble: View {
                     if !message.text.isEmpty {
                         Group {
                             if message.role == .assistant {
-                                MarkdownBody(source: message.text)
+                                MarkdownBody(source: message.text, tint: message.isError ? .red : nil)
                             } else {
                                 Text(message.text)
                                     .textSelection(.enabled)
@@ -1055,9 +1055,8 @@ struct AgentTurnBubble: View {
                     }
                 case .text(let text, let isError):
                     // 和子代理面板一致：正文直接渲染，不套外层气泡。
-                    MarkdownBody(source: text)
+                    MarkdownBody(source: text, tint: isError ? .red : nil)
                         .fixedSize(horizontal: false, vertical: true)
-                        .foregroundStyle(isError ? Color.red : Color.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .tools(let tools):
                     ToolBatchCard(tools: tools)

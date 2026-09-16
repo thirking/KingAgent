@@ -34,7 +34,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 ### 聊天区（`ChatView`，1363 行，全项目最大视图）
 
 - **Agent 回合聚合**：连续的 assistant / tool / 子代理卡片消息合并进一个 `AgentTurnBubble`，工具调用留在同一进程块里。
-- **Markdown**（`MarkdownBody`）：标题、代码围栏（带语言标签 + 横向滚动）、列表、**表格**（`Grid` + 列对齐）、行内样式（`MarkdownText`，AttributedString）。
+- **Markdown**（`MarkdownBody`）：整条消息渲染进**一个 `NSTextView`**（TextKit 1），所以跨段落、跨代码块的选择与 ⌘C 走 AppKit 原生路径——旧的「每块一个 SwiftUI `Text`」实现下 `textSelection` 作用域被限制在单段内，拖选跨不过去。支持标题、代码围栏（语言标签 + 长行折行，不再横向滚动）、列表、**表格**（`NSTextTable` + 列对齐）、行内样式（AttributedString 逐 run 转 NSAttributedString）。`tint` 参数替代了调用点的 `.foregroundStyle`。
 - **工具卡**（`ToolBatchCard`）：默认折叠，标题形如「读取 3 个文件，运行 2 个命令」；展开后每个调用一行（`ToolListRow`），优先显示模型写的 `description`，否则按 `command` / `file_path` / `pattern` 等参数推断「读取 xxx」；再展开是输入/输出两块（`ToolDetailBlock`，限高 200 / 280）。**上下文用量环**（`ContextUsageRing`）悬停弹 popover，估算值画虚线且更淡，CLI 上报值实线。
 - **图片**：⌘V 粘贴截图 / 剪贴板取图 / `NSOpenPanel` 选图 → `AttachedImage` 缩略图条 → scp 到远端临时目录，路径写进 prompt 让 Agent 自己 Read；claude 同时走原生 vision block。
 - **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。
@@ -297,7 +297,8 @@ Sources/KingAgent/
   Views/TerminalView.swift    SwiftTerm 终端、多标签、TerminalEmulatorStore、TerminalEmulator
   Views/ModelPanelView.swift  模型配置面板
   Views/FilesView.swift       远程文件浏览 + 简易编辑器（**当前无入口**）
-  Views/MarkdownText.swift    MarkdownText（行内）+ MarkdownBody（块级解析器）
+  Views/MarkdownText.swift    MarkdownBody（MarkdownParser 块解析 + MarkdownRenderer）
+                              + MarkdownNSTextView（只读 NSTextView，自己量高度给 SwiftUI）
   Views/AgentKindIcon.swift   品牌图标（模板 / 原色）与 SF Symbol 回退，图片预缩放 16pt
 ```
 
