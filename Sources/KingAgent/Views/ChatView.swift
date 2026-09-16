@@ -228,6 +228,25 @@ private extension View {
     func composerHoverChip() -> some View {
         modifier(ComposerHoverChip())
     }
+
+    func composerCircleHover() -> some View {
+        modifier(ComposerCircleHover())
+    }
+}
+
+/// Hover feedback for the composer's "+" button: fills with the same tint as the
+/// model and thinking chips on hover. Wrapping the control from outside is
+/// required for Menu, whose label never receives hover on its own; the size and
+/// hit shape belong in the label instead, so hover and click cover the same area.
+private struct ComposerCircleHover: ViewModifier {
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(Circle().fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
+            .onHover { isHovered = $0 }
+            .animation(.easeInOut(duration: 0.12), value: isHovered)
+    }
 }
 
 struct ChatView: View {
@@ -532,34 +551,32 @@ struct ChatView: View {
                 .padding(.top, 6)
 
                 HStack(spacing: 10) {
-                    Button {
-                        let images = ImagePasteSupport.images(from: NSPasteboard.general)
-                        if images.isEmpty {
-                            NSSound.beep()
-                        } else {
-                            session.addComposerImages(images)
+                    Menu {
+                        Button("从剪贴板粘贴图片") {
+                            let images = ImagePasteSupport.images(from: NSPasteboard.general)
+                            if images.isEmpty {
+                                NSSound.beep()
+                            } else {
+                                session.addComposerImages(images)
+                            }
+                        }
+                        Button("选择本地图片文件") {
+                            chooseImageFiles()
                         }
                     } label: {
-                        Image(systemName: "doc.on.clipboard")
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .medium))
+                            // 尺寸和命中形状必须留在 label 里：Menu 的控件只覆盖 label，
+                            // 画在外层的话 hover 圈比可点区域大，只有正落在图标上才弹出。
                             .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.borderless)
-                    .help("从剪贴板粘贴图片（截图 / 复制的图片文件）")
-
-                    Button {
-                        chooseImageFiles()
-                    } label: {
-                        Image(systemName: "photo.on.rectangle")
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .help("选择本地图片文件")
-
-                    Text("可粘贴截图或图片文件")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .help("添加图片")
+                    .fixedSize()
+                    .composerCircleHover()
 
                     Spacer(minLength: 0)
 
