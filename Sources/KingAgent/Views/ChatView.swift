@@ -371,7 +371,7 @@ struct ChatView: View {
                     .scaledToFit()
                     .frame(height: 92)
             }
-            Text(projectName.isEmpty ? "想做点什么？" : "在 \(projectName) 中想做点什么？")
+            Text(projectName.isEmpty ? "想做点什么？" : "想在 \(projectName) 中做点什么？")
                 .font(.system(size: 24))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
