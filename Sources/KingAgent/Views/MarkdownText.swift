@@ -10,10 +10,12 @@ struct MarkdownText: View {
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
             Text(attributed)
+                .lineSpacing(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             Text(markdown)
+                .lineSpacing(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -25,16 +27,28 @@ struct MarkdownBody: View {
     let source: String
     private let blocks: [Block]
 
+    /// 正文阅读宽度：窗口再宽也不让一行拉到近百字。聊天区和子代理面板都按它收窄。
+    static let maxContentWidth: CGFloat = 720
+
     init(source: String) {
         self.source = source
         self.blocks = Self.parse(source)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 view(for: block)
+                    .padding(.top, index == 0 ? 0 : topSpacing(before: block))
             }
+        }
+    }
+
+    /// 标题上方的留白大于下方，层级靠留白就能看出来；其余块之间留一段呼吸。
+    private func topSpacing(before block: Block) -> CGFloat {
+        switch block {
+        case .heading: return 20
+        default: return 12
         }
     }
 
@@ -67,7 +81,7 @@ struct MarkdownBody: View {
         case .paragraph(let text):
             MarkdownText(markdown: text)
         case .bullets(let items):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .top, spacing: 6) {
                         Text("•")

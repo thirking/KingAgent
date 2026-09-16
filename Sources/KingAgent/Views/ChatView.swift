@@ -52,6 +52,8 @@ struct ComposerEditor: NSViewRepresentable {
     var onSubmit: () -> Void
     var canSubmit: () -> Bool
     var onPasteImages: ([AttachedImage]) -> Void
+    /// 编辑器上报排版后的文字高度，父视图据此决定输入框高度。
+    var onContentHeightChange: (CGFloat) -> Void
     var isSlashMenuOpen: () -> Bool = { false }
     var onSlashMoveUp: () -> Void = {}
     var onSlashMoveDown: () -> Void = {}
@@ -79,7 +81,10 @@ struct ComposerEditor: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainerInset = NSSize(width: 8, height: 8)
+        // 左右内缩统一交给外层 SwiftUI padding：textContainerInset.width 的 8 再加
+        // lineFragmentPadding 默认的 5，会把光标推到图片条与底部工具栏右侧 13pt。
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainerInset = NSSize(width: 0, height: 8)
         textView.minSize = NSSize(width: 0, height: 64)
         // No height cap here: capping maxSize freezes the document height, so the
         // clip view stops scrolling and the caret goes off-screen past ~5 lines.
@@ -110,11 +115,14 @@ struct ComposerEditor: NSViewRepresentable {
             textView.string = text
             textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
         }
+        context.coordinator.reportContentHeight(of: textView)
         textView.isEditable = isEditable
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerEditor
+        private var lastReportedHeight: CGFloat = 0
 
         init(_ parent: ComposerEditor) {
             self.parent = parent
@@ -123,6 +131,21 @@ struct ComposerEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
+            reportContentHeight(of: textView)
+        }
+
+        /// 输入框要贴着文字长高，所以把排版后的实际高度报给 SwiftUI；超出的部分仍由内部
+        /// 滚动承担（textView.maxSize 没有上限，这里的上限只决定框有多高）。
+        func reportContentHeight(of textView: NSTextView) {
+            guard let layoutManager = textView.layoutManager,
+                  let container = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: container)
+            let height = ceil(layoutManager.usedRect(for: container).height + textView.textContainerInset.height * 2)
+            guard abs(height - lastReportedHeight) > 0.5 else { return }
+            lastReportedHeight = height
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onContentHeightChange(height)
+            }
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -182,10 +205,36 @@ private final class ChatScrollFollow {
     var lastOffset: CGFloat = 0
 }
 
+/// Tinted capsule behind the composer's right-hand controls on hover, matching the sidebar's
+/// highlight. `.plain` / `.borderless` labels never report hover themselves, so an explicit
+/// `onHover` drives the fill — and it has to wrap the Menu from outside: a Menu renders its
+/// label through the menu control, where hover never reaches SwiftUI's tracking.
+private struct ComposerHoverChip: ViewModifier {
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
+            .contentShape(Capsule())
+            .onHover { isHovered = $0 }
+            .animation(.easeInOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private extension View {
+    func composerHoverChip() -> some View {
+        modifier(ComposerHoverChip())
+    }
+}
+
 struct ChatView: View {
     @ObservedObject var session: SessionController
     @State private var previewImage: AttachedImage?
     @State private var slashIndex = 0
+    /// 编辑器上报的文字高度（空框为 0，靠下限兜成一行）。
+    @State private var composerEditorHeight: CGFloat = 32
     /// Follow state lives in a plain class on purpose: it is written on every scroll tick, and
     /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
     /// invalidate the view, and the onChange closures read it at call time.
@@ -235,6 +284,7 @@ struct ChatView: View {
                             LiveThinkingView(text: session.liveThinking)
                         }
                     }
+                    .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
                     .padding(16)
                     // Follow target at the true content bottom: anchoring to the last row's
                     // bottom stops 16pt short of the padded edge, so the knob never reached max.
@@ -281,7 +331,6 @@ struct ChatView: View {
                 }
             }
 
-            Divider()
             composer
         }
         .sheet(item: $previewImage) { img in
@@ -374,6 +423,14 @@ struct ChatView: View {
             && session.status == .connected
     }
 
+    /// 消息列在 ScrollView 里居中，而传统滚动条（鼠标接入时 macOS 用的样式）会占掉滚动
+    /// 容器右侧一条宽度；输入框不在滚动容器内，得自己让出同样的宽度，两列中心才重合。
+    private var scrollerInset: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            : 0
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showSlashMenu {
@@ -384,7 +441,6 @@ struct ChatView: View {
                         session.composerText = cmd.display + " "
                     }
                 )
-                .padding(.horizontal, 12)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
             }
@@ -408,6 +464,7 @@ struct ChatView: View {
                     },
                     canSubmit: { canSend },
                     onPasteImages: { session.addComposerImages($0) },
+                    onContentHeightChange: { composerEditorHeight = $0 },
                     isSlashMenuOpen: { showSlashMenu },
                     onSlashMoveUp: { moveSlashSelection(-1) },
                     onSlashMoveDown: { moveSlashSelection(1) },
@@ -415,7 +472,8 @@ struct ChatView: View {
                     onSlashCancel: { session.composerText = "" }
                 )
                 .font(.body)
-                .frame(minHeight: 56, maxHeight: 120)
+                // 空框只占一行的高度，随文字长到 120pt 为止；附件条在框内另占高度。
+                .frame(height: min(max(composerEditorHeight, 32), 120))
                 .padding(.horizontal, 10)
                 .padding(.top, 6)
 
@@ -429,6 +487,8 @@ struct ChatView: View {
                         }
                     } label: {
                         Image(systemName: "doc.on.clipboard")
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help("从剪贴板粘贴图片（截图 / 复制的图片文件）")
@@ -437,6 +497,8 @@ struct ChatView: View {
                         chooseImageFiles()
                     } label: {
                         Image(systemName: "photo.on.rectangle")
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .help("选择本地图片文件")
@@ -461,16 +523,19 @@ struct ChatView: View {
                 .padding(.vertical, 8)
             }
             .background(
-                RoundedRectangle(cornerRadius: 12)
+                RoundedRectangle(cornerRadius: 16)
                     .fill(Color(nsColor: .textBackgroundColor))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
+                RoundedRectangle(cornerRadius: 16)
                     .strokeBorder(Color.primary.opacity(0.1))
             )
-            .padding(12)
+            .padding(.vertical, 12)
         }
-        .background(.bar)
+        // 与消息列同宽：正文列被 ScrollView 居中，这里也必须居中，否则两者左右错开。
+        .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.trailing, scrollerInset)
     }
 
     private func chooseImageFiles() {
@@ -529,6 +594,7 @@ struct ChatView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .composerHoverChip()
         .help("切换模型")
     }
 
@@ -553,6 +619,7 @@ struct ChatView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .composerHoverChip()
         .help("思考强度")
     }
 
@@ -563,7 +630,7 @@ struct ChatView: View {
                     Task { await session.stopAgent() }
                 } label: {
                     Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: 28))
                         .foregroundStyle(.red)
                 }
                 .buttonStyle(.plain)
@@ -573,7 +640,7 @@ struct ChatView: View {
                     Task { await session.sendPrompt(session.composerText) }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: 28))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -733,12 +800,21 @@ struct MessageBubble: View {
         } else if message.isTip {
             CenteredTipView(message: message)
         } else {
+            let isUser = message.role == .user
             HStack(alignment: .top, spacing: 10) {
-                avatar
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(roleTitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if isUser {
+                    // 用户消息右对齐、不带头像与角色标签。
+                    Spacer(minLength: 0)
+                } else {
+                    avatar
+                }
+
+                VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
+                    if !isUser {
+                        Text(roleTitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if !message.images.isEmpty {
                         MessageImageStrip(images: message.images, onPreview: onPreviewImage)
@@ -763,7 +839,7 @@ struct MessageBubble: View {
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 10).fill(bubbleBackground))
                         .foregroundStyle(message.isError ? Color.red : Color.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
                     }
 
                     if !message.toolCalls.isEmpty {
@@ -925,42 +1001,29 @@ struct AgentTurnBubble: View {
     var body: some View {
         let items = sections
 
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.purple.opacity(0.15)))
-                .foregroundStyle(Color.purple)
-
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Agent")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                ForEach(items.indices, id: \.self) { index in
-                    switch items[index] {
-                    case .images(let images, let placeholder):
-                        if !images.isEmpty {
-                            MessageImageStrip(images: images, onPreview: onPreviewImage)
-                        } else if placeholder > 0 {
-                            Label("\(placeholder) 张图片（未随会话持久化）", systemImage: "photo")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(8)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
-                        }
-                    case .text(let text, let isError):
-                        MarkdownBody(source: text)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
-                            .foregroundStyle(isError ? Color.red : Color.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    case .tools(let tools):
-                        ToolBatchCard(tools: tools)
-                    case .subagent(let card):
-                        SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(items.indices, id: \.self) { index in
+                switch items[index] {
+                case .images(let images, let placeholder):
+                    if !images.isEmpty {
+                        MessageImageStrip(images: images, onPreview: onPreviewImage)
+                    } else if placeholder > 0 {
+                        Label("\(placeholder) 张图片（未随会话持久化）", systemImage: "photo")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
                     }
+                case .text(let text, let isError):
+                    // 和子代理面板一致：正文直接渲染，不套外层气泡。
+                    MarkdownBody(source: text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(isError ? Color.red : Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .tools(let tools):
+                    ToolBatchCard(tools: tools)
+                case .subagent(let card):
+                    SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
                 }
             }
         }
@@ -972,29 +1035,21 @@ struct LiveThinkingView: View {
     let text: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.purple.opacity(0.15)))
-                .foregroundStyle(Color.purple)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("思考中")
-                        .font(.caption)
-                }
-                .foregroundStyle(.tertiary)
-
-                Text(text)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .lineLimit(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("思考中")
+                    .font(.caption)
             }
+            .foregroundStyle(.tertiary)
+
+            Text(text)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .lineLimit(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

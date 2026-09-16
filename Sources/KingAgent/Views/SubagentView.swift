@@ -80,6 +80,8 @@ struct SubagentPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 和 detail 栏一样吃掉顶部安全区，否则标题栏被隐藏标题栏的留白顶下来一大条。
+        .ignoresSafeArea(.container, edges: .top)
         .background(Color(nsColor: .windowBackgroundColor))
         // Picking a card in the transcript always means "show me that one".
         .onChange(of: session.openSubagentID) { _, _ in
@@ -133,7 +135,8 @@ struct SubagentPanelView: View {
             .help("关闭")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        // 与 HeaderView 同为 56pt 的标题栏带，两栏标题才能落在同一条水平线上。
+        .frame(height: 56)
     }
 
     private var title: String {
@@ -214,7 +217,7 @@ private struct SubagentDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 16) {
                 initialTask
                 Divider()
                 transcript
@@ -224,7 +227,8 @@ private struct SubagentDetailView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(14)
+            .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+            .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -301,7 +305,7 @@ private struct SubagentDetailView: View {
                     .foregroundStyle(.secondary)
             }
         } else {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 16) {
                 ForEach(sections.indices, id: \.self) { index in
                     switch sections[index] {
                     case .thinking(let text):
