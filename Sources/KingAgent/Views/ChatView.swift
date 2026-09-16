@@ -565,7 +565,7 @@ struct ChatView: View {
                         }
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 16))
                             // 尺寸和命中形状必须留在 label 里：Menu 的控件只覆盖 label，
                             // 画在外层的话 hover 圈比可点区域大，只有正落在图标上才弹出。
                             .frame(width: 28, height: 28)
@@ -591,6 +591,7 @@ struct ChatView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
             }
+            .padding(.all, 4)
             .background(
                 RoundedRectangle(cornerRadius: 16)
                     .fill(Color(nsColor: .textBackgroundColor))
