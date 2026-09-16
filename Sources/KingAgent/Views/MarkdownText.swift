@@ -170,6 +170,18 @@ private enum MarkdownInlineCode {
 /// 所以含中文的行才是正好 1.5 倍——纯拉丁行会略低于 1.5，这是取舍不是笔误。
 private enum MarkdownLineSpacing {
     static let body: CGFloat = 3.5
+
+    /// 行距拆成两半：一半用 `minimumLineHeight` 顶到字面上方，一半用 `lineSpacing` 留在下方。
+    /// AppKit 默认把 `lineSpacing` 整块加在行片段底部，字面就贴顶——而选中蓝底画的就是行片段，
+    /// 于是「字没在蓝底里居中」，正文块下面的留白也比上面厚。拆开之后字面落在行中间，两处一起正。
+    /// 行高总和不变（仍是默认行高 + body），行与行的节奏不受影响。
+    static func apply(to style: NSMutableParagraphStyle, font: NSFont) {
+        // 默认行高 = 上下缘 + 字体自身的 leading（NSFont 的 ascender/descender/leading 就够，
+        // 不必为此养一个 NSLayoutManager）。
+        let natural = font.ascender - font.descender + font.leading
+        style.minimumLineHeight = natural + body / 2
+        style.lineSpacing = body / 2
+    }
 }
 
 /// 行内代码的圆角底色：`NSAttributedString.backgroundColor` 画出来是直角矩形，圆角只能自己画。
@@ -300,7 +312,11 @@ private final class MarkdownNSTextView: NSTextView {
         guard let container = textContainer, let layout = layoutManager else { return measuredHeight }
         layout.ensureLayout(for: container)
         measuredWidth = width
-        measuredHeight = ceil(layout.usedRect(for: container).height)
+        // 每段都以换行符结尾，TextKit 会在正文后面多排一个空行片段（约一行高），usedRect 把它
+        // 算进来，正文块下面就比上面多出一行的留白。扣掉它。
+        var used = layout.usedRect(for: container).height
+        if string.hasSuffix("\n") { used -= layout.extraLineFragmentRect.height }
+        measuredHeight = ceil(max(used, 0))
         return measuredHeight
     }
 
@@ -364,9 +380,10 @@ private enum MarkdownRenderer {
     private static func attributed(for block: MarkdownParser.Block, color: NSColor) -> NSAttributedString {
         switch block {
         case .heading(let level, let text):
-            return line(inline(text, font: headingFont(level), color: color), style: baseStyle())
+            let font = headingFont(level)
+            return line(inline(text, font: font, color: color), style: baseStyle(font: font))
         case .paragraph(let text):
-            return line(inline(text, font: bodyFont, color: color), style: baseStyle())
+            return line(inline(text, font: bodyFont, color: color), style: baseStyle(font: bodyFont))
         case .bullets(let items):
             return bullets(items, color: color)
         case .code(_, let code):
@@ -381,7 +398,7 @@ private enum MarkdownRenderer {
         let out = NSMutableAttributedString()
         for (index, item) in items.enumerated() {
             let style = NSMutableParagraphStyle()
-            style.lineSpacing = MarkdownLineSpacing.body
+            MarkdownLineSpacing.apply(to: style, font: bodyFont)
             style.headIndent = 16
             style.tabStops = [NSTextTab(textAlignment: .left, location: 16)]
             style.paragraphSpacing = index == items.count - 1 ? 0 : 6
@@ -445,12 +462,13 @@ private enum MarkdownRenderer {
                 block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .minY)
                 block.setWidth(8, type: .absoluteValueType, for: .padding, edge: .maxY)
 
+                let font = isHeader ? variant(of: bodyFont, bold: true, italic: false) : bodyFont
+
                 let style = NSMutableParagraphStyle()
                 style.textBlocks = [block]
                 style.alignment = textAlignment(alignments, column: column)
-                style.lineSpacing = MarkdownLineSpacing.body
+                MarkdownLineSpacing.apply(to: style, font: font)
 
-                let font = isHeader ? variant(of: bodyFont, bold: true, italic: false) : bodyFont
                 out.append(line(inline(cell.isEmpty ? " " : cell, font: font, color: color), style: style))
             }
         }
@@ -561,9 +579,9 @@ private enum MarkdownRenderer {
         return NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(traits), size: font.pointSize) ?? font
     }
 
-    private static func baseStyle(spacing: CGFloat = 0) -> NSMutableParagraphStyle {
+    private static func baseStyle(font: NSFont, spacing: CGFloat = 0) -> NSMutableParagraphStyle {
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = MarkdownLineSpacing.body
+        MarkdownLineSpacing.apply(to: style, font: font)
         style.paragraphSpacing = spacing
         return style
     }
