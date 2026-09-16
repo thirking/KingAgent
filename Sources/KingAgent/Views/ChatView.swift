@@ -340,7 +340,9 @@ struct ChatView: View {
         }
 
         for message in visibleMessages {
-            if message.role == .assistant || message.role == .tool {
+            // A subagent card belongs to the turn that spawned it: splitting there would
+            // repeat the "Agent" header around every card.
+            if message.role == .assistant || message.role == .tool || message.subagent != nil {
                 turn.append(message)
             } else {
                 flushTurn()
@@ -357,7 +359,11 @@ struct ChatView: View {
         case .message(let message):
             MessageBubble(message: message, onPreviewImage: { previewImage = $0 })
         case .agentTurn(_, let messages):
-            AgentTurnBubble(messages: messages, onPreviewImage: { previewImage = $0 })
+            AgentTurnBubble(
+                messages: messages,
+                onPreviewImage: { previewImage = $0 },
+                onOpenSubagent: { session.openSubagent(id: $0) }
+            )
         }
     }
 
@@ -719,9 +725,12 @@ private struct SlashCommandRow: View {
 struct MessageBubble: View {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
+    var onOpenSubagent: ((UUID) -> Void)? = nil
 
     var body: some View {
-        if message.isTip {
+        if let card = message.subagent {
+            SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
+        } else if message.isTip {
             CenteredTipView(message: message)
         } else {
             HStack(alignment: .top, spacing: 10) {
@@ -771,6 +780,7 @@ struct MessageBubble: View {
         case .assistant: return "Agent"
         case .system: return "系统"
         case .tool: return "工具"
+        case .subagent: return "子代理"
         }
     }
 
@@ -788,6 +798,7 @@ struct MessageBubble: View {
         case .assistant: return "sparkles"
         case .system: return "info.circle"
         case .tool: return "wrench.and.screwdriver"
+        case .subagent: return "circle.hexagongrid.fill"
         }
     }
 
@@ -797,6 +808,7 @@ struct MessageBubble: View {
         case .assistant: return .purple
         case .system: return .secondary
         case .tool: return .orange
+        case .subagent: return .teal
         }
     }
 
@@ -865,6 +877,7 @@ private struct SpinningIcon: View {
 struct AgentTurnBubble: View {
     let messages: [ChatMessage]
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
+    var onOpenSubagent: ((UUID) -> Void)? = nil
 
     /// Identity comes from position, not content. A streaming token rewrites the text on every
     /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
@@ -873,6 +886,7 @@ struct AgentTurnBubble: View {
         case text(String, isError: Bool)
         case tools([ToolCallRecord])
         case images([AttachedImage], placeholder: Int)
+        case subagent(SubagentCard)
     }
 
     /// Merge tools across messages; past thinking is ignored so batches stay together.
@@ -888,6 +902,10 @@ struct AgentTurnBubble: View {
         }
 
         for message in messages {
+            if let card = message.subagent {
+                flushTools()
+                out.append(.subagent(card))
+            }
             if !message.images.isEmpty || message.imagePlaceholderCount > 0 {
                 flushTools()
                 out.append(.images(message.images, placeholder: message.imagePlaceholderCount))
@@ -940,6 +958,8 @@ struct AgentTurnBubble: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     case .tools(let tools):
                         ToolBatchCard(tools: tools)
+                    case .subagent(let card):
+                        SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
                     }
                 }
             }

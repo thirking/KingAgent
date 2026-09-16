@@ -45,6 +45,9 @@ struct ConversationWorkspace {
     var streamBuffer: ChatMessage? = nil
     var thinkingEffort: ThinkingEffort = .high
     var contextUsage: ContextUsage? = nil
+    var subagents: [SubagentRun] = []
+    var openSubagentID: UUID? = nil
+    var showSubagentPanel = false
 }
 
 @MainActor
@@ -87,6 +90,28 @@ final class SessionController: ObservableObject {
     @Published var thinkingEffort: ThinkingEffort = .high
     /// Context-window fill for the active conversation; nil until Claude reports a `result`.
     @Published var contextUsage: ContextUsage?
+    /// Subagents (Claude `Task` calls) of the active conversation, transcripts included.
+    @Published var subagents: [SubagentRun] = []
+    /// The subagent shown in the right-hand inspector; nil means nothing to show.
+    @Published var openSubagentID: UUID?
+    @Published var showSubagentPanel = false
+
+    var openSubagent: SubagentRun? {
+        guard let openSubagentID else { return nil }
+        return subagents.first { $0.id == openSubagentID }
+    }
+
+    func openSubagent(id: UUID) {
+        guard subagents.contains(where: { $0.id == id }) else { return }
+        openSubagentID = id
+        showSubagentPanel = true
+        saveWorkspaceIfNeeded()
+    }
+
+    func closeSubagentPanel() {
+        showSubagentPanel = false
+        saveWorkspaceIfNeeded()
+    }
 
     /// Open terminal sessions for the active conversation, one per tab.
     @Published var terminals: [TerminalSession] = []
@@ -193,6 +218,7 @@ final class SessionController: ObservableObject {
             fresh.agentKind = conv.agentKind
             fresh.remotePath = project.remotePath
             fresh.chatMessages = conv.messages.map { $0.asChatMessage() }
+            fresh.subagents = (conv.subagents ?? []).map { $0.asSubagentRun() }
             applyWorkspace(fresh)
             Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
         }
@@ -346,7 +372,10 @@ final class SessionController: ObservableObject {
             agentKind: agentKind,
             streamBuffer: streamBuffer,
             thinkingEffort: thinkingEffort,
-            contextUsage: contextUsage
+            contextUsage: contextUsage,
+            subagents: subagents,
+            openSubagentID: openSubagentID,
+            showSubagentPanel: showSubagentPanel
         )
     }
 
@@ -393,6 +422,12 @@ final class SessionController: ObservableObject {
         streamBuffer = s.streamBuffer
         thinkingEffort = s.thinkingEffort
         contextUsage = s.contextUsage
+        subagents = s.subagents
+        // A panel left pointing at a subagent this conversation does not have would open empty.
+        openSubagentID = s.openSubagentID.flatMap { id in
+            s.subagents.contains { $0.id == id } ? id : nil
+        }
+        showSubagentPanel = s.showSubagentPanel && openSubagentID != nil
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
@@ -411,12 +446,18 @@ final class SessionController: ObservableObject {
             messages = workspaces[conversationID]?.chatMessages ?? []
         }
         guard var conv = store.conversation(id: conversationID) else { return }
-        // Only store non-empty user/assistant/system/tool content
+        // Only store non-empty user/assistant/system/tool content. A subagent row has no
+        // text of its own — its card is the whole payload.
         conv.messages = messages
             .filter {
-                !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty || !$0.images.isEmpty
+                !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty
+                    || !$0.images.isEmpty || $0.subagent != nil
             }
             .map { StoredChatMessage(from: $0) }
+        let runs = conversationID == activeConversationID
+            ? subagents
+            : (workspaces[conversationID]?.subagents ?? [])
+        conv.subagents = runs.map { StoredSubagentRun(from: $0) }
         if let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
             let title = String(firstUser.text.prefix(24))
             if conv.title == "新对话" || conv.title.isEmpty {
@@ -779,6 +820,7 @@ final class SessionController: ObservableObject {
         isAgentBusy = false
         liveThinking = ""
         flushStreamBuffer()
+        Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
         saveWorkspaceIfNeeded()
         if let cid = selectedConversationID, let store {
             persistChatIfNeeded(conversationID: cid, store: store)
@@ -916,22 +958,45 @@ final class SessionController: ObservableObject {
         case .textDelta(let d):
             applyEventToWorkspace(.assistantText(d), conversationID: conversationID)
             return
-        case .toolStart(let name, let input):
-            Self.beginToolCall(name: name, input: input, streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
-        case .toolEnd(_, _, let output):
-            Self.applyToolEnd(output: output, to: &snap.chatMessages)
+        case .toolStart(let id, let name, let input):
+            Self.beginToolCall(
+                id: id,
+                name: name,
+                input: input,
+                streamBuffer: &snap.streamBuffer,
+                messages: &snap.chatMessages
+            )
+        case .toolEnd(let id, _, _, let output, _):
+            Self.applyToolEnd(id: id, output: output, to: &snap.chatMessages)
+        case .subagent(let sub):
+            Self.applySubagentEvent(
+                sub,
+                runs: &snap.subagents,
+                streamBuffer: &snap.streamBuffer,
+                messages: &snap.chatMessages
+            )
         case .system(let s):
             if Self.shouldShowSystemMessage(s) {
                 snap.chatMessages.append(Self.makeSystemMessage(s, isError: Self.systemLooksLikeError(s)))
             }
         case .error(let e):
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
+            Self.finishRunningSubagents(
+                runs: &snap.subagents,
+                messages: &snap.chatMessages,
+                status: .failed
+            )
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .done:
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
+            Self.finishRunningSubagents(
+                runs: &snap.subagents,
+                messages: &snap.chatMessages,
+                status: .done
+            )
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .slashCommands:
@@ -989,15 +1054,26 @@ final class SessionController: ObservableObject {
             liveThinking = streamBuffer?.thinking ?? ""
         case .textDelta(let d):
             applyEventToLive(.assistantText(d))
-        case .toolStart(let name, let input):
-            Self.beginToolCall(name: name, input: input, streamBuffer: &streamBuffer, messages: &chatMessages)
+        case .toolStart(let id, let name, let input):
+            Self.beginToolCall(id: id, name: name, input: input, streamBuffer: &streamBuffer, messages: &chatMessages)
             liveThinking = ""
-        case .toolEnd(_, _, let output):
-            if !Self.applyToolEnd(output: output, to: &chatMessages) {
+        case .toolEnd(let id, _, _, let output, _):
+            if !Self.applyToolEnd(id: id, output: output, to: &chatMessages) {
                 var msg = ChatMessage(role: .assistant, text: "")
-                msg.toolCalls = [ToolCallRecord(name: "tool", input: "", output: String(output.prefix(4000)), isRunning: false)]
+                msg.toolCalls = [
+                    ToolCallRecord(
+                        toolUseID: id,
+                        name: "tool",
+                        input: "",
+                        output: String(output.prefix(4000)),
+                        isRunning: false
+                    ),
+                ]
                 chatMessages.append(msg)
             }
+        case .subagent(let sub):
+            Self.applySubagentEvent(sub, runs: &subagents, streamBuffer: &streamBuffer, messages: &chatMessages)
+            liveThinking = ""
         case .system(let s):
             if s.contains("压缩") {
                 showCompactTip(s, isError: Self.systemLooksLikeError(s))
@@ -1010,12 +1086,14 @@ final class SessionController: ObservableObject {
             }
         case .error(let e):
             flushStreamBuffer()
+            Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
             liveThinking = ""
             appendSystem(Self.compactError(e), isError: true)
             compactTipID = nil
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
+            Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .done)
             liveThinking = ""
             compactTipID = nil
             isAgentBusy = false
@@ -1031,8 +1109,8 @@ final class SessionController: ObservableObject {
     }
 
     /// Attach a tool call to the current Agent message so tools stay inside the Agent turn.
-    private static func attachToolStart(name: String, input: String, to messages: inout [ChatMessage]) {
-        let record = ToolCallRecord(name: name, input: input, output: "", isRunning: true)
+    private static func attachToolStart(id: String, name: String, input: String, to messages: inout [ChatMessage]) {
+        let record = ToolCallRecord(toolUseID: id, name: name, input: input, output: "", isRunning: true)
         if let last = messages.last, last.role == .assistant {
             messages[messages.count - 1].toolCalls.append(record)
         } else {
@@ -1066,6 +1144,7 @@ final class SessionController: ObservableObject {
 
     /// Tool calls attach to the Agent turn; thinking alone never opens a new bubble.
     private static func beginToolCall(
+        id: String,
         name: String,
         input: String,
         streamBuffer: inout ChatMessage?,
@@ -1078,12 +1157,12 @@ final class SessionController: ObservableObject {
                 messages.append(buf)
             }
             streamBuffer = nil
-            attachToolStart(name: name, input: input, to: &messages)
+            attachToolStart(id: id, name: name, input: input, to: &messages)
             return
         }
         let pendingThinking = streamBuffer?.thinking ?? ""
         streamBuffer = nil
-        attachToolStart(name: name, input: input, to: &messages)
+        attachToolStart(id: id, name: name, input: input, to: &messages)
         guard !pendingThinking.isEmpty,
               let lastIdx = messages.indices.last,
               messages[lastIdx].role == .assistant else { return }
@@ -1094,10 +1173,22 @@ final class SessionController: ObservableObject {
         }
     }
 
-    /// Fill the most recent unfinished tool on an Agent message. Returns whether a match was found.
+    /// Fill the tool call a result names. Returns whether a match was found.
     @discardableResult
-    private static func applyToolEnd(output: String, to messages: inout [ChatMessage]) -> Bool {
+    private static func applyToolEnd(id: String, output: String, to messages: inout [ChatMessage]) -> Bool {
         let capped = String(output.prefix(4000))
+        // An id-bearing result lands on the call that issued it, wherever it sits in the turn:
+        // parallel calls finish out of order, so "the newest open one" is a wrong answer.
+        if !id.isEmpty {
+            for idx in messages.indices.reversed() where messages[idx].role == .assistant {
+                guard let runIdx = messages[idx].toolCalls.lastIndex(where: { $0.toolUseID == id }) else {
+                    continue
+                }
+                messages[idx].toolCalls[runIdx].output = capped
+                messages[idx].toolCalls[runIdx].isRunning = false
+                return true
+            }
+        }
         guard let idx = messages.lastIndex(where: { $0.role == .assistant && !$0.toolCalls.isEmpty }) else {
             return false
         }
@@ -1113,6 +1204,109 @@ final class SessionController: ObservableObject {
         }
         messages[idx] = msg
         return true
+    }
+
+    // MARK: - Subagents
+
+    /// A subagent's output goes into its own transcript, never into the parent turn. What the
+    /// parent gets is a single card standing where the Task call was issued.
+    private static func applySubagentEvent(
+        _ event: SubagentEvent,
+        runs: inout [SubagentRun],
+        streamBuffer: inout ChatMessage?,
+        messages: inout [ChatMessage]
+    ) {
+        switch event {
+        case .started(let toolUseID, let name, let subagentType, let prompt):
+            let run = SubagentRun(
+                toolUseID: toolUseID,
+                name: name,
+                subagentType: subagentType,
+                prompt: prompt
+            )
+            runs.append(run)
+            // Whatever the agent said before spawning belongs above the card, so the live
+            // buffer has to land first.
+            publishStreamBuffer(streamBuffer: &streamBuffer, messages: &messages)
+            var card = ChatMessage(role: .subagent, text: "")
+            card.subagent = SubagentCard(runID: run.id, name: name, status: .running)
+            messages.append(card)
+
+        case .text(let toolUseID, let text):
+            guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
+            appendSubagentText(text, to: &runs[idx].messages)
+
+        case .thinking(let toolUseID, let text):
+            guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
+            appendSubagentThinking(text, to: &runs[idx].messages)
+
+        case .toolStart(let toolUseID, let toolCallID, let name, let input):
+            guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
+            attachToolStart(id: toolCallID, name: name, input: input, to: &runs[idx].messages)
+
+        case .toolEnd(let toolUseID, let toolCallID, let output):
+            guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
+            applyToolEnd(id: toolCallID, output: output, to: &runs[idx].messages)
+
+        case .finished(let toolUseID, let isError):
+            guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
+            let status: SubagentStatus = isError ? .failed : .done
+            runs[idx].status = status
+            runs[idx].finishedAt = Date()
+            setSubagentCardStatus(runID: runs[idx].id, status: status, in: &messages)
+        }
+    }
+
+    /// Subagent text streams in pieces; consecutive pieces share one bubble until a tool call
+    /// lands between them.
+    private static func appendSubagentText(_ text: String, to messages: inout [ChatMessage]) {
+        if let lastIdx = messages.indices.last,
+           messages[lastIdx].role == .assistant,
+           messages[lastIdx].toolCalls.isEmpty {
+            messages[lastIdx].text += text
+            return
+        }
+        messages.append(ChatMessage(role: .assistant, text: text))
+    }
+
+    private static func appendSubagentThinking(_ text: String, to messages: inout [ChatMessage]) {
+        if let lastIdx = messages.indices.last,
+           messages[lastIdx].role == .assistant,
+           messages[lastIdx].toolCalls.isEmpty {
+            if messages[lastIdx].thinking.isEmpty {
+                messages[lastIdx].thinking = text
+            } else {
+                messages[lastIdx].thinking += "\n\n" + text
+            }
+            return
+        }
+        var msg = ChatMessage(role: .assistant, text: "")
+        msg.thinking = text
+        messages.append(msg)
+    }
+
+    /// Flip the inline card once its subagent reports back.
+    private static func setSubagentCardStatus(
+        runID: UUID,
+        status: SubagentStatus,
+        in messages: inout [ChatMessage]
+    ) {
+        guard let idx = messages.lastIndex(where: { $0.subagent?.runID == runID }) else { return }
+        messages[idx].subagent?.status = status
+    }
+
+    /// A turn ending while a subagent is still open (stopped by the user, or the remote
+    /// process died) must not leave its card spinning forever.
+    private static func finishRunningSubagents(
+        runs: inout [SubagentRun],
+        messages: inout [ChatMessage],
+        status: SubagentStatus
+    ) {
+        for idx in runs.indices where runs[idx].status == .running {
+            runs[idx].status = status
+            runs[idx].finishedAt = Date()
+            setSubagentCardStatus(runID: runs[idx].id, status: status, in: &messages)
+        }
     }
 
     // MARK: - Files

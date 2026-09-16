@@ -28,6 +28,9 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            brandHeader
+        }
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Button {
@@ -54,6 +57,36 @@ struct SidebarView: View {
                 store.expandedProjectIDs.insert(conv.projectID)
             }
         }
+    }
+
+    /// Bundled app icon, loaded once. `resizable()` scales it; the source is 1024px.
+    private static let appIcon: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+
+    private var brandHeader: some View {
+        HStack(spacing: 10) {
+            if let icon = Self.appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 38, height: 38)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(AppInfo.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(AppInfo.versionString)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
     }
 
     private var visibleRows: [SidebarRow] {

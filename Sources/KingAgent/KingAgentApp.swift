@@ -1,6 +1,14 @@
 import SwiftUI
 import AppKit
 
+/// SPM 可执行文件没有 Info.plist，应用名与版本号只能自己维护。
+enum AppInfo {
+    static let name = "KingAgent"
+    static let version = "1.0.0"
+    static let build = "1"
+    static var versionString: String { "v\(version) (\(build))" }
+}
+
 @main
 struct KingAgentApp: App {
     init() {

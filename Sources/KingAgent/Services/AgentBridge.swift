@@ -25,6 +25,9 @@ actor AgentBridge {
     /// Only ever feeds a projection, which the next report replaces.
     private var unmeasuredChars = 0
     private var lastContextPublishAt: ContinuousClock.Instant?
+    /// Task `tool_use` ids being tracked as subagents, so the `tool_result` that carries one
+    /// back closes that subagent instead of opening a plain tool row.
+    private var subagentToolUseIDs: Set<String> = []
 
     /// Rough English/code ratio, for the projection only.
     private static let charsPerToken = 4
@@ -76,6 +79,7 @@ actor AgentBridge {
         contextWindow = nil
         unmeasuredChars = 0
         lastContextPublishAt = nil
+        subagentToolUseIDs.removeAll()
         stdoutSplitter.reset()
         stderrSplitter.reset()
 
@@ -161,6 +165,7 @@ actor AgentBridge {
         isRunning = true
         isPersistent = false
         contextWindow = nil
+        subagentToolUseIDs.removeAll()
         stdoutSplitter.reset()
         stderrSplitter.reset()
 
@@ -233,7 +238,9 @@ actor AgentBridge {
         let kind = await ssh.shellKind
         switch agentKind {
         case .claude:
-            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages"
+            // `--forward-subagent-text` is what puts a subagent's own text/thinking on the
+            // stream, tagged with `parent_tool_use_id`. Without it a Task call is opaque.
+            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text"
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             if let resumeSessionID, !resumeSessionID.isEmpty {
                 base += " --resume \(resumeSessionID)"
@@ -252,7 +259,7 @@ actor AgentBridge {
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
         switch agentKind {
         case .claude:
-            return "claude -p \(q) --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions"
+            return "claude -p \(q) --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
         case .grok:
             return "grok --single \(q) --output-format streaming-json"
         case .codex:
@@ -289,7 +296,21 @@ actor AgentBridge {
             sessionId = sid
         }
         for event in events {
-            onEvent?(event)
+            switch event {
+            case .subagent(.started(let toolUseID, _, _, _)):
+                if !toolUseID.isEmpty { subagentToolUseIDs.insert(toolUseID) }
+                onEvent?(event)
+            case .toolEnd(let id, _, _, _, let isError):
+                // The result handed back to a Task call ends that subagent; it never was a
+                // tool row in the parent turn to begin with.
+                if !id.isEmpty, subagentToolUseIDs.contains(id) {
+                    onEvent?(.subagent(.finished(toolUseID: id, isError: isError)))
+                } else {
+                    onEvent?(event)
+                }
+            default:
+                onEvent?(event)
+            }
         }
     }
 
@@ -434,6 +455,8 @@ actor AgentBridge {
             }
         case "assistant":
             var out: [RemoteAgentEvent] = []
+            // A parent id means this line came out of a subagent, not the main loop.
+            let parent = Self.parentToolUseID(obj)
             if let message = obj["message"] as? [String: Any],
                let content = message["content"] as? [[String: Any]] {
                 var texts: [String] = []
@@ -446,26 +469,57 @@ actor AgentBridge {
                         thinkings.append(thinking)
                     } else if btype == "tool_use",
                               let name = block["name"] as? String {
-                        let input = (block["input"] as? [String: Any]).map { stringify($0) } ?? ""
-                        out.append(.toolStart(name: name, input: input))
+                        let callID = block["id"] as? String ?? ""
+                        let raw = block["input"] as? [String: Any]
+                        let input = raw.map { stringify($0) } ?? ""
+                        if let parent {
+                            out.append(.subagent(.toolStart(toolUseID: parent, toolCallID: callID, name: name, input: input)))
+                        } else if let launch = Self.subagentLaunch(name: name, input: raw) {
+                            out.append(.subagent(.started(
+                                toolUseID: callID,
+                                name: launch.name,
+                                subagentType: launch.subagentType,
+                                prompt: launch.prompt
+                            )))
+                        } else {
+                            out.append(.toolStart(id: callID, name: name, input: input))
+                        }
                     }
                 }
                 let think = thinkings.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !think.isEmpty {
-                    out.insert(.thinking(think), at: 0)
-                }
                 let text = texts.joined(separator: "\n")
-                if !text.isEmpty {
-                    out.insert(.assistantText(text), at: think.isEmpty ? 0 : 1)
+                if let parent {
+                    if !think.isEmpty {
+                        out.insert(.subagent(.thinking(toolUseID: parent, text: think)), at: 0)
+                    }
+                    if !text.isEmpty {
+                        out.insert(.subagent(.text(toolUseID: parent, text: text)), at: think.isEmpty ? 0 : 1)
+                    }
+                } else {
+                    if !think.isEmpty {
+                        out.insert(.thinking(think), at: 0)
+                    }
+                    if !text.isEmpty {
+                        out.insert(.assistantText(text), at: think.isEmpty ? 0 : 1)
+                    }
                 }
             } else if let text = obj["text"] as? String {
-                out.append(.assistantText(text))
+                if let parent {
+                    out.append(.subagent(.text(toolUseID: parent, text: text)))
+                } else {
+                    out.append(.assistantText(text))
+                }
             }
             return ParsedAgentLine(events: out)
         case "stream_event":
             // Streaming events are the only place the live prompt size appears. Text still
             // arrives whole via `assistant`, so nothing here reaches the UI.
             guard let event = obj["event"] as? [String: Any] else {
+                return ParsedAgentLine(isProtocol: true)
+            }
+            // A subagent streams against its own prompt and its own window; folding those
+            // numbers into the ring would report the child's context as the parent's.
+            if Self.parentToolUseID(obj) != nil || Self.parentToolUseID(event) != nil {
                 return ParsedAgentLine(isProtocol: true)
             }
             switch event["type"] as? String ?? "" {
@@ -491,14 +545,24 @@ actor AgentBridge {
                 return ParsedAgentLine(streamedChars: chars, isProtocol: true)
             }
         case "user":
+            // A result for the Task call itself carries no parent and ends the subagent;
+            // one carrying a parent is a result *inside* the subagent's own transcript.
+            let parent = Self.parentToolUseID(obj)
             if let message = obj["message"] as? [String: Any],
                let content = message["content"] as? [[String: Any]] {
                 for block in content {
                     if block["type"] as? String == "tool_result",
                        let contentVal = block["content"] {
                         let output = stringifyToolResult(contentVal)
+                        let callID = block["tool_use_id"] as? String ?? ""
+                        let isError = block["is_error"] as? Bool ?? false
+                        if let parent {
+                            return ParsedAgentLine(events: [
+                                .subagent(.toolEnd(toolUseID: parent, toolCallID: callID, output: output)),
+                            ])
+                        }
                         return ParsedAgentLine(
-                            events: [.toolEnd(name: "tool", input: "", output: output)],
+                            events: [.toolEnd(id: callID, name: "tool", input: "", output: output, isError: isError)],
                             streamedChars: output.count
                         )
                     }
@@ -529,6 +593,29 @@ actor AgentBridge {
         return total > 0 ? total : nil
     }
 
+    /// The Task call this line belongs to, when it came out of a subagent rather than the
+    /// main loop. Claude tags every forwarded subagent message this way.
+    private static func parentToolUseID(_ obj: [String: Any]) -> String? {
+        guard let id = obj["parent_tool_use_id"] as? String, !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// A Task call spawns a subagent: its input carries a `subagent_type` and a `prompt`.
+    /// The tool is named `Task` (other builds may spell it `Agent`), so the input is what
+    /// actually identifies it. Returns the label to show on the inline card.
+    private static func subagentLaunch(
+        name: String,
+        input: [String: Any]?
+    ) -> (name: String, subagentType: String, prompt: String)? {
+        guard let input else { return nil }
+        let subagentType = (input["subagent_type"] as? String) ?? ""
+        guard name == "Task" || name == "Agent" || !subagentType.isEmpty else { return nil }
+        let description = (input["description"] as? String) ?? ""
+        let prompt = (input["prompt"] as? String) ?? ""
+        let label = !description.isEmpty ? description : (subagentType.isEmpty ? name : subagentType)
+        return (label, subagentType, prompt)
+    }
+
     /// Prompt size carried by one streaming event, or nil when it carries none. `message_start`
     /// opens an API call and `message_delta` closes it; either may hold the counters, and a
     /// delta that reports only output tokens leaves the last measurement standing.
@@ -557,7 +644,7 @@ actor AgentBridge {
                     return .assistantText(text)
                 }
                 if ut.contains("tool_call"), let title = update["title"] as? String {
-                    return .toolStart(name: title, input: stringify(update))
+                    return .toolStart(id: "", name: title, input: stringify(update))
                 }
             }
             return .system(raw)
@@ -572,11 +659,11 @@ actor AgentBridge {
         case "tool_call":
             let name = (obj["title"] as? String) ?? (obj["toolName"] as? String) ?? "tool"
             let input = obj["rawInput"].map { stringifyAny($0) } ?? ""
-            return .toolStart(name: name, input: input)
+            return .toolStart(id: "", name: name, input: input)
         case "tool_call_update":
             guard let status = obj["status"] as? String, status == "completed" else { return nil }
             let output = obj["rawOutput"].map { stringifyAny($0) } ?? ""
-            return .toolEnd(name: "tool", input: "", output: output)
+            return .toolEnd(id: "", name: "tool", input: "", output: output, isError: false)
         case "available_commands", "usage", "end", "reasoning", "thinking":
             return nil
         case "":

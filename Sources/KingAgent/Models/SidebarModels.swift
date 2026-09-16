@@ -22,6 +22,11 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var messages: [StoredChatMessage] = []
     /// Remote Claude Code session id for `--resume` after process/app restart.
     var claudeSessionID: String? = nil
+    /// Task-tool subagents run in this conversation, each with its own transcript.
+    /// Optional on purpose: a synthesized `init(from:)` ignores property defaults, so a
+    /// non-optional field would fail the whole `tree.json` decode for every file written
+    /// before subagents existed.
+    var subagents: [StoredSubagentRun]? = nil
 }
 
 struct StoredToolCall: Codable, Hashable, Sendable {
@@ -43,6 +48,9 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     var toolCalls: [StoredToolCall] = []
     /// Image count only — raw bytes are intentionally not written to tree.json.
     var imageCount: Int = 0
+    /// Set on inline subagent card rows; the transcript itself is stored under
+    /// `ConversationItem.subagents`.
+    var subagent: StoredSubagentCard? = nil
 
     init(from message: ChatMessage) {
         self.role = message.role
@@ -51,6 +59,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.isError = message.isError
         self.isTip = message.isTip
         self.imageCount = message.images.count + message.imagePlaceholderCount
+        self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
             StoredToolCall(name: $0.name, input: $0.input, output: $0.output)
         }
@@ -65,6 +74,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
         msg.isTip = isTip
         msg.imagePlaceholderCount = imageCount
+        msg.subagent = subagent?.asSubagentCard()
         if !toolCalls.isEmpty {
             msg.toolCalls = toolCalls.map {
                 ToolCallRecord(name: $0.name, input: $0.input, output: $0.output, isRunning: false)
@@ -75,5 +85,67 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
             ]
         }
         return msg
+    }
+}
+
+/// Persisted form of an inline subagent card row.
+struct StoredSubagentCard: Codable, Hashable, Sendable {
+    var runID: UUID
+    var name: String
+    var status: SubagentStatus
+
+    init(runID: UUID, name: String, status: SubagentStatus) {
+        self.runID = runID
+        self.name = name
+        self.status = status
+    }
+
+    init(from card: SubagentCard) {
+        self.init(runID: card.runID, name: card.name, status: card.status)
+    }
+
+    func asSubagentCard() -> SubagentCard {
+        SubagentCard(runID: runID, name: name, status: status)
+    }
+}
+
+/// Persisted form of one Task-tool subagent, transcript included.
+struct StoredSubagentRun: Codable, Hashable, Sendable {
+    var id: UUID
+    var toolUseID: String
+    var name: String
+    var subagentType: String
+    var prompt: String
+    var status: SubagentStatus
+    var startedAt: Date
+    var finishedAt: Date?
+    var messages: [StoredChatMessage]
+
+    init(from run: SubagentRun) {
+        self.id = run.id
+        self.toolUseID = run.toolUseID
+        self.name = run.name
+        self.subagentType = run.subagentType
+        self.prompt = run.prompt
+        self.status = run.status
+        self.startedAt = run.startedAt
+        self.finishedAt = run.finishedAt
+        self.messages = run.messages.map { StoredChatMessage(from: $0) }
+    }
+
+    func asSubagentRun() -> SubagentRun {
+        var run = SubagentRun(
+            id: id,
+            toolUseID: toolUseID,
+            name: name,
+            subagentType: subagentType,
+            prompt: prompt,
+            status: status
+        )
+        run.startedAt = startedAt
+        run.finishedAt = finishedAt
+        // Subagent transcripts are always finished once restored; nothing is streaming.
+        run.messages = messages.map { $0.asChatMessage() }
+        return run
     }
 }

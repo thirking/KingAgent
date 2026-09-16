@@ -36,6 +36,10 @@ struct ContentView: View {
         } detail: {
             detail
         }
+        .inspector(isPresented: $session.showSubagentPanel) {
+            SubagentPanelView(session: session)
+                .inspectorColumnWidth(min: 320, ideal: 420, max: 720)
+        }
         .sheet(isPresented: $root.showHostEditor) {
             if let host = root.editingHost {
                 HostEditSheet(

@@ -5,6 +5,8 @@ enum ChatRole: String, Codable, Sendable {
     case assistant
     case system
     case tool
+    /// Inline subagent card. The transcript itself lives in the `SubagentRun` it points at.
+    case subagent
 }
 
 enum ThinkingEffort: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -27,10 +29,57 @@ enum ThinkingEffort: String, CaseIterable, Identifiable, Codable, Sendable {
 
 struct ToolCallRecord: Identifiable, Hashable, Sendable {
     var id = UUID()
+    /// Claude's `tool_use` id, so a `tool_result` lands on the call that issued it
+    /// instead of the most recently opened one. Empty for providers that send no id.
+    var toolUseID: String = ""
     var name: String
     var input: String
     var output: String
     var isRunning: Bool
+}
+
+enum SubagentStatus: String, Codable, Hashable, Sendable {
+    case running
+    case done
+    case failed
+
+    var label: String {
+        switch self {
+        case .running: return "开始工作"
+        case .done: return "已完成"
+        case .failed: return "已失败"
+        }
+    }
+}
+
+/// Inline subagent row: just enough to draw the card and route a tap. The transcript
+/// lives on the `SubagentRun` that `runID` points at.
+struct SubagentCard: Hashable, Sendable {
+    var runID: UUID
+    var name: String
+    var status: SubagentStatus
+}
+
+/// One Task-tool subagent: the prompt it was handed plus the transcript it produced.
+struct SubagentRun: Identifiable, Hashable, Sendable {
+    var id = UUID()
+    /// The Task `tool_use` id this run belongs to. Every streamed message whose
+    /// `parent_tool_use_id` matches is routed into `messages`.
+    var toolUseID: String
+    /// `description` from the Task input when present, else the subagent type.
+    var name: String
+    var subagentType: String
+    /// The task text handed to the subagent — the panel's opening bubble.
+    var prompt: String
+    var status: SubagentStatus = .running
+    var messages: [ChatMessage] = []
+    var startedAt = Date()
+    var finishedAt: Date?
+
+    var elapsed: TimeInterval? {
+        guard let finishedAt else { return nil }
+        return finishedAt.timeIntervalSince(startedAt)
+    }
 }
 
 /// In-memory image attachment (composer or user message). Bytes are not persisted to disk JSON.
@@ -53,6 +102,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isError: Bool = false
     /// Centered status pill (compact result, etc.) instead of a left bubble.
     var isTip: Bool = false
+    /// Set on `role == .subagent` rows only.
+    var subagent: SubagentCard? = nil
     var createdAt = Date()
 }
 
@@ -95,12 +146,24 @@ struct ContextUsage: Equatable, Sendable {
     }
 }
 
+/// A subagent's own output, split out from the parent turn. Claude Code forwards it as
+/// ordinary assistant/user messages tagged with the Task call's `parent_tool_use_id`.
+enum SubagentEvent: Sendable {
+    case started(toolUseID: String, name: String, subagentType: String, prompt: String)
+    case text(toolUseID: String, text: String)
+    case thinking(toolUseID: String, text: String)
+    case toolStart(toolUseID: String, toolCallID: String, name: String, input: String)
+    case toolEnd(toolUseID: String, toolCallID: String, output: String)
+    case finished(toolUseID: String, isError: Bool)
+}
+
 enum RemoteAgentEvent: Sendable {
     case textDelta(String)
     case assistantText(String)
     case thinking(String)
-    case toolStart(name: String, input: String)
-    case toolEnd(name: String, input: String, output: String)
+    /// `id` is the provider's tool-call id (empty when it sends none).
+    case toolStart(id: String, name: String, input: String)
+    case toolEnd(id: String, name: String, input: String, output: String, isError: Bool)
     case system(String)
     case error(String)
     case done
@@ -109,4 +172,5 @@ enum RemoteAgentEvent: Sendable {
     /// Context-window fill: the last API call's prompt size against the model's window.
     /// `isEstimate` marks a projection made while streaming, before the API reports back.
     case contextUsage(used: Int, total: Int, isEstimate: Bool)
+    case subagent(SubagentEvent)
 }
