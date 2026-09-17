@@ -210,6 +210,16 @@ struct EnvironmentPanelView: View {
             }
             .toggleStyle(.checkbox)
 
+            // 让 Agent 写提交信息要好几秒，期间得让用户看到它在干活，而不是按钮变灰。
+            if let status = session.gitActionStatus {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(status)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Divider()
 
             let canCommit = status.hasSomethingToCommit(includeUnstaged: includeUnstaged)

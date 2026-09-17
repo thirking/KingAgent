@@ -10,10 +10,6 @@ struct RemoteGitStatus: Equatable, Sendable {
     /// 不含未跟踪文件：新建但还没 `git add` 的文件不进这里，否则一个临时脚本也会把数字顶上去。
     var additions: Int = 0
     var deletions: Int = 0
-    /// `git diff HEAD --numstat` 的行数，用于「留空自动生成」提交信息里的文件数。
-    var changedFiles: Int = 0
-    /// 仅有 `git diff --cached --numstat` 的文件数。
-    var stagedFiles: Int = 0
     /// 仅未暂存部分的改动量，显示在「包含未暂存的更改」开关右侧。
     var unstagedAdditions: Int = 0
     var unstagedDeletions: Int = 0

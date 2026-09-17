@@ -177,7 +177,6 @@ struct RemoteGit {
             switch section {
             case "cached":
                 status.hasStagedChanges = true
-                status.stagedFiles += 1
             case "worktree":
                 status.hasUnstagedChanges = true
                 status.unstagedAdditions += Int(parts[0]) ?? 0
@@ -185,7 +184,6 @@ struct RemoteGit {
             case "total":
                 status.additions += Int(parts[0]) ?? 0
                 status.deletions += Int(parts[1]) ?? 0
-                status.changedFiles += 1
             default:
                 break
             }

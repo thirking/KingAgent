@@ -113,6 +113,8 @@ final class SessionController: ObservableObject {
     @Published var todos: [TodoItem] = []
     /// 提交 / 推送进行中，面板据此禁用按钮。瞬态，不进 workspace——操作是几秒钟的事。
     @Published var gitActionInFlight = false
+    /// 进行中的长耗时说明（例如正在让 Agent 写提交信息）。瞬态，同上。
+    @Published var gitActionStatus: String?
 
     var openSubagent: SubagentRun? {
         guard let openSubagentID else { return nil }
@@ -1605,12 +1607,24 @@ final class SessionController: ObservableObject {
         saveWorkspaceIfNeeded()
     }
 
-    /// 提交（可选一并推送）远端项目目录。提交信息留空时按改动文件数生成。
+    /// 提交（可选一并推送）远端项目目录。提交信息留空时让 Agent 读一遍改动来写。
     func commitProject(message: String, includeUnstaged: Bool, alsoPush: Bool) async {
         guard let target = await beginGitAction() else { return }
-        let files = includeUnstaged ? gitFileCount(forTotal: true) : gitFileCount(forTotal: false)
-        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let commitMessage = text.isEmpty ? "update \(files) files" : text
+        var commitMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if commitMessage.isEmpty {
+            gitActionStatus = "正在让 Agent 总结改动…"
+            let generated = await generateCommitMessage(includeUnstaged: includeUnstaged, path: target.path)
+            gitActionStatus = nil
+            // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
+            guard let generated else {
+                appendSystem("生成提交信息失败，请手动填写后重试", isError: true)
+                await endGitAction()
+                return
+            }
+            commitMessage = generated
+        }
+
         do {
             let git = RemoteGit(ssh: target.ssh)
             let summary = try await git.commit(
@@ -1628,6 +1642,62 @@ final class SessionController: ObservableObject {
             appendSystem("Git 操作失败: \(error.localizedDescription)", isError: true)
         }
         await endGitAction()
+    }
+
+    /// 让当前会话所用的 Agent 自己读工作区，写一条提交信息。失败返回 nil。
+    ///
+    /// 用会话的 bridge 是安全的：`oneShotText` 不写事件管道和用量基线，所以不会打断正在
+    /// 进行的流式回合，也不会把这次总结记进对话上下文。
+    private func generateCommitMessage(includeUnstaged: Bool, path: String) async -> String? {
+        guard let bridge else { return nil }
+        do {
+            let raw = try await bridge.oneShotText(
+                prompt: Self.commitMessagePrompt(includeUnstaged: includeUnstaged),
+                workdir: path
+            )
+            return Self.sanitizeCommitMessage(raw)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func commitMessagePrompt(includeUnstaged: Bool) -> String {
+        let scope = includeUnstaged
+            ? "当前工作区相对 HEAD 的全部改动，包括还没被跟踪的新文件（用 git status 看得到）"
+            : "已经暂存的改动（用 git diff --cached 看）"
+        return """
+        请查看这个仓库的\(scope)，然后为它写一条 git 提交信息。
+
+        先运行 git status 和相关 git diff 命令把改动读清楚，再运行 git log --oneline -20 \
+        看本仓库既有的提交风格，并与之保持一致。
+
+        只输出提交信息本身：
+        - 不要任何前言、解释或总结说明，不要用引号、也不要包在 markdown 代码块里。
+        - 首行是一句不超过 50 字的摘要，要说明改动的意图和原因，不要只是罗列改了哪些文件。
+        - 改动较多时，空一行再补 2-4 条以「- 」开头的要点，分别说明各部分改了什么。
+        """
+    }
+
+    /// 模型偶尔不理会「不要包代码块」。把外壳剥掉，剥完为空就当生成失败。
+    private static func sanitizeCommitMessage(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            let withoutLead = text.components(separatedBy: "\n").dropFirst().joined(separator: "\n")
+            text = withoutLead
+            if let closing = text.range(of: "```", options: .backwards) {
+                text = String(text[text.startIndex..<closing.lowerBound])
+            }
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for pair in [("\"", "\""), ("“", "”"), ("「", "」")] where text.count > 2 {
+            if text.hasPrefix(pair.0), text.hasSuffix(pair.1) {
+                text = String(text.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        guard !text.isEmpty else { return nil }
+        return String(text.prefix(2000))
     }
 
     func pushProject() async {
@@ -1656,12 +1726,6 @@ final class SessionController: ObservableObject {
         gitActionInFlight = false
         await refreshGit()
         saveWorkspaceIfNeeded()
-    }
-
-    /// 「留空自动生成」用的文件数：整份改动，或只算已暂存的那部分。
-    private func gitFileCount(forTotal: Bool) -> Int {
-        guard case .ready(let status) = gitState else { return 0 }
-        return forTotal ? status.changedFiles : status.stagedFiles
     }
 
     /// 项目根目录的绝对路径。`remotePath` 是文件页当前浏览到的目录，可能是子目录，不能拿来跑 git。

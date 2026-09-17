@@ -184,6 +184,19 @@ actor AgentBridge {
         await handleExit(proc.terminationStatus)
     }
 
+    /// 单发调用，把 Agent 说过的正文整段取回来。
+    ///
+    /// 与 `runOnce` 的两点区别，正是它能挂在会话正在使用的 bridge 上而不造成干扰的原因：
+    /// 1. 不写 `onEvent`、不碰 `sessionId` / `contextWindow` / `isPersistent`，所以流式界面和
+    ///    上下文用量基线都不受影响；
+    /// 2. 走 `ssh.run` 读干 stdout 再返回，是**批量**解析。`runOnce` 那种逐行 `Task` 投递
+    ///    无法保证「进程已退出」时最后一帧已经送到，批量路径没有这个时序问题。
+    func oneShotText(prompt: String, workdir: String?) async throws -> String {
+        let cmd = await buildOneShotCommand(prompt: prompt)
+        let raw = try await ssh.run(cmd, cwd: resolveWorkdir(workdir), timeout: 180)
+        return Self.assistantText(fromOneShotOutput: raw, kind: agentKind)
+    }
+
     func stop() {
         if let stdinHandle {
             try? stdinHandle.close()
@@ -400,6 +413,40 @@ actor AgentBridge {
 
     static func parseAgentLine(_ line: String, kind: AgentKind) -> RemoteAgentEvent? {
         parseAgentEvents(line, kind: kind).events.first
+    }
+
+    /// 把一次单发调用的完整 stdout 折成 Agent 说过的正文。
+    ///
+    /// 兜底口径与 `handleStdoutLine` 一致（认不出协议的纯文本行本身就是正文，而被识别为
+    /// 协议但没产出事件的行要丢掉），只是这里只取正文、不发 `system` 事件——调用方要的是
+    /// 一段文本，不是流式 UI。改动其中一边时另一边要跟着改。
+    ///
+    /// 拼接方式按协议分两种，不能一刀切：claude 的一条 `assistant` 行就是一条完整消息，
+    /// 一旦这次调用用过工具（我们本来就要求它去跑 git），前面那些消息是「我先看看改动」之类
+    /// 的过渡话术，**只有最后一条是答复**；grok / codex 是按块或逐行下发的，必须全部拼起来。
+    static func assistantText(fromOneShotOutput raw: String, kind: AgentKind) -> String {
+        var segments: [String] = []
+        var plainText = ""
+
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parsed = parseAgentEvents(trimmed, kind: kind)
+            let chunk = parsed.events.reduce(into: "") { acc, event in
+                if case .assistantText(let text) = event { acc += text }
+            }
+            if !chunk.isEmpty {
+                segments.append(chunk)
+            } else if parsed.events.isEmpty, !parsed.isProtocol,
+                      !trimmed.hasPrefix("{"), !trimmed.hasPrefix("[") {
+                // 协议噪声（claude 的 stream_event、grok 的 streaming-json）和裸 JSON 都不是正文。
+                // 能走到这里的只有 codex 那种纯文本输出，每行本是独立一行，要补回换行。
+                plainText += (plainText.isEmpty ? "" : "\n") + trimmed
+            }
+        }
+
+        if kind == .claude, let last = segments.last { return last }
+        return segments.joined() + plainText
     }
 
     private static func parseClaudeEvents(_ obj: [String: Any], raw: String) -> ParsedAgentLine {
