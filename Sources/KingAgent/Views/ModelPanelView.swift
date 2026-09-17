@@ -16,7 +16,9 @@ struct ModelPanelView: View {
             header
             Divider()
             configPane
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            Divider()
+            footer
         }
         .sheet(isPresented: $showChannels) {
             ChannelPanelView(settings: settings)
@@ -125,9 +127,6 @@ struct ModelPanelView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-
-                Divider()
-                footer
             }
             .padding(18)
         }
@@ -334,7 +333,7 @@ struct ModelPanelView: View {
             )
 
             if channel.models.isEmpty {
-                Text("这个渠道还没有模型，先在左侧编辑渠道添加。")
+                Text("这个渠道还没有模型，先在渠道管理里给它添加模型。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -489,6 +488,8 @@ struct ModelPanelView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
     }
 
     private func apply() {
