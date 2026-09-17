@@ -1,0 +1,196 @@
+import Foundation
+import Combine
+
+enum ChannelPlanError: LocalizedError {
+    case noChannel
+    case incompatible(agent: String, format: String)
+    case noMapping(agent: String)
+    case noModel
+
+    var errorDescription: String? {
+        switch self {
+        case .noChannel:
+            return "先为一个渠道配置模型"
+        case .incompatible(let agent, let format):
+            return "\(agent) 不支持 \(format) 渠道"
+        case .noMapping(let agent):
+            return "还没有为 \(agent) 配置模型映射"
+        case .noModel:
+            return "选择的渠道里没有这个模型"
+        }
+    }
+}
+
+enum ChannelPlan {
+    case claude(ClaudeChannelPlan)
+    case grok(GrokChannelPlan)
+    case codex(CodexChannelPlan)
+}
+
+/// 渠道与各 Agent 的选择是全局数据：跨主机、跨对话共用，存在 `models.json`。
+@MainActor
+final class ModelSettingsStore: ObservableObject {
+    private let url: URL
+
+    @Published var channels: [ModelChannel] = []
+    @Published var agents = AgentChannelSettings()
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("KingAgent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        url = dir.appendingPathComponent("models.json")
+        load()
+    }
+
+    // MARK: - 持久化
+
+    private struct File: Codable {
+        var channels: [ModelChannel]
+        var agents: AgentChannelSettings
+
+        init(channels: [ModelChannel], agents: AgentChannelSettings) {
+            self.channels = channels
+            self.agents = agents
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            channels = try c.decodeIfPresent([ModelChannel].self, forKey: .channels) ?? []
+            agents = try c.decodeIfPresent(AgentChannelSettings.self, forKey: .agents) ?? AgentChannelSettings()
+        }
+    }
+
+    func load() {
+        guard let data = try? Data(contentsOf: url),
+              let file = try? JSONDecoder().decode(File.self, from: data) else { return }
+        channels = file.channels
+        agents = file.agents
+    }
+
+    func save() {
+        let file = File(channels: channels, agents: agents)
+        guard let data = try? JSONEncoder().encode(file) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    // MARK: - 渠道
+
+    func channel(id: UUID?) -> ModelChannel? {
+        guard let id else { return nil }
+        return channels.first { $0.id == id }
+    }
+
+    func upsert(_ channel: ModelChannel) {
+        if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
+            channels[idx] = channel
+        } else {
+            channels.append(channel)
+        }
+        save()
+    }
+
+    func removeChannel(id: UUID) {
+        channels.removeAll { $0.id == id }
+        if agents.claude.channelID == id {
+            agents.claude.channelID = nil
+            agents.claude.slotModelIDs = [:]
+        }
+        if agents.codex.channelID == id {
+            agents.codex.channelID = nil
+            agents.codex.exposedModelIDs = []
+            agents.codex.defaultModelID = nil
+        }
+        if agents.grok.channelID == id {
+            agents.grok.channelID = nil
+            agents.grok.modelID = nil
+        }
+        save()
+    }
+
+    // MARK: - 解析成写入计划
+
+    func plan(for kind: AgentKind) throws -> ChannelPlan {
+        switch kind {
+        case .claude: return .claude(try claudePlan())
+        case .grok: return .grok(try grokPlan())
+        case .codex: return .codex(try codexPlan())
+        }
+    }
+
+    private func requiredChannel(_ id: UUID?) throws -> ModelChannel {
+        guard let channel = channel(id: id) else { throw ChannelPlanError.noChannel }
+        return channel
+    }
+
+    private func claudePlan() throws -> ClaudeChannelPlan {
+        let channel = try requiredChannel(agents.claude.channelID)
+        guard channel.apiFormat.usableByClaude else {
+            throw ChannelPlanError.incompatible(agent: "Claude Code", format: channel.apiFormat.displayName)
+        }
+        let mappings = ClaudeSlot.allCases.compactMap { slot -> ClaudeChannelPlan.Mapping? in
+            guard let model = channel.model(id: agents.claude.modelID(for: slot)),
+                  !model.modelID.isEmpty else { return nil }
+            return ClaudeChannelPlan.Mapping(slot: slot, modelID: model.modelID, displayName: model.displayName)
+        }
+        guard !mappings.isEmpty else { throw ChannelPlanError.noMapping(agent: "Claude Code") }
+        return ClaudeChannelPlan(
+            channelName: channel.name,
+            baseURL: ChannelEndpoint.claudeBaseURL(channel.baseURL),
+            apiKey: channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            mappings: mappings
+        )
+    }
+
+    private func grokPlan() throws -> GrokChannelPlan {
+        let channel = try requiredChannel(agents.grok.channelID)
+        guard let model = channel.model(id: agents.grok.modelID), !model.modelID.isEmpty else {
+            throw ChannelPlanError.noMapping(agent: "Grok Build")
+        }
+        return GrokChannelPlan(
+            channelName: channel.name,
+            baseURL: ChannelEndpoint.openAIBaseURL(channel.baseURL),
+            apiKey: channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiBackend: grokAPIBackend(channel),
+            modelID: model.modelID,
+            displayName: model.label,
+            contextWindow: model.contextWindow
+        )
+    }
+
+    /// Grok 实际采用的协议：agent 上有覆盖就用覆盖，否则跟随渠道声明。
+    func grokAPIFormat(_ channel: ModelChannel) -> ChannelAPIFormat {
+        agents.grok.apiFormatOverride ?? channel.apiFormat
+    }
+
+    private func grokAPIBackend(_ channel: ModelChannel) -> String {
+        grokAPIFormat(channel).grokAPIBackend
+    }
+
+    private func codexPlan() throws -> CodexChannelPlan {        let channel = try requiredChannel(agents.codex.channelID)
+        guard let wireAPI = channel.apiFormat.codexWireAPI else {
+            throw ChannelPlanError.incompatible(agent: "Codex", format: channel.apiFormat.displayName)
+        }
+        let exposed = channel.models.filter {
+            agents.codex.exposedModelIDs.contains($0.id) && !$0.modelID.isEmpty
+        }
+        guard !exposed.isEmpty else { throw ChannelPlanError.noMapping(agent: "Codex") }
+        let defaultID = channel.model(id: agents.codex.defaultModelID)?.modelID
+        let defaultModel = defaultID.flatMap { id in exposed.first { $0.modelID == id } } ?? exposed[0]
+        return CodexChannelPlan(
+            channelName: channel.name,
+            baseURL: ChannelEndpoint.openAIBaseURL(channel.baseURL),
+            apiKey: channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            wireAPI: wireAPI,
+            defaultModelID: defaultModel.modelID,
+            models: exposed.map {
+                CodexChannelPlan.CatalogModel(
+                    modelID: $0.modelID,
+                    displayName: $0.label,
+                    contextWindow: $0.contextWindow,
+                    reasoningLevels: $0.reasoningLevels
+                )
+            }
+        )
+    }
+}

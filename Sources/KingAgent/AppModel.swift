@@ -656,6 +656,10 @@ final class SessionController: ObservableObject {
     private static func makeSystemMessage(_ text: String, isError: Bool) -> ChatMessage {
         var msg = ChatMessage(role: .system, text: text, isError: isError)
         msg.isTip = text.contains("压缩")
+        if AgentNotice.looksLikeNotice(text) {
+            msg.isError = false
+            msg.isNotice = true
+        }
         return msg
     }
 
@@ -1017,6 +1021,7 @@ final class SessionController: ObservableObject {
     private static func shouldShowSystemMessage(_ s: String) -> Bool {
         s.contains("API") || s.contains("重试") || s.contains("error") || s.contains("Error")
             || s.contains("失败") || s.contains("压缩") || s.contains("就绪")
+            || AgentNotice.looksLikeNotice(s)
     }
 
     private static func systemLooksLikeError(_ s: String) -> Bool {
@@ -1410,4 +1415,46 @@ final class SessionController: ObservableObject {
     }
 
     var selectedAgentKind: AgentKind { agentKind }
+
+    /// 把渠道 + 当前 Agent 的映射写进远端配置（读-改-写 + 原子替换）。
+    func applyChannelSettings(_ plan: ChannelPlan) async {
+        guard let ssh else {
+            modelError = "主机未连接"
+            modelStatus = "应用失败"
+            return
+        }
+        modelError = nil
+        modelStatus = "写入远端配置…"
+        let service = ModelConfigService(ssh: ssh, profile: agentKind)
+        do {
+            let paths = try await service.applyChannelPlan(plan)
+            await refreshModel()
+            modelStatus = paths.isEmpty ? "已应用" : "已写入 \(paths.joined(separator: "、"))"
+        } catch {
+            modelError = error.localizedDescription
+            modelStatus = "应用失败"
+        }
+    }
+
+    /// 删掉本面板写进远端配置的渠道信息，回到 Agent 内置的官方默认。
+    func restoreOfficialChannel() async {
+        guard let ssh else {
+            modelError = "主机未连接"
+            modelStatus = "恢复失败"
+            return
+        }
+        modelError = nil
+        modelStatus = "恢复官方配置…"
+        let service = ModelConfigService(ssh: ssh, profile: agentKind)
+        do {
+            let paths = try await service.restoreOfficialConfiguration()
+            await refreshModel()
+            modelStatus = paths.isEmpty
+                ? "已经是官方渠道，无需修改"
+                : "已恢复官方渠道（\(paths.joined(separator: "、"))）"
+        } catch {
+            modelError = error.localizedDescription
+            modelStatus = "恢复失败"
+        }
+    }
 }

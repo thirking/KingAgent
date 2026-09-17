@@ -219,6 +219,400 @@ struct ModelConfigService {
         _ = try await runPython(py, args: [model])
     }
 
+    // MARK: - 渠道写入
+
+    /// 把「渠道 + 该 Agent 的映射」落到远端配置文件，返回写入的路径。
+    func applyChannelPlan(_ plan: ChannelPlan) async throws -> [String] {
+        let out: String
+        switch plan {
+        case .claude(let p): out = try await applyClaudeChannel(p)
+        case .grok(let p): out = try await applyGrokChannel(p)
+        case .codex(let p): out = try await applyCodexChannel(p)
+        }
+        return pathList(out)
+    }
+
+    /// 恢复官方渠道：只删本面板写进去的键 / 段，用户的其它字段保持不动。
+    /// 被覆盖过的原值（例如 grok 原来的 `[models].default`）不会还原——它们已经被改掉了。
+    func restoreOfficialConfiguration() async throws -> [String] {
+        let out: String
+        switch profile {
+        case .claude: out = try await restoreClaude()
+        case .grok: out = try await restoreGrok()
+        case .codex: out = try await restoreCodex()
+        }
+        return pathList(out)
+    }
+
+    private func pathList(_ out: String) -> [String] {
+        out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private func applyClaudeChannel(_ plan: ClaudeChannelPlan) async throws -> String {
+        let payload: [String: Any] = [
+            "baseURL": plan.baseURL,
+            "apiKey": plan.apiKey,
+            "mappings": plan.mappings.map {
+                ["suffix": $0.slot.envSuffix, "model": $0.modelID, "name": $0.displayName]
+            },
+        ]
+        let py = """
+        import json, os, sys
+        payload = json.loads(sys.argv[1])
+        path = os.path.expanduser('~/.claude/settings.json')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    data = json.load(f) or {}
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        env = data.get('env')
+        if not isinstance(env, dict):
+            env = {}
+        if payload.get('baseURL'):
+            env['ANTHROPIC_BASE_URL'] = payload['baseURL']
+        if payload.get('apiKey'):
+            env['ANTHROPIC_AUTH_TOKEN'] = payload['apiKey']
+        # 这些键会盖过别名映射：ANTHROPIC_MODEL 是主模型覆盖，small-fast / subagent 是
+        # 另两处模型指定，都指向别的渠道时会让映射看起来"没生效"，甚至请求上游没有的模型。
+        for key in ['ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL',
+                    'ANTHROPIC_CUSTOM_MODEL_OPTION', 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME',
+                    'ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION']:
+            env.pop(key, None)
+        # 别名默认值只保留本面板管的 opus / sonnet / haiku：其余别名（如 fable）整组清掉，
+        # 本面板管的槽位只保留 _MODEL / _MODEL_NAME，描述类键是上一个模型的残留，一并清掉。
+        keep = ('OPUS', 'SONNET', 'HAIKU')
+        for key in list(env.keys()):
+            if not key.startswith('ANTHROPIC_DEFAULT_'):
+                continue
+            rest = key[len('ANTHROPIC_DEFAULT_'):]
+            alias = rest.split('_')[0]
+            if alias not in keep or rest not in (alias + '_MODEL', alias + '_MODEL_NAME'):
+                del env[key]
+        for m in payload.get('mappings') or []:
+            env['ANTHROPIC_DEFAULT_%s_MODEL' % m['suffix']] = m['model']
+            name_key = 'ANTHROPIC_DEFAULT_%s_MODEL_NAME' % m['suffix']
+            if m.get('name'):
+                env[name_key] = m['name']
+            elif name_key in env:
+                del env[name_key]
+        data['env'] = env
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write('\\n')
+        os.replace(tmp, path)
+        print(path)
+        """
+        return try await runPython(py, args: [try jsonString(payload)])
+    }
+
+    private func applyCodexChannel(_ plan: CodexChannelPlan) async throws -> String {
+        let payload: [String: Any] = [
+            "providerKey": ModelChannel.codexProviderKey,
+            "catalogFile": ModelChannel.codexCatalogFile,
+            "channelName": plan.channelName,
+            "baseURL": plan.baseURL,
+            "apiKey": plan.apiKey,
+            "wireAPI": plan.wireAPI,
+            "defaultModel": plan.defaultModelID,
+            "models": plan.models.map {
+                [
+                    "modelID": $0.modelID,
+                    "displayName": $0.displayName,
+                    "contextWindow": $0.contextWindow ?? 0,
+                    "reasoningLevels": $0.reasoningLevels,
+                ]
+            },
+        ]
+        let py = Self.tomlHelpers + """
+        payload = json.loads(sys.argv[1])
+        path = os.path.expanduser('~/.codex/config.toml')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        text = ''
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+        provider = payload['providerKey']
+        table = 'model_providers.' + provider
+        text = set_top(text, 'model_provider', toml_str(provider))
+        text = set_top(text, 'model', toml_str(payload['defaultModel']))
+        text = set_top(text, 'model_catalog_json', toml_str(payload['catalogFile']))
+        text = set_table(text, table, [
+            ('name', toml_str(payload['channelName'])),
+            ('wire_api', toml_str(payload['wireAPI'])),
+            ('requires_openai_auth', 'true'),
+            ('base_url', toml_str(payload['baseURL'])),
+            ('experimental_bearer_token', toml_str(payload['apiKey']) if payload.get('apiKey') else None),
+        ])
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+
+        level_desc = {
+            'low': 'Fast responses with lighter reasoning',
+            'medium': 'Balances speed and reasoning depth for everyday tasks',
+            'high': 'Greater reasoning depth for complex problems',
+            'xhigh': 'Extra high reasoning depth for complex problems',
+            'max': 'Maximum reasoning depth for the hardest problems',
+        }
+        models = []
+        for i, m in enumerate(payload['models']):
+            levels = m.get('reasoningLevels') or []
+            ctx = m.get('contextWindow') or 128000
+            label = m.get('displayName') or m['modelID']
+            models.append({
+                'slug': m['modelID'],
+                'display_name': label,
+                'description': label,
+                'base_instructions': 'You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user goals.',
+                'context_window': ctx,
+                'max_context_window': ctx,
+                'effective_context_window_percent': 95,
+                'default_reasoning_level': 'high' if 'high' in levels else (levels[0] if levels else None),
+                'default_reasoning_summary': 'none',
+                'supported_reasoning_levels': [
+                    {'effort': e, 'description': level_desc.get(e, e)} for e in levels
+                ],
+                'supports_reasoning_summaries': True,
+                'supports_search_tool': False,
+                'supports_parallel_tool_calls': False,
+                'supports_image_detail_original': False,
+                'support_verbosity': False,
+                'input_modalities': ['text'],
+                'experimental_supported_tools': [],
+                'service_tiers': [],
+                'additional_speed_tiers': [],
+                'availability_nux': None,
+                'priority': 1000 + i,
+                'shell_type': 'shell_command',
+                'supported_in_api': True,
+                'truncation_policy': {'limit': 10000, 'mode': 'bytes'},
+                'upgrade': None,
+                'visibility': 'list',
+            })
+        catalog = os.path.join(os.path.dirname(path), payload['catalogFile'])
+        tmp2 = catalog + '.kingagent.tmp'
+        with open(tmp2, 'w', encoding='utf-8') as f:
+            json.dump({'models': models}, f, indent=2, ensure_ascii=False)
+            f.write('\\n')
+        os.replace(tmp2, catalog)
+        print(path)
+        print(catalog)
+        """
+        return try await runPython(py, args: [try jsonString(payload)])
+    }
+
+    private func applyGrokChannel(_ plan: GrokChannelPlan) async throws -> String {
+        let payload: [String: Any] = [
+            "sectionKey": ModelChannel.grokSectionKey,
+            "channelName": plan.channelName,
+            "baseURL": plan.baseURL,
+            "apiKey": plan.apiKey,
+            "apiBackend": plan.apiBackend,
+            "modelID": plan.modelID,
+            "displayName": plan.displayName,
+            "contextWindow": plan.contextWindow ?? 0,
+        ]
+        let py = Self.tomlHelpers + """
+        payload = json.loads(sys.argv[1])
+        path = os.path.expanduser('~/.grok/config.toml')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        text = ''
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+        key = payload['sectionKey']
+        pairs = [
+            ('model', toml_str(payload['modelID'])),
+            ('name', toml_str(payload['displayName'])),
+            ('base_url', toml_str(payload['baseURL']) if payload.get('baseURL') else None),
+            ('api_key', toml_str(payload['apiKey']) if payload.get('apiKey') else None),
+            ('api_backend', toml_str(payload['apiBackend'])),
+            ('context_window', str(payload['contextWindow']) if payload.get('contextWindow') else None),
+        ]
+        text = set_table(text, 'model.' + key, pairs)
+        text = set_table(text, 'models', [('default', toml_str(key))])
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+        print(path)
+        """
+        return try await runPython(py, args: [try jsonString(payload)])
+    }
+
+    // MARK: - 恢复官方渠道
+
+    private func restoreClaude() async throws -> String {
+        let py = """
+        import json, os
+        path = os.path.expanduser('~/.claude/settings.json')
+        if not os.path.exists(path):
+            raise SystemExit
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f) or {}
+        except Exception:
+            raise SystemExit
+        if not isinstance(data, dict):
+            raise SystemExit
+        env = data.get('env')
+        if not isinstance(env, dict):
+            raise SystemExit
+        keys = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
+                'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL',
+                'ANTHROPIC_CUSTOM_MODEL_OPTION', 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME',
+                'ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION']
+        # 别名默认值整组清掉（官方 Claude Code 不需要它们），不只是本面板写的那六个键。
+        keys += [k for k in env if k.startswith('ANTHROPIC_DEFAULT_')]
+        removed = False
+        for key in keys:
+            if key in env:
+                removed = True
+                env.pop(key)
+        if not removed:
+            raise SystemExit
+        if env:
+            data['env'] = env
+        else:
+            data.pop('env', None)
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write('\\n')
+        os.replace(tmp, path)
+        print(path)
+        """
+        return try await runPython(py)
+    }
+
+    private func restoreCodex() async throws -> String {
+        let py = Self.tomlHelpers + """
+        provider = sys.argv[1]
+        catalog_file = sys.argv[2]
+        path = os.path.expanduser('~/.codex/config.toml')
+        if os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+            edited = text
+            edited = del_top_key(edited, 'model_provider')
+            edited = del_top_key(edited, 'model')
+            edited = del_top_key(edited, 'model_catalog_json')
+            edited = drop_table(edited, 'model_providers.' + provider)
+            if edited != text:
+                tmp = path + '.kingagent.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(edited)
+                os.replace(tmp, path)
+                print(path)
+        catalog = os.path.expanduser('~/.codex/' + catalog_file)
+        if os.path.exists(catalog):
+            os.remove(catalog)
+            print(catalog)
+        """
+        return try await runPython(py, args: [ModelChannel.codexProviderKey, ModelChannel.codexCatalogFile])
+    }
+
+    private func restoreGrok() async throws -> String {
+        let py = Self.tomlHelpers + """
+        key = sys.argv[1]
+        path = os.path.expanduser('~/.grok/config.toml')
+        if not os.path.exists(path):
+            raise SystemExit
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+        edited = drop_table(text, 'model.' + key)
+        edited = del_table_key(edited, 'models', 'default')
+        if edited == text:
+            raise SystemExit
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(edited)
+        os.replace(tmp, path)
+        print(path)
+        """
+        return try await runPython(py, args: [ModelChannel.grokSectionKey])
+    }
+
+    /// 两个 TOML 写入脚本共用的前置：`None` 表示删除该键。
+    private static let tomlHelpers = """
+    import json, os, re, sys
+
+    def toml_str(v):
+        return json.dumps(v, ensure_ascii=False)
+
+    def split_head(text):
+        # 顶层区 = 第一个表头之前的部分。TOML 段里的同名键不算顶层键。
+        m = re.search(r'(?m)^\\[', text)
+        if m:
+            return text[:m.start()], text[m.start():]
+        return text, ''
+
+    def set_top(text, key, value):
+        head, tail = split_head(text)
+        pat = re.compile(r'(?m)^%s\\s*=.*$' % re.escape(key))
+        line = '%s = %s' % (key, value)
+        if pat.search(head):
+            head = pat.sub(lambda m: line, head, count=1)
+        else:
+            if head and not head.endswith('\\n'):
+                head += '\\n'
+            head += line + '\\n'
+        return head + tail
+
+    def set_table(text, table, pairs):
+        pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))
+        m = pat.search(text)
+        if m is None:
+            if text and not text.endswith('\\n'):
+                text += '\\n'
+            block = '[%s]\\n' % table + ''.join(
+                '%s = %s\\n' % (k, v) for k, v in pairs if v is not None
+            )
+            return text + ('\\n' if text else '') + block
+        body = m.group(1)
+        for k, v in pairs:
+            kp = re.compile(r'(?m)^%s\\s*=.*$' % re.escape(k))
+            if v is None:
+                body = kp.sub('', body, count=1)
+                continue
+            line = '%s = %s' % (k, v)
+            if kp.search(body):
+                body = kp.sub(lambda mm, ln=line: ln, body, count=1)
+            else:
+                body = body.rstrip('\\n') + '\\n' + line + '\\n'
+        return text[:m.start(1)] + body + text[m.end(1):]
+
+    def del_top_key(text, key):
+        # 只动第一个表头之前的顶层区，避免删到某个 [profile] 段里的同名键。
+        head, tail = split_head(text)
+        return re.sub(r'(?m)^%s\\s*=.*$\\n?' % re.escape(key), '', head, count=1) + tail
+
+    def drop_table(text, table):
+        pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))
+        return pat.sub('', text, count=1)
+
+    def del_table_key(text, table, key):
+        pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))
+        m = pat.search(text)
+        if m is None:
+            return text
+        body = re.sub(r'(?m)^%s\\s*=.*$\\n?' % re.escape(key), '', m.group(1), count=1)
+        return text[:m.start(1)] + body + text[m.end(1):]
+
+    """
+
+    private func jsonString(_ object: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
     // MARK: - helpers
 
     private func readText(_ path: String) async throws -> String {
@@ -246,8 +640,9 @@ struct ModelConfigService {
     /// Prefer python3 on unix; try python/py on PowerShell hosts.
     private func runPython(_ py: String, args: [String] = []) async throws -> String {
         let kind = await ssh.shellKind
+        let source = Self.dedent(py)
         let argStr = args.map { kind == .powershell ? ShellQuoting.psQuote($0) : ShellQuoting.quote($0) }.joined(separator: " ")
-        let pyArg = kind == .powershell ? ShellQuoting.psQuote(py) : ShellQuoting.quote(py)
+        let pyArg = kind == .powershell ? ShellQuoting.psQuote(source) : ShellQuoting.quote(source)
         if kind == .powershell {
             // Windows OpenSSH → PowerShell; try python then py
             let script = """
@@ -259,6 +654,22 @@ struct ModelConfigService {
             return try await ssh.run(script)
         }
         return try await ssh.run("python3 -c \(pyArg) \(argStr)")
+    }
+
+    /// 多行字面量在源码里是缩进的。`python3 -c` 接受整体缩进的脚本，于是 `def` 之后的
+    /// 语句会被算进函数体、静默不执行——送出去之前先按最小缩进对齐到第 0 列。
+    private static func dedent(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        let indents = lines.compactMap { line -> Int? in
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return line.prefix { $0 == " " }.count
+        }
+        guard let base = indents.min(), base > 0 else { return text }
+        return lines.map { line -> String in
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
+            return String(line.dropFirst(min(base, line.prefix { $0 == " " }.count)))
+        }
+        .joined(separator: "\n")
     }
 
     private func extractJSONString(_ json: String, key: String) -> String? {

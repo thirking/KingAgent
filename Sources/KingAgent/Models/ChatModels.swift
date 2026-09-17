@@ -1,5 +1,14 @@
 import Foundation
 
+/// Agent CLI 自己发的说明性提示：不是故障，只是告诉你它怎么看这份配置。
+/// Claude Code 把它们写到 stderr，形如 `[claude-code:unrecognized_model] {...}`
+/// （含义是「这个模型名不在我的内置模型表里」，请求本身照常发出）。
+enum AgentNotice {
+    static func looksLikeNotice(_ text: String) -> Bool {
+        text.hasPrefix("[claude-code:")
+    }
+}
+
 enum ChatRole: String, Codable, Sendable {
     case user
     case assistant
@@ -102,6 +111,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isError: Bool = false
     /// Centered status pill (compact result, etc.) instead of a left bubble.
     var isTip: Bool = false
+    /// Agent 自己发的说明性提示（如 Claude Code 的 `[claude-code:…]`）：不是故障，
+    /// 用淡色呈现。可选，避免旧会话文件缺这个键时解码失败。
+    var isNotice: Bool?
     /// Set on `role == .subagent` rows only.
     var subagent: SubagentCard? = nil
     var createdAt = Date()

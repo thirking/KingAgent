@@ -432,7 +432,7 @@ struct ChatView: View {
     /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
     private var visibleMessages: [ChatMessage] {
         session.chatMessages.filter { message in
-            message.role != .system || message.isError || message.isTip
+            message.role != .system || message.isError || message.isTip || message.isNotice == true
         }
     }
 
@@ -875,7 +875,7 @@ struct MessageBubble: View {
     var body: some View {
         if let card = message.subagent {
             SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
-        } else if message.isTip {
+        } else if message.isTip || message.isNotice == true {
             CenteredTipView(message: message)
         } else {
             let isUser = message.role == .user
@@ -979,12 +979,14 @@ struct MessageBubble: View {
 struct CenteredTipView: View {
     let message: ChatMessage
 
+    private var isNotice: Bool { message.isNotice == true }
+
     private var tint: Color {
         message.isError ? Color.orange : Color.secondary
     }
 
     private var isProgress: Bool {
-        !message.isError && message.text.contains("正在")
+        !message.isError && !isNotice && message.text.contains("正在")
     }
 
     var body: some View {
@@ -994,7 +996,10 @@ struct CenteredTipView: View {
                 if isProgress {
                     SpinningIcon()
                 } else {
-                    Image(systemName: message.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    let icon: String = isNotice
+                        ? "info.circle"
+                        : (message.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    Image(systemName: icon)
                 }
                 Text(message.text)
                     .textSelection(.enabled)
@@ -1003,7 +1008,7 @@ struct CenteredTipView: View {
             .foregroundStyle(tint)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(Capsule().fill(tint.opacity(0.12)))
+            .background(Capsule().fill(tint.opacity(isNotice ? 0.08 : 0.12)))
             Spacer(minLength: 32)
         }
         .frame(maxWidth: .infinity)

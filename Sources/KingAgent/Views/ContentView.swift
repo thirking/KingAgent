@@ -6,6 +6,7 @@ final class AppRoot: ObservableObject {
     static let shared = AppRoot()
     let store = HostStore()
     let session = SessionController()
+    let modelSettings = ModelSettingsStore()
     @Published var showHostEditor = false
     @Published var editingHost: HostProfile?
     /// `showHostEditor` opened from the「主机」header's「新建主机」button rather than
@@ -87,6 +88,7 @@ struct ContentView: View {
                     isSidebarCollapsed: columnVisibility == .detailOnly,
                     store: store,
                     session: session,
+                    modelSettings: root.modelSettings,
                     showTerminal: $showTerminal
                 )
 
@@ -159,6 +161,7 @@ struct HeaderView: View {
 
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
+    @ObservedObject var modelSettings: ModelSettingsStore
     @Binding var showTerminal: Bool
     @State private var showModel = false
 
@@ -198,17 +201,8 @@ struct HeaderView: View {
                 showModel.toggle()
             }
             .sheet(isPresented: $showModel) {
-                VStack(spacing: 0) {
-                    ModelPanelView(session: session)
-                    Divider()
-                    HStack {
-                        Spacer()
-                        Button("完成") { showModel = false }
-                            .keyboardShortcut(.cancelAction)
-                    }
-                    .padding(12)
-                }
-                .frame(width: 480, height: 560)
+                ModelPanelView(session: session, settings: modelSettings)
+                    .frame(width: 900, height: 620)
             }
         }
         .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)

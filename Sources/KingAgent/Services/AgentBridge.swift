@@ -361,6 +361,9 @@ actor AgentBridge {
         return true
     }
 
+    /// Claude Code 把「这个模型名不在我的内置模型表里」这类说明性提示写到 stderr。
+    /// 它是提示不是故障：按 error 处理会打断当前 turn（清 busy、把子代理标成失败），
+    /// 界面上也会像报错——所以单独归到 system。
     private func handleStderrLine(_ line: String) async {
         let cleaned = ANSI.strip(line)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -369,7 +372,7 @@ actor AgentBridge {
               cleaned != "Line |",
               !cleaned.hasPrefix("~~~~"),
               !cleaned.contains("ssh-cmd-") else { return }
-        onEvent?(.error(cleaned))
+        onEvent?(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
     }
 
     private func handleExit(_ status: Int32) async {

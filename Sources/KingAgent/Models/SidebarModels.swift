@@ -41,6 +41,10 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     var thinking: String = ""
     var isError: Bool = false
     var isTip: Bool = false
+    /// Optional for the same reason as `ConversationItem.subagents`: a synthesized
+    /// `init(from:)` ignores defaults, so a non-optional field would break every
+    /// `tree.json` written before notices existed.
+    var isNotice: Bool? = nil
     /// Legacy single-tool fields; kept so old tree.json still decodes.
     var toolName: String = ""
     var toolInput: String = ""
@@ -58,6 +62,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.thinking = message.thinking
         self.isError = message.isError
         self.isTip = message.isTip
+        self.isNotice = message.isNotice
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
@@ -73,6 +78,12 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     func asChatMessage() -> ChatMessage {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
         msg.isTip = isTip
+        msg.isNotice = isNotice
+        // 归一化早于本字段写下的记录：当时这类提示被当成了 error。
+        if AgentNotice.looksLikeNotice(text) {
+            msg.isNotice = true
+            msg.isError = false
+        }
         msg.imagePlaceholderCount = imageCount
         msg.subagent = subagent?.asSubagentCard()
         if !toolCalls.isEmpty {
