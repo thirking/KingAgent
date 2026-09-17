@@ -20,6 +20,8 @@ let package = Package(
                 .copy("Resources/grok.png"),
                 .copy("Resources/codex.png"),
                 .copy("Resources/mascot.png"),
+                .copy("Resources/macos.png"),
+                .copy("Resources/windows.png"),
             ]
         )
     ]

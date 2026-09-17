@@ -501,6 +501,16 @@ final class SessionController: ObservableObject {
         connectedHostIDs.remove(hostID)
     }
 
+    /// Cache the probed platform on the host so the sidebar can label it while offline.
+    private func recordHostOS(hostID: UUID, client: SSHClient) async {
+        guard let os = await client.osKind,
+              let host = store?.host(id: hostID),
+              host.remoteOS != os else { return }
+        var updated = host
+        updated.remoteOS = os
+        store?.upsert(updated)
+    }
+
     private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore) async {
         if let client = hostSSH[host.id] {
             ssh = client
@@ -540,6 +550,7 @@ final class SessionController: ObservableObject {
         do {
             try await client.connect()
             markHostConnected(host.id, client: client)
+            await recordHostOS(hostID: host.id, client: client)
             guard activeConversationID == conversationID else {
                 // still cache SSH for later
                 return

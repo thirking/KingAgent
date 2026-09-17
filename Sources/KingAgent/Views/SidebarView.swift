@@ -230,9 +230,8 @@ struct SidebarView: View {
         HStack(alignment: .center, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
                 // No chevron: the row itself toggles expansion on click.
-                Image(systemName: "server.rack")
+                HostOSIcon(os: host.remoteOS)
                     .foregroundStyle(.secondary)
-                    .frame(width: 16, height: 16)
                 Text(host.name)
                     .font(.body.weight(.medium))
                     .padding(.horizontal, 4)

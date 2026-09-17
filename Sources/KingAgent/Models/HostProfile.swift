@@ -13,6 +13,8 @@ struct HostProfile: Codable, Identifiable, Hashable, Sendable {
     /// alias lets the system ssh resolve HostName/User/Port/IdentityFile itself,
     /// which is the only way to honour ProxyCommand and friends.
     var sshConfigAlias: String? = nil
+    /// Last platform seen on this host. Nil until a connection succeeds.
+    var remoteOS: RemoteOSKind? = nil
 
     var usesSSHConfigAlias: Bool {
         !(sshConfigAlias ?? "").isEmpty

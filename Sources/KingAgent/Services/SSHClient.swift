@@ -28,6 +28,8 @@ actor SSHClient {
     private var masterProcess: Process?
     private(set) var isConnected = false
     private(set) var shellKind: RemoteShellKind = .unix
+    /// Remote platform, probed alongside the shell on connect. Nil when the probe failed.
+    private(set) var osKind: RemoteOSKind?
 
     /// `controlPathSuffix` gives a short-lived client its own ControlMaster socket.
     /// `deinit` unlinks whatever socket it owns, so a client that is thrown away after
@@ -67,12 +69,13 @@ actor SSHClient {
         return args
     }
 
-    /// Establish multiplexed master connection and detect remote shell.
+    /// Establish multiplexed master connection, then detect remote shell and platform.
     func connect(timeout: TimeInterval = 20) async throws {
         if isConnected { return }
         try await startMaster(timeout: timeout)
         isConnected = true
         shellKind = try await detectShellKind()
+        osKind = await detectOSKind()
     }
 
     private func startMaster(timeout: TimeInterval) async throws {
@@ -126,6 +129,24 @@ actor SSHClient {
             return .powershell
         }
         return .unix
+    }
+
+    /// Windows hosts normally have no `uname`, so a failed probe is expected there;
+    /// Git Bash's `uname` answers MINGW/MSYS rather than failing, which also means Windows.
+    private func detectOSKind() async -> RemoteOSKind? {
+        if let out = try? await execRaw("uname -s") {
+            let t = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if t.hasPrefix("darwin") { return .macOS }
+            if t.hasPrefix("linux") { return .linux }
+            if t.contains("mingw") || t.contains("msys") || t.contains("cygwin") {
+                return .windows
+            }
+        }
+        if shellKind == .powershell { return .windows }
+        if let out = try? await execRaw("Write-Output $env:OS"), out.uppercased().contains("WINDOWS") {
+            return .windows
+        }
+        return nil
     }
 
     /// Run a command through the remote default shell with no extra wrapper (probe helper).
