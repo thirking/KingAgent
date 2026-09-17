@@ -39,6 +39,38 @@ enum ShellQuoting {
         }
     }
 
+    /// 把主机上配置的 `KEY=VALUE` 列表转成远端命令前缀（多条用分号或换行分隔）。
+    /// 分号同时是分隔符，所以 value 里不能带分号；代理地址这类值不受影响。
+    ///
+    /// key 必须是合法变量名：这个字符串最终拼进远端 shell，放行 `;` 或 `$()` 就等于
+    /// 让一段配置内容变成任意命令。value 走正常的引号规则。
+    static func environmentPrefix(_ spec: String?, kind: RemoteShellKind) -> String {
+        guard let spec, !spec.isEmpty else { return "" }
+        var out = ""
+        for raw in spec.split(whereSeparator: { $0 == "\n" || $0 == ";" }) {
+            let item = raw.trimmingCharacters(in: .whitespaces)
+            guard !item.isEmpty, !item.hasPrefix("#") else { continue }
+            guard let eq = item.firstIndex(of: "=") else { continue }
+            let key = String(item[..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(item[item.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            guard isValidEnvironmentKey(key) else { continue }
+            switch kind {
+            case .unix:
+                out += "export \(key)=\(quote(value)); "
+            case .powershell:
+                out += "$env:\(key) = \(psQuote(value)); "
+            }
+        }
+        return out
+    }
+
+    private static func isValidEnvironmentKey(_ key: String) -> Bool {
+        guard let first = key.first, first.isASCII, first.isLetter || first == "_" else { return false }
+        return key.dropFirst().allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")
+        }
+    }
+
     /// Change directory for the remote shell, without a trailing separator: usable as a
     /// prefix for another command and as the line typed into an interactive terminal.
     static func cdCommand(for path: String, kind: RemoteShellKind) -> String? {

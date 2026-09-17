@@ -195,7 +195,10 @@ actor SSHClient {
         if let cd = ShellQuoting.cdPrefix(for: cwd ?? "", kind: shellKind) {
             shellCmd = cd + remoteCommand
         }
-        return ShellQuoting.wrapLoginShell(shellCmd, kind: shellKind)
+        // 主机级环境变量排在最前：ssh 会话不继承本机环境（实测本机 HTTPS_PROXY
+        // 到不了 ssh 会话），需要代理之类的变量只能在这里显式注入。
+        let env = ShellQuoting.environmentPrefix(profile.environment, kind: shellKind)
+        return ShellQuoting.wrapLoginShell(env + shellCmd, kind: shellKind)
     }
 
     @discardableResult

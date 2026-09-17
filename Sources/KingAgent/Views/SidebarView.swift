@@ -713,6 +713,9 @@ struct HostEditSheet: View {
                     .disabled(configAlias != nil)
                 TextField("默认项目路径", text: $model.host.remotePath, prompt: Text("~/projects/app"))
                 TextField("备注", text: $model.host.notes)
+                TextField("环境变量（可选）", text: $model.host.environmentText,
+                          prompt: Text("HTTPS_PROXY=http://127.0.0.1:7897，多条用分号分隔"))
+                    .help("注入到该主机上所有远端命令前。ssh 会话不会继承本机环境，需要代理时必须在这里写一遍。")
             }
             .formStyle(.columns)
 
