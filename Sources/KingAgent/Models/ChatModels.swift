@@ -185,4 +185,6 @@ enum RemoteAgentEvent: Sendable {
     /// `isEstimate` marks a projection made while streaming, before the API reports back.
     case contextUsage(used: Int, total: Int, isEstimate: Bool)
     case subagent(SubagentEvent)
+    /// Claude `TodoWrite` 的整份清单；每次都是全量，直接替换上一份。
+    case todoList([TodoItem])
 }

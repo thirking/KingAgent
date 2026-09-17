@@ -482,6 +482,10 @@ actor AgentBridge {
                             )))
                         } else {
                             out.append(.toolStart(id: callID, name: name, input: input))
+                            // 子代理自己的清单不算父会话的进度，所以只在主循环里取。
+                            if let todos = Self.todoItems(from: raw) {
+                                out.append(.todoList(todos))
+                            }
                         }
                     }
                 }
@@ -613,6 +617,18 @@ actor AgentBridge {
         let prompt = (input["prompt"] as? String) ?? ""
         let label = !description.isEmpty ? description : (subagentType.isEmpty ? name : subagentType)
         return (label, subagentType, prompt)
+    }
+
+    /// `TodoWrite` 的入参带整份清单，所以每次下发都整体替换。认不出 `todos` 就返回 nil
+    /// （别的工具、或格式变了的 Claude 版本），界面按「没有任务列表」处理。
+    private static func todoItems(from input: [String: Any]?) -> [TodoItem]? {
+        guard let entries = input?["todos"] as? [[String: Any]] else { return nil }
+        return entries.compactMap { entry in
+            guard let content = entry["content"] as? String,
+                  let raw = entry["status"] as? String,
+                  let status = TodoStatus(rawValue: raw) else { return nil }
+            return TodoItem(content: content, status: status)
+        }
     }
 
     /// Prompt size carried by one streaming event, or nil when it carries none. `message_start`

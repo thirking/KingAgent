@@ -50,6 +50,10 @@ struct ConversationWorkspace {
     var subagents: [SubagentRun] = []
     var openSubagentID: UUID? = nil
     var showSubagentPanel = false
+    /// 远端项目目录的 git 状态；nil 表示这次对话还没查过。
+    var gitState: RemoteGitState? = nil
+    /// Agent 最近一次 `TodoWrite` 下发的清单；空表示这个 Agent 不报任务列表。
+    var todos: [TodoItem] = []
 }
 
 @MainActor
@@ -103,6 +107,12 @@ final class SessionController: ObservableObject {
     /// The subagent shown in the right-hand inspector; nil means nothing to show.
     @Published var openSubagentID: UUID?
     @Published var showSubagentPanel = false
+    /// 远端项目目录的 git 状态；nil 表示还没查过（面板据此决定显示「读取中」还是内容）。
+    @Published var gitState: RemoteGitState?
+    /// Agent 最近一次 `TodoWrite` 下发的清单。
+    @Published var todos: [TodoItem] = []
+    /// 提交 / 推送进行中，面板据此禁用按钮。瞬态，不进 workspace——操作是几秒钟的事。
+    @Published var gitActionInFlight = false
 
     var openSubagent: SubagentRun? {
         guard let openSubagentID else { return nil }
@@ -390,7 +400,9 @@ final class SessionController: ObservableObject {
             contextUsage: contextUsage,
             subagents: subagents,
             openSubagentID: openSubagentID,
-            showSubagentPanel: showSubagentPanel
+            showSubagentPanel: showSubagentPanel,
+            gitState: gitState,
+            todos: todos
         )
     }
 
@@ -444,6 +456,8 @@ final class SessionController: ObservableObject {
             s.subagents.contains { $0.id == id } ? id : nil
         }
         showSubagentPanel = s.showSubagentPanel && openSubagentID != nil
+        gitState = s.gitState
+        todos = s.todos
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
@@ -543,6 +557,7 @@ final class SessionController: ObservableObject {
             }
             await refreshFiles()
             await refreshModel()
+            await refreshGit()
             if agentKind == .claude, !bridgeIsStarted {
                 await startPersistentClaude()
             }
@@ -577,6 +592,7 @@ final class SessionController: ObservableObject {
             }
             await refreshFiles()
             await refreshModel()
+            await refreshGit()
             if agentKind == .claude {
                 await startPersistentClaude()
             }
@@ -602,6 +618,8 @@ final class SessionController: ObservableObject {
             snap.terminals = []
             snap.activeTerminalID = nil
             snap.status = .idle
+            // 远端状态是连着主机读到的，连接没了它就不再成立。
+            snap.gitState = nil
             workspaces[cid] = snap
         }
         await hostSSH[hid]?.disconnect()
@@ -615,6 +633,7 @@ final class SessionController: ObservableObject {
             activeTerminalID = nil
             bridgeIsStarted = false
             status = .idle
+            gitState = nil
             saveWorkspaceIfNeeded()
         }
     }
@@ -926,6 +945,11 @@ final class SessionController: ObservableObject {
         applyEventToLive(event)
         saveWorkspaceIfNeeded()
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
+        // 这一轮 Agent 可能改过工作区，收尾时重读一次，面板的变更数才不会停在旧值。
+        // 只在已经是仓库时重读：非仓库的项目不必每轮都去远端问一次。
+        if Self.isTurnBoundary(event), case .ready? = gitState {
+            Task { await refreshGit() }
+        }
     }
 
     /// Persist at most once per `persistMinInterval` while a turn streams, with a trailing
@@ -1034,6 +1058,8 @@ final class SessionController: ObservableObject {
             break
         case .contextUsage(let used, let total, let isEstimate):
             snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
+        case .todoList(let items):
+            snap.todos = items
         }
         workspaces[conversationID] = snap
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
@@ -1133,6 +1159,8 @@ final class SessionController: ObservableObject {
             remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
         case .contextUsage(let used, let total, let isEstimate):
             contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
+        case .todoList(let items):
+            todos = items
         }
     }
 
@@ -1563,5 +1591,82 @@ final class SessionController: ObservableObject {
             modelError = error.localizedDescription
             modelStatus = "恢复失败"
         }
+    }
+
+    // MARK: - 环境信息（远端 git）
+
+    /// 读远端项目目录的 git 状态。git 命令本身不抛——「不是仓库」「没装 git」和命令
+    /// 失败都要显示成面板上的一行说明，而不是一条错误气泡。
+    func refreshGit() async {
+        guard let ssh, let path = await expandedProjectDirectory() else { return }
+        // 已有结果时保留旧值，避免每轮结束时面板数字闪一下 0。
+        if gitState == nil { gitState = .loading }
+        gitState = await RemoteGit(ssh: ssh).status(at: path)
+        saveWorkspaceIfNeeded()
+    }
+
+    /// 提交（可选一并推送）远端项目目录。提交信息留空时按改动文件数生成。
+    func commitProject(message: String, includeUnstaged: Bool, alsoPush: Bool) async {
+        guard let target = await beginGitAction() else { return }
+        let files = includeUnstaged ? gitFileCount(forTotal: true) : gitFileCount(forTotal: false)
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commitMessage = text.isEmpty ? "update \(files) files" : text
+        do {
+            let git = RemoteGit(ssh: target.ssh)
+            let summary = try await git.commit(
+                at: target.path,
+                message: commitMessage,
+                includeUnstaged: includeUnstaged
+            )
+            let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { appendSystem(trimmed) }
+            if alsoPush {
+                try await git.push(at: target.path)
+                appendSystem("已推送到远端")
+            }
+        } catch {
+            appendSystem("Git 操作失败: \(error.localizedDescription)", isError: true)
+        }
+        await endGitAction()
+    }
+
+    func pushProject() async {
+        guard let target = await beginGitAction() else { return }
+        do {
+            try await RemoteGit(ssh: target.ssh).push(at: target.path)
+            appendSystem("已推送到远端")
+        } catch {
+            appendSystem("Git 操作失败: \(error.localizedDescription)", isError: true)
+        }
+        await endGitAction()
+    }
+
+    /// 取远端连接与项目绝对路径，并置上「进行中」；拿不到就返回 nil（已写系统消息）。
+    private func beginGitAction() async -> (ssh: SSHClient, path: String)? {
+        guard !gitActionInFlight else { return nil }
+        guard let ssh, let path = await expandedProjectDirectory() else {
+            appendSystem("没有可用的远端项目目录", isError: true)
+            return nil
+        }
+        gitActionInFlight = true
+        return (ssh, path)
+    }
+
+    private func endGitAction() async {
+        gitActionInFlight = false
+        await refreshGit()
+        saveWorkspaceIfNeeded()
+    }
+
+    /// 「留空自动生成」用的文件数：整份改动，或只算已暂存的那部分。
+    private func gitFileCount(forTotal: Bool) -> Int {
+        guard case .ready(let status) = gitState else { return 0 }
+        return forTotal ? status.changedFiles : status.stagedFiles
+    }
+
+    /// 项目根目录的绝对路径。`remotePath` 是文件页当前浏览到的目录，可能是子目录，不能拿来跑 git。
+    private func expandedProjectDirectory() async -> String? {
+        guard let project = projectDirectory(), let fs = remoteFS else { return nil }
+        return try? await fs.expandPath(project)
     }
 }

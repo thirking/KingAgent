@@ -103,6 +103,12 @@ struct ContentView: View {
                     projectName: store.project(id: conv.projectID)?.name ?? ""
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // 悬浮面板：只占自己那一块，聊天区其余部分照常可点可滚。
+                    .overlay(alignment: .topTrailing) {
+                        EnvironmentPanelView(session: session)
+                            .padding(.top, 12)
+                            .padding(.trailing, 24)
+                    }
 
                 if showTerminal {
                     Divider()
