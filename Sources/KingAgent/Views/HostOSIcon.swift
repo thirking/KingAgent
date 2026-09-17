@@ -11,11 +11,12 @@ struct HostOSIcon: View {
     /// Loaded once: the set of platform marks is fixed and tiny.
     private static let images: [String: NSImage] = {
         var loaded: [String: NSImage] = [:]
-        for name in ["macos", "windows"] {
-            guard let url = Bundle.module.url(forResource: name, withExtension: "png"),
+        for name in ["MacOS", "Windows"] {
+            guard let url = Bundle.module.url(forResource: name, withExtension: "pdf"),
                   let image = NSImage(contentsOf: url) else { continue }
-            // The assets are 192px. AppKit-backed hosts draw the NSImage at its own
-            // size and ignore the SwiftUI frame, so it has to carry a point size.
+            // The assets are vector PDFs. AppKit-backed hosts draw the NSImage at
+            // its own size and ignore the SwiftUI frame, so it has to carry a
+            // point size.
             image.size = NSSize(width: 12, height: 12)
             loaded[name] = image
         }
@@ -37,8 +38,8 @@ struct HostOSIcon: View {
 
     private static func assetName(for os: RemoteOSKind?) -> String? {
         switch os {
-        case .macOS: return "macos"
-        case .windows: return "windows"
+        case .macOS: return "MacOS"
+        case .windows: return "Windows"
         case .linux, nil: return nil
         }
     }
