@@ -144,6 +144,112 @@ struct ModelConfigService {
         return names.isEmpty ? nil : names
     }
 
+    /// 读远端 `~/.grok/auth.json` 判定官方登录态。
+    ///
+    /// 判定口径必须与 `scripts/probe_grok_auth.py` 的 `classify` 保持一致：access token
+    /// 过期不等于需要重新登录——有 refresh_token 时 CLI 下次运行会自行续期，这时催用户
+    /// 去登录是错的。改这里时两边一起改。
+    func loadGrokAuthStatus() async throws -> GrokAuthStatus {
+        let py = """
+        import json, os
+        from datetime import datetime, timezone
+
+        path = os.path.expanduser('~/.grok/auth.json')
+        fields = ('key', 'refresh_token', 'expires_at')
+
+        def parse_ts(raw):
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+            except ValueError:
+                return None
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+        state = 'login_required'
+        detail = 'auth.json 不存在'
+        email = None
+        expires = None
+        if os.path.exists(path):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                usable = [v for v in data.values()
+                          if isinstance(v, dict) and any(k in v for k in fields)]
+                if not usable:
+                    detail = 'auth.json 里没有凭据条目'
+                else:
+                    now = datetime.now(timezone.utc)
+                    live = 0
+                    unknown = 0
+                    has_refresh = False
+                    for v in usable:
+                        exp = parse_ts(v.get('expires_at'))
+                        if exp is None:
+                            unknown += 1
+                        elif exp > now:
+                            live += 1
+                        if v.get('refresh_token'):
+                            has_refresh = True
+                        if email is None and v.get('email'):
+                            email = v['email']
+                        if expires is None and exp is not None:
+                            expires = exp.timestamp()
+                    if live or unknown:
+                        state = 'valid'
+                        detail = '凭据有效' if live else '凭据存在，但过期时间无法解析'
+                    elif has_refresh:
+                        state = 'refreshable'
+                        detail = '凭据已过期，但有 refresh_token，下次运行会自行续期'
+                    else:
+                        detail = '凭据已过期且没有 refresh_token，需要重新登录'
+        print(json.dumps({'state': state, 'detail': detail, 'email': email,
+                          'expiresAt': expires}))
+        """
+        let out = try await runPython(py)
+        guard let status = Self.parseGrokAuthStatus(out) else {
+            throw SSHError.processFailed("无法解析 grok 登录态")
+        }
+        return status
+    }
+
+    static func parseGrokAuthStatus(_ raw: String) -> GrokAuthStatus? {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawState = obj["state"] as? String,
+              let state = GrokAuthState(rawValue: rawState) else { return nil }
+        return GrokAuthStatus(
+            state: state,
+            email: (obj["email"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            expiresAt: (obj["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0) },
+            detail: obj["detail"] as? String ?? ""
+        )
+    }
+
+    /// 登出：删掉远端 `~/.grok/auth.json`，返回是否真的删了东西。
+    ///
+    /// 实测确认这是官方凭据的唯一载体——该文件缺失时 grok 会要求重新授权，登录成功后又
+    /// 会重新创建它，所以在隔离配置目录里删掉它就等于未登录。比跑 `grok logout` 更可预测：
+    /// 不依赖 grok 在 PATH 上，也不会挂在交互确认上。
+    ///
+    /// 它**不**动 `config.toml` 里的渠道段：登出后若 `[models].default` 仍指向渠道，
+    /// grok 照样能用渠道跑（模型级 api_key 优先于 session token）。
+    func logoutGrok() async throws -> Bool {
+        let py = """
+        import os
+        path = os.path.expanduser('~/.grok/auth.json')
+        if not os.path.exists(path):
+            raise SystemExit
+        os.remove(path)
+        print(path)
+        """
+        let out = try await runPython(py)
+        return !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func applyGrok(_ model: String) async throws {
         let py = """
         import os, re, sys
@@ -233,7 +339,8 @@ struct ModelConfigService {
     }
 
     /// 恢复官方渠道：只删本面板写进去的键 / 段，用户的其它字段保持不动。
-    /// 被覆盖过的原值（例如 grok 原来的 `[models].default`）不会还原——它们已经被改掉了。
+    /// grok 被覆盖的 `[models].default` 会用写入前记下的快照还原（见 `applyGrokChannel`）；
+    /// claude / codex 被覆盖的原值仍然不还原——它们已经被改掉了。
     func restoreOfficialConfiguration() async throws -> [String] {
         let out: String
         switch profile {
@@ -413,6 +520,7 @@ struct ModelConfigService {
     private func applyGrokChannel(_ plan: GrokChannelPlan) async throws -> String {
         let payload: [String: Any] = [
             "sectionKey": ModelChannel.grokSectionKey,
+            "stateFile": ModelChannel.grokStateFile,
             "channelName": plan.channelName,
             "baseURL": plan.baseURL,
             "apiKey": plan.apiKey,
@@ -430,6 +538,15 @@ struct ModelConfigService {
             with open(path, encoding='utf-8') as f:
                 text = f.read()
         key = payload['sectionKey']
+        state_path = os.path.expanduser('~/.grok/' + payload['stateFile'])
+        # 覆盖 default 之前先记下原值，恢复官方渠道时还原。重复「应用」时 default 已经是
+        # 自己写下去的那个值，这时候不能把快照冲掉。
+        previous = get_table_key(text, 'models', 'default')
+        if previous is not None and previous != key:
+            tmp_state = state_path + '.kingagent.tmp'
+            with open(tmp_state, 'w', encoding='utf-8') as f:
+                json.dump({'modelsDefault': previous}, f, ensure_ascii=False)
+            os.replace(tmp_state, state_path)
         pairs = [
             ('model', toml_str(payload['modelID'])),
             ('name', toml_str(payload['displayName'])),
@@ -546,22 +663,42 @@ struct ModelConfigService {
     private func restoreGrok() async throws -> String {
         let py = Self.tomlHelpers + """
         key = sys.argv[1]
+        state_file = sys.argv[2]
         path = os.path.expanduser('~/.grok/config.toml')
+        state_path = os.path.expanduser('~/.grok/' + state_file)
         if not os.path.exists(path):
             raise SystemExit
         with open(path, encoding='utf-8') as f:
             text = f.read()
         edited = drop_table(text, 'model.' + key)
-        edited = del_table_key(edited, 'models', 'default')
-        if edited == text:
+
+        # 把被本面板覆盖掉的 default 还原回去；用户在渠道期间自己改过就尊重用户的，不动它。
+        previous = None
+        if os.path.exists(state_path):
+            try:
+                with open(state_path, encoding='utf-8') as f:
+                    previous = (json.load(f) or {}).get('modelsDefault')
+            except Exception:
+                previous = None
+        current = get_table_key(edited, 'models', 'default')
+        if current is not None and current != key:
+            pass
+        elif previous:
+            edited = set_table(edited, 'models', [('default', toml_str(previous))])
+        else:
+            edited = del_table_key(edited, 'models', 'default')
+
+        if edited == text and not os.path.exists(state_path):
             raise SystemExit
         tmp = path + '.kingagent.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             f.write(edited)
         os.replace(tmp, path)
+        if os.path.exists(state_path):
+            os.remove(state_path)
         print(path)
         """
-        return try await runPython(py, args: [ModelChannel.grokSectionKey])
+        return try await runPython(py, args: [ModelChannel.grokSectionKey, ModelChannel.grokStateFile])
     }
 
     /// 两个 TOML 写入脚本共用的前置：`None` 表示删除该键。
@@ -621,6 +758,20 @@ struct ModelConfigService {
     def drop_table(text, table):
         pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))
         return pat.sub('', text, count=1)
+
+    def get_table_key(text, table, key):
+        # 只认本面板写下去的那种形式：简单双引号字符串（见 toml_str）。
+        pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))
+        m = pat.search(text)
+        if m is None:
+            return None
+        km = re.search(r'(?m)^%s\\s*=\\s*(.+)$' % re.escape(key), m.group(1))
+        if km is None:
+            return None
+        raw = km.group(1).strip()
+        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            raw = raw[1:-1]
+        return raw or None
 
     def del_table_key(text, table, key):
         pat = re.compile(r'(?ms)^\\[%s\\]\\s*\\n(.*?)(?=^\\[|\\Z)' % re.escape(table))

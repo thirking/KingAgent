@@ -41,6 +41,8 @@ struct ConversationWorkspace {
     var selectedModel: String = ""
     var modelStatus: String = ""
     var modelError: String? = nil
+    /// grok 官方登录态；nil 表示尚未检测。跟着面板刷新走，不单独持久化。
+    var grokAuthStatus: GrokAuthStatus? = nil
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
     var thinkingEffort: ThinkingEffort = .high
@@ -87,6 +89,12 @@ final class SessionController: ObservableObject {
     @Published var selectedModel: String = ""
     @Published var modelStatus: String = ""
     @Published var modelError: String?
+    /// grok 官方登录态；nil 表示尚未检测。身份在 `~/.grok/auth.json`，与渠道配置无关。
+    @Published var grokAuthStatus: GrokAuthStatus?
+    /// 进行中的 grok 登录；nil 表示没有。瞬态状态，不进 workspace——登录是面板
+    /// 打开期间的事，跨对话没有意义。
+    @Published var grokLoginPhase: GrokLoginPhase?
+    private var grokLogin: GrokLoginSession?
     @Published var thinkingEffort: ThinkingEffort = .high
     /// Context-window fill for the active conversation; nil until Claude reports a `result`.
     @Published var contextUsage: ContextUsage?
@@ -375,6 +383,7 @@ final class SessionController: ObservableObject {
             selectedModel: selectedModel,
             modelStatus: modelStatus,
             modelError: modelError,
+            grokAuthStatus: grokAuthStatus,
             agentKind: agentKind,
             streamBuffer: streamBuffer,
             thinkingEffort: thinkingEffort,
@@ -424,6 +433,7 @@ final class SessionController: ObservableObject {
         selectedModel = s.selectedModel
         modelStatus = s.modelStatus
         modelError = s.modelError
+        grokAuthStatus = s.grokAuthStatus
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
         thinkingEffort = s.thinkingEffort
@@ -1405,7 +1415,62 @@ final class SessionController: ObservableObject {
             modelError = error.localizedDescription
             modelStatus = "读取失败"
         }
+        await refreshGrokAuth()
         saveWorkspaceIfNeeded()
+    }
+
+    /// grok 的身份与渠道分属两个文件，这里只取 `~/.grok/auth.json` 的登录态。
+    /// 取不到时留 nil，界面按「未检测」处理——不要把检测失败显示成「需要登录」。
+    func refreshGrokAuth() async {
+        guard agentKind == .grok, let ssh else {
+            grokAuthStatus = nil
+            return
+        }
+        grokAuthStatus = try? await ModelConfigService(ssh: ssh, profile: .grok)
+            .loadGrokAuthStatus()
+    }
+
+    /// 拉起远端 `grok login --device-auth`，把设备码推给界面。
+    func startGrokLogin() {
+        guard agentKind == .grok, let ssh else { return }
+        let login = GrokLoginSession(ssh: ssh)
+        grokLogin = login
+        grokLoginPhase = .starting
+        Task {
+            do {
+                try await login.start { [weak self] phase in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.grokLoginPhase = phase
+                        // 登录成功后 auth.json 才更新，重读一次配置并把登录态刷成最新。
+                        if case .signedIn = phase { await self.refreshModel() }
+                    }
+                }
+            } catch {
+                grokLoginPhase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 关掉登录面板，并结束仍在等待授权的远端进程。
+    func cancelGrokLogin() {
+        let login = grokLogin
+        grokLogin = nil
+        grokLoginPhase = nil
+        Task { await login?.cancel() }
+    }
+
+    /// 登出 grok 官方账号。只清远端凭据，`config.toml` 里的渠道配置不受影响。
+    func logoutGrok() async {
+        guard agentKind == .grok, let ssh else { return }
+        modelError = nil
+        do {
+            let removed = try await ModelConfigService(ssh: ssh, profile: .grok).logoutGrok()
+            await refreshGrokAuth()
+            modelStatus = removed ? "已退出 Grok 官方账号" : "远端本来就没有登录凭据"
+        } catch {
+            modelError = error.localizedDescription
+        }
     }
 
     func applyRemoteModel() async {

@@ -167,6 +167,10 @@ struct ModelChannel: Codable, Identifiable, Hashable, Sendable {
 
     /// Grok 用固定段名，换渠道 / 换模型都改写同一段，不会留下孤儿配置。
     static let grokSectionKey = "kingagent"
+    /// 记录被本面板覆盖之前的 `[models].default`，恢复官方渠道时还原。
+    /// 放在远端 `~/.grok/` 下：渠道是全局数据，但每台主机的 config.toml 各不相同，
+    /// 快照必须跟着主机走，不能塞进本地的 models.json。
+    static let grokStateFile = ".kingagent-state.json"
     /// Codex 的 model_providers 段名与 catalog 文件名。
     static let codexProviderKey = "kingagent"
     static let codexCatalogFile = "kingagent-model-catalog.json"

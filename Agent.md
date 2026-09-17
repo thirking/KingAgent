@@ -43,6 +43,8 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **写远端配置坚持读-改-写 + 原子替换**（临时文件 + `os.replace`），保留用户已有字段。目标是用户真实在用的 `~/.claude/settings.json`、`~/.grok/config.toml`、`~/.codex/config.toml`。
 
+**grok 的「身份」和「渠道」是两个文件。** OAuth 凭据在 `~/.grok/auth.json`，渠道在 `~/.grok/config.toml`；凭据解析顺序是模型级 `api_key` → `env_key` → … → session token，所以**用渠道时官方登录掉了也照跑**，只有恢复官方渠道后才会暴露。界面按 `valid` / `refreshable` / `login_required` 三态呈现登录态——**access token 过期不等于需要重新登录**，有 `refresh_token` 时 CLI 下次运行会自行续期，催用户去登是错的。判定口径在 `ModelConfigService.loadGrokAuthStatus`，与 `scripts/probe_grok_auth.py` 的 `classify` 必须一致，改一边要改另一边。登录走 `grok login --device-auth`：非 TTY 下可用（不需要 `forceTTY`），但**输出全在 stderr**，而 `SSHClient.run` 会丢掉 stderr，所以必须用 `makeExecProcess` 自己读。登出实现为删 `auth.json`（实测这是凭据的唯一载体），不走 `grok logout`——后者行为未验证且可能挂在交互确认上。写渠道前会把原 `[models].default` 快照到远端 `~/.grok/.kingagent-state.json`，恢复官方渠道时还原（用户在渠道期间自己改过则不覆盖）。
+
 **线程模型：** `SSHClient` / `AgentBridge` 是 actor，`SessionController` / `HostStore` / `TerminalSession` 是 `@MainActor`。跨边界改 UI 状态走 `Task { @MainActor in ... }`。
 
 **Agent 能力不对称：** 只有 claude 有持久多轮流式会话（`--input-format stream-json`），grok / codex 一律走 `runOnce` 单次调用。`AgentBridge.parseAgentEvents` 按 `AgentKind` 分派，返回 `ParsedAgentLine`（事件 + 只有该行知道的用量数字）；解析不出的行由 `handleStdoutLine` 兜底为纯文本，但 claude 的 `stream_event` 等**协议行标记为 `isProtocol` 后静默丢弃**——开了 `--include-partial-messages` 后每个 token 都是一行，不能被当成噪声刷进聊天区。

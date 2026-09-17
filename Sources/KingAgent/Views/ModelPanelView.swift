@@ -8,8 +8,17 @@ struct ModelPanelView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showChannels = false
     @State private var showRestoreConfirm = false
+    @State private var showGrokLogoutConfirm = false
 
     private var kind: AgentKind { session.selectedAgentKind }
+
+    /// 登录面板由 phase 驱动：开始登录即弹，点关闭即清。真值变化时会结束还在等待的远端进程。
+    private var loginSheetPresented: Binding<Bool> {
+        Binding(
+            get: { session.grokLoginPhase != nil },
+            set: { if !$0 { session.cancelGrokLogin() } }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,6 +32,21 @@ struct ModelPanelView: View {
         .sheet(isPresented: $showChannels) {
             ChannelPanelView(settings: settings)
                 .frame(width: 880, height: 600)
+        }
+        .sheet(isPresented: loginSheetPresented) {
+            GrokLoginSheet(phase: session.grokLoginPhase) { session.cancelGrokLogin() }
+        }
+        .confirmationDialog(
+            "退出 Grok 官方账号？",
+            isPresented: $showGrokLogoutConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("退出登录", role: .destructive) {
+                Task { await session.logoutGrok() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(logoutMessage)
         }
         .onAppear { Task { await session.refreshModel() } }
     }
@@ -259,9 +283,79 @@ struct ModelPanelView: View {
 
     // MARK: Grok：一个渠道 + 一个模型
 
+    /// grok 的官方身份在 `~/.grok/auth.json`，和写进 config.toml 的渠道是两回事：
+    /// 用渠道时模型级 api_key 优先，官方登录掉了也照样能跑，只有恢复官方渠道后才会暴露。
+    @ViewBuilder
+    private var grokAuthSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(
+                "官方登录",
+                hint: "读远端 ~/.grok/auth.json。用渠道时不依赖它，恢复官方渠道后才会用到。"
+            )
+            HStack(spacing: 10) {
+                Text("状态")
+                    .font(.callout)
+                    .frame(width: 64, alignment: .leading)
+                if let auth = session.grokAuthStatus {
+                    Label(authLabel(auth), systemImage: authIcon(auth))
+                        .font(.callout)
+                        .foregroundStyle(authColor(auth))
+                    if let email = auth.email {
+                        Text(email)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("未检测")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if session.grokAuthStatus?.state != .loginRequired {
+                    Button("登出") { showGrokLogoutConfirm = true }
+                        .disabled(session.status != .connected)
+                        .help("删除远端 ~/.grok/auth.json；渠道配置不动")
+                }
+                Button("登录") { session.startGrokLogin() }
+                    .disabled(session.status != .connected)
+                    .help("在远端执行 grok login --device-auth，把设备码显示在这里")
+            }
+            if let auth = session.grokAuthStatus, auth.state != .valid {
+                Text(auth.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func authLabel(_ auth: GrokAuthStatus) -> String {
+        switch auth.state {
+        case .valid: return "已登录"
+        case .refreshable: return "凭据已过期，可自动续期"
+        case .loginRequired: return "未登录"
+        }
+    }
+
+    private func authIcon(_ auth: GrokAuthStatus) -> String {
+        switch auth.state {
+        case .valid: return "checkmark.circle.fill"
+        case .refreshable: return "clock.arrow.circlepath"
+        case .loginRequired: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func authColor(_ auth: GrokAuthStatus) -> Color {
+        switch auth.state {
+        case .valid: return .green
+        case .refreshable: return .orange
+        case .loginRequired: return .red
+        }
+    }
+
     private func grokMapping(_ channel: ModelChannel) -> some View {
         let resolved = settings.grokAPIFormat(channel)
         return VStack(alignment: .leading, spacing: 10) {
+            grokAuthSection
             sectionHeader("模型", hint: "写入 ~/.grok/config.toml 的 [models].default 与 [model.kingagent]")
             HStack(spacing: 10) {
                 Text("默认模型")
@@ -500,6 +594,14 @@ struct ModelPanelView: View {
             session.modelError = error.localizedDescription
             session.modelStatus = "未应用"
         }
+    }
+
+    private var logoutMessage: String {
+        """
+        会删除当前主机上的 ~/.grok/auth.json，也就是 Grok 的官方登录凭据。\
+        渠道配置（~/.grok/config.toml）不动——如果 [models].default 仍指向渠道，\
+        Grok 依然会用渠道运行，只有切回官方模型时才会因为没凭据而需要重新登录。
+        """
     }
 
     private var restoreMessage: String {
