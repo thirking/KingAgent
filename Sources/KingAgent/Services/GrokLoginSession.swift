@@ -27,9 +27,16 @@ actor GrokLoginSession {
     private var email: String?
     private var reportedSignIn = false
     private var done = false
+    /// 远端说过的最后几句。这是个黑盒交互流程，把 CLI 的原话藏起来会让排查无从下手——
+    /// 用户那次「一直停在请求设备码」就因为这个原因看不出到底卡在哪。
+    private var recentLines: [String] = []
+    private var sawDeviceCode = false
 
     /// 设备码窗口通常 300 秒。超过就认定失败，免得界面永远挂着。
     private static let lifetime: Duration = .seconds(300)
+    /// 设备码请求正常几秒就回来。久等不到基本是远端到不了 auth.x.ai，
+    /// 这时候继续转圈只会让人以为界面卡死。
+    private static let deviceCodeDeadline: Duration = .seconds(45)
 
     init(ssh: SSHClient) {
         self.ssh = ssh
@@ -60,6 +67,11 @@ actor GrokLoginSession {
         Task {
             try? await Task.sleep(for: Self.lifetime)
             await self.expireIfRunning()
+        }
+
+        Task {
+            try? await Task.sleep(for: Self.deviceCodeDeadline)
+            await self.failIfNoDeviceCode()
         }
     }
 
@@ -106,8 +118,13 @@ actor GrokLoginSession {
             onEvent?(.signedIn(email: who.isEmpty ? nil : who))
             return
         }
+        if !line.isEmpty {
+            recentLines.append(line)
+            if recentLines.count > 6 { recentLines.removeFirst() }
+        }
         // 链接自带 user_code，以它为准；单独成行的码只是冗余，不单独成事件。
         guard let url = Self.deviceURL(line) else { return }
+        sawDeviceCode = true
         onEvent?(.awaitingAuthorization(url: url, code: Self.userCode(in: url)))
     }
 
@@ -120,8 +137,16 @@ actor GrokLoginSession {
         if status == 0 {
             onEvent?(.signedIn(email: email))
         } else {
-            onEvent?(.failed("grok login 退出码 \(status)；若远端未登录，请在远端终端手动执行 grok login"))
+            // 退出码单独报没有诊断价值：真正的根因在远端自己的那句话里。
+            onEvent?(.failed("grok login 退出码 \(status)。\(remoteTail())"))
         }
+    }
+
+    /// 把远端最近说过的话拼一句，供失败消息用。
+    private func remoteTail() -> String {
+        recentLines.isEmpty
+            ? "远端没有任何输出；若远端未登录，可在远端终端直接执行 grok login 看具体报错。"
+            : "远端输出：" + recentLines.joined(separator: " / ")
     }
 
     private func expireIfRunning() async {
@@ -129,7 +154,20 @@ actor GrokLoginSession {
         done = true
         proc.terminate()
         process = nil
-        onEvent?(.failed("等待授权超时（5 分钟），已结束这次登录"))
+        onEvent?(.failed("等待授权超时（5 分钟），已结束这次登录。\(remoteTail())"))
+        onEvent = nil
+    }
+
+    /// 等了 45 秒还没见到设备码：把远端原话报出来，别让界面无限转圈。
+    private func failIfNoDeviceCode() async {
+        guard !done, !reportedSignIn, !sawDeviceCode else { return }
+        done = true
+        process?.terminate()
+        process = nil
+        onEvent?(.failed(
+            "远端没有返回设备码（已等 45 秒）。\(remoteTail())"
+                + "常见原因是这台主机到不了 auth.x.ai，需要代理。"
+        ))
         onEvent = nil
     }
 

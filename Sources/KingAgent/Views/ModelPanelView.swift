@@ -311,7 +311,8 @@ struct ModelPanelView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if session.grokAuthStatus?.state != .loginRequired {
+                if let state = session.grokAuthStatus?.state,
+                   state == .valid || state == .refreshable {
                     Button("登出") { showGrokLogoutConfirm = true }
                         .disabled(session.status != .connected)
                         .help("删除远端 ~/.grok/auth.json；渠道配置不动")
@@ -333,6 +334,7 @@ struct ModelPanelView: View {
         case .valid: return "已登录"
         case .refreshable: return "凭据已过期，可自动续期"
         case .loginRequired: return "未登录"
+        case .unknown: return "检测失败"
         }
     }
 
@@ -341,6 +343,7 @@ struct ModelPanelView: View {
         case .valid: return "checkmark.circle.fill"
         case .refreshable: return "clock.arrow.circlepath"
         case .loginRequired: return "exclamationmark.triangle.fill"
+        case .unknown: return "questionmark.circle"
         }
     }
 
@@ -349,6 +352,7 @@ struct ModelPanelView: View {
         case .valid: return .green
         case .refreshable: return .orange
         case .loginRequired: return .red
+        case .unknown: return .secondary
         }
     }
 

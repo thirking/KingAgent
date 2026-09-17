@@ -1426,8 +1426,19 @@ final class SessionController: ObservableObject {
             grokAuthStatus = nil
             return
         }
-        grokAuthStatus = try? await ModelConfigService(ssh: ssh, profile: .grok)
-            .loadGrokAuthStatus()
+        do {
+            grokAuthStatus = try await ModelConfigService(ssh: ssh, profile: .grok)
+                .loadGrokAuthStatus()
+        } catch {
+            // 检测失败必须和「确实未登录」分开：把原因留在 detail 里。
+            // 之前这里是 try?，一个解析失误会被吞成「未检测」，看不出到底怎么回事。
+            grokAuthStatus = GrokAuthStatus(
+                state: .unknown,
+                email: nil,
+                expiresAt: nil,
+                detail: "检测失败：\(error.localizedDescription)"
+            )
+        }
     }
 
     /// 拉起远端 `grok login --device-auth`，把设备码推给界面。
