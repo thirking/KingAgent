@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 struct HostOSIcon: View {
     let os: RemoteOSKind?
-    var size: CGFloat = 16
+    var size: CGFloat = 12
 
     /// Loaded once: the set of platform marks is fixed and tiny.
     private static let images: [String: NSImage] = {
@@ -16,7 +16,7 @@ struct HostOSIcon: View {
                   let image = NSImage(contentsOf: url) else { continue }
             // The assets are 192px. AppKit-backed hosts draw the NSImage at its own
             // size and ignore the SwiftUI frame, so it has to carry a point size.
-            image.size = NSSize(width: 16, height: 16)
+            image.size = NSSize(width: 12, height: 12)
             loaded[name] = image
         }
         return loaded

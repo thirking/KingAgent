@@ -347,7 +347,7 @@ struct SidebarView: View {
             if session.busyConversationIDs.contains(conv.id) {
                 ProgressView()
                     .controlSize(.mini)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 28)
             }
         }
         .padding(.vertical, 2)
