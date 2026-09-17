@@ -34,6 +34,9 @@ struct SidebarView: View {
                 hostsSectionHeader
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            settingsRow
+        }
         .onAppear {
             // Expand path to current conversation
             if let cid = session.selectedConversationID,
@@ -42,6 +45,31 @@ struct SidebarView: View {
                 store.expandedProjectIDs.insert(conv.projectID)
             }
         }
+    }
+
+    /// 侧边栏底部：系统设置入口（渠道管理等都在里面）。
+    private var settingsRow: some View {
+        VStack(spacing: 0) {
+            Divider()
+            Button {
+                root.showSystemSettings = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                    Text("设置")
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("系统设置（渠道管理等）")
+        }
+        .background(.bar)
     }
 
     /// Bundled app icon, loaded once. `resizable()` scales it; the source is 1024px.

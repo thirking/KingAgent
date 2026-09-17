@@ -17,6 +17,8 @@ final class AppRoot: ObservableObject {
     /// `showProjectEditor` opened from「添加项目」rather than「编辑项目」, which is what
     /// decides between creating a project and renaming an existing one.
     @Published var isAddingProject = false
+    /// 侧边栏底部「设置」打开的系统设置面板。
+    @Published var showSystemSettings = false
 }
 
 struct ContentView: View {
@@ -73,6 +75,9 @@ struct ContentView: View {
         .sheet(isPresented: $session.showRenameConversation) {
             RenameConversationSheet(store: store, session: session)
         }
+        .sheet(isPresented: $root.showSystemSettings) {
+            SettingsPanelView(settings: root.modelSettings)
+        }
         .onAppear {
             session.bind(store: store)
         }
@@ -94,6 +99,7 @@ struct ContentView: View {
 
                 ChatView(
                     session: session,
+                    modelSettings: root.modelSettings,
                     projectName: store.project(id: conv.projectID)?.name ?? ""
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -202,7 +208,7 @@ struct HeaderView: View {
             }
             .sheet(isPresented: $showModel) {
                 ModelPanelView(session: session, settings: modelSettings)
-                    .frame(width: 900, height: 620)
+                    .frame(width: 780, height: 620)
             }
         }
         .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)

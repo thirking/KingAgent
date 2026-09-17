@@ -1436,6 +1436,26 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// 清掉远端 Claude 的 `model` 指定，回到「不指定模型」。
+    func clearModelPin() async {
+        guard let ssh else {
+            modelError = "主机未连接"
+            modelStatus = "恢复失败"
+            return
+        }
+        modelError = nil
+        modelStatus = "清除模型指定…"
+        let service = ModelConfigService(ssh: ssh, profile: agentKind)
+        do {
+            let paths = try await service.clearClaudeModelPin()
+            await refreshModel()
+            modelStatus = paths.isEmpty ? "远端本来就没有指定模型" : "已清除指定模型（\(paths.joined(separator: "、"))）"
+        } catch {
+            modelError = error.localizedDescription
+            modelStatus = "清除失败"
+        }
+    }
+
     /// 删掉本面板写进远端配置的渠道信息，回到 Agent 内置的官方默认。
     func restoreOfficialChannel() async {
         guard let ssh else {

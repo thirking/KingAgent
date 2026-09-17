@@ -77,7 +77,11 @@ enum ChannelEndpoint {
     }
 }
 
-enum ClaudeSlot: String, Codable, CaseIterable, Identifiable, Sendable {    case opus
+/// Claude Code 的模型别名槽位，对应它的 `ANTHROPIC_DEFAULT_<别名>_MODEL`。
+/// 顺序与 Claude Code `/model` 菜单一致（2.1.270 起是四个别名）。
+enum ClaudeSlot: String, Codable, CaseIterable, Identifiable, Sendable {
+    case opus
+    case fable
     case sonnet
     case haiku
 
@@ -86,6 +90,7 @@ enum ClaudeSlot: String, Codable, CaseIterable, Identifiable, Sendable {    case
     var displayName: String {
         switch self {
         case .opus: return "Opus"
+        case .fable: return "Fable"
         case .sonnet: return "Sonnet"
         case .haiku: return "Haiku"
         }
@@ -95,8 +100,46 @@ enum ClaudeSlot: String, Codable, CaseIterable, Identifiable, Sendable {    case
     var envSuffix: String { rawValue.uppercased() }
 }
 
-struct ChannelModel: Codable, Identifiable, Hashable, Sendable {
-    var id = UUID()
+/// 聊天区模型菜单的一条候选，结构对齐 Claude Code 自己的 `/model`：
+/// 标题是模型名，说明它对应哪个别名。
+struct ComposerModel: Hashable, Identifiable, Sendable {
+    /// 菜单项标识（槽位 rawValue / default / 具体模型名）。
+    let id: String
+    /// 写进远端配置的值；nil 表示清掉 model 键（不指定，跟随 CLI 自己的默认）。
+    let value: String?
+    let label: String
+    let detail: String
+}
+
+/// 渠道里的单行字段（渠道名 / Base URL / API Key / 模型 ID / 显示名）。
+///
+/// 把这些字段做成单行是有意的，但单行输入框粘贴多行文本时**框里只显示第一行、值里却留着换行**，
+/// 用户看不出问题，写进配置后 CLI 会把它当成一个带换行的、不存在的模型名。所以落盘与读盘
+/// 都只取第一行，顺带去掉控制字符。
+enum ChannelFieldSanitizer {
+    static func singleLine(_ raw: String) -> String {
+        let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let scalars = firstLine.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespaces)
+    }
+
+    static func sanitize(_ channel: ModelChannel) -> ModelChannel {
+        var out = channel
+        out.name = singleLine(out.name)
+        out.baseURL = singleLine(out.baseURL)
+        out.apiKey = singleLine(out.apiKey)
+        out.models = out.models.map { model in
+            var cleaned = model
+            cleaned.modelID = singleLine(cleaned.modelID)
+            cleaned.displayName = singleLine(cleaned.displayName)
+            cleaned.reasoningLevels = cleaned.reasoningLevels.map(singleLine).filter { !$0.isEmpty }
+            return cleaned
+        }
+        return out
+    }
+}
+
+struct ChannelModel: Codable, Identifiable, Hashable, Sendable {    var id = UUID()
     /// 实际请求模型 ID（发给上游的那个名字）。
     var modelID: String = ""
     /// 菜单显示名；留空则等于 modelID。
@@ -135,11 +178,29 @@ struct ClaudeChannelConfig: Codable, Hashable, Sendable {
     var channelID: UUID?
     /// 槽位 rawValue → 渠道模型 id。用 String 键，落盘是普通 JSON 对象。
     var slotModelIDs: [String: UUID] = [:]
+    /// 开了 1M 上下文的槽位：写 `ANTHROPIC_DEFAULT_<槽位>_MODEL` 时在模型名后加 `[1M]`，
+    /// Claude Code 据此启用 1M 上下文（发请求时会把标记去掉）。
+    /// 可选，避免旧 models.json 缺这个键时解码失败。
+    var oneMillionSlots: Set<String>? = nil
 
     func modelID(for slot: ClaudeSlot) -> UUID? { slotModelIDs[slot.rawValue] }
 
     mutating func setModelID(_ id: UUID?, for slot: ClaudeSlot) {
         slotModelIDs[slot.rawValue] = id
+    }
+
+    func uses1M(_ slot: ClaudeSlot) -> Bool {
+        oneMillionSlots?.contains(slot.rawValue) ?? false
+    }
+
+    mutating func set1M(_ on: Bool, for slot: ClaudeSlot) {
+        var slots = oneMillionSlots ?? []
+        if on {
+            slots.insert(slot.rawValue)
+        } else {
+            slots.remove(slot.rawValue)
+        }
+        oneMillionSlots = slots.isEmpty ? nil : slots
     }
 }
 
@@ -178,6 +239,11 @@ struct ClaudeChannelPlan: Sendable {
     let baseURL: String
     let apiKey: String
     let mappings: [Mapping]
+
+    /// Claude Code 用模型名后面的 `[1M]` 标记开启 1M 上下文（真正发请求时会去掉标记）。
+    static func claudeModelID(_ modelID: String, oneMillion: Bool) -> String {
+        oneMillion ? modelID + "[1M]" : modelID
+    }
 }
 
 /// Codex：渠道写成 `[model_providers.kingagent]`，模型映射写成 catalog 文件。

@@ -64,8 +64,11 @@ final class ModelSettingsStore: ObservableObject {
     func load() {
         guard let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(File.self, from: data) else { return }
-        channels = file.channels
+        // 修掉历史数据里可能存在的多行字段（单行输入框粘贴多行的产物）。
+        let cleaned = file.channels.map(ChannelFieldSanitizer.sanitize)
+        channels = cleaned
         agents = file.agents
+        if cleaned != file.channels { save() }
     }
 
     func save() {
@@ -82,6 +85,7 @@ final class ModelSettingsStore: ObservableObject {
     }
 
     func upsert(_ channel: ModelChannel) {
+        let channel = ChannelFieldSanitizer.sanitize(channel)
         if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
             channels[idx] = channel
         } else {
@@ -131,7 +135,11 @@ final class ModelSettingsStore: ObservableObject {
         let mappings = ClaudeSlot.allCases.compactMap { slot -> ClaudeChannelPlan.Mapping? in
             guard let model = channel.model(id: agents.claude.modelID(for: slot)),
                   !model.modelID.isEmpty else { return nil }
-            return ClaudeChannelPlan.Mapping(slot: slot, modelID: model.modelID, displayName: model.displayName)
+            return ClaudeChannelPlan.Mapping(
+                slot: slot,
+                modelID: ClaudeChannelPlan.claudeModelID(model.modelID, oneMillion: agents.claude.uses1M(slot)),
+                displayName: model.displayName
+            )
         }
         guard !mappings.isEmpty else { throw ChannelPlanError.noMapping(agent: "Claude Code") }
         return ClaudeChannelPlan(
@@ -161,6 +169,48 @@ final class ModelSettingsStore: ObservableObject {
     /// Grok 实际采用的协议：agent 上有覆盖就用覆盖，否则跟随渠道声明。
     func grokAPIFormat(_ channel: ModelChannel) -> ChannelAPIFormat {
         agents.grok.apiFormatOverride ?? channel.apiFormat
+    }
+
+    // MARK: - 聊天区模型菜单
+
+    /// Claude 的模型菜单，结构对齐 Claude Code 自己的 `/model`：一条「默认」，加上每个配了
+    /// 映射的别名一条（同名模型会重复出现，靠说明区分），当前值不属于以上任何一条时再补一条。
+    /// 一个映射都没配时返回空，调用方回落到内置列表。
+    func claudeComposerModels(current: String) -> [ComposerModel] {
+        guard let channel = channel(id: agents.claude.channelID) else { return [] }
+        var choices: [ComposerModel] = [
+            ComposerModel(id: "default", value: nil, label: "默认（推荐）", detail: ""),
+        ]
+        for slot in ClaudeSlot.allCases {
+            guard let model = channel.model(id: agents.claude.modelID(for: slot)),
+                  !model.modelID.isEmpty else { continue }
+            choices.append(ComposerModel(
+                id: slot.rawValue,
+                value: slot.rawValue,
+                label: model.label,
+                detail: agents.claude.uses1M(slot)
+                    ? "自定义 \(slot.displayName) 模型 · 1M"
+                    : "自定义 \(slot.displayName) 模型"
+            ))
+        }
+        guard choices.count > 1 else { return [] }
+        let key = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty, ClaudeSlot(rawValue: key.lowercased()) == nil,
+           !choices.contains(where: { $0.id == key }) {
+            choices.append(ComposerModel(id: key, value: key, label: key, detail: "当前"))
+        }
+        return choices
+    }
+
+    /// 聊天区 chip 上显示的名字：别名取渠道里配的模型名，未指定就是「默认」。
+    func claudeComposerLabel(current: String) -> String {
+        let key = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return "默认" }
+        guard let slot = ClaudeSlot(rawValue: key.lowercased()),
+              let channel = channel(id: agents.claude.channelID),
+              let model = channel.model(id: agents.claude.modelID(for: slot)),
+              !model.modelID.isEmpty else { return key }
+        return model.label
     }
 
     private func grokAPIBackend(_ channel: ModelChannel) -> String {

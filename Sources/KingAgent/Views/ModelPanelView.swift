@@ -1,26 +1,51 @@
 import SwiftUI
 
-/// 顶栏 `cpu` 打开的模型设置面板：左边是全局渠道，右边按当前对话的 Agent 变形。
+/// 顶栏 `cpu` 打开的模型设置面板：按当前对话的 Agent 变形。渠道本身在「渠道管理」面板里维护。
 struct ModelPanelView: View {
     @ObservedObject var session: SessionController
     @ObservedObject var settings: ModelSettingsStore
 
     @Environment(\.dismiss) private var dismiss
-    @State private var editingChannel: ModelChannel?
-    @State private var isNewChannel = false
+    @State private var showChannels = false
     @State private var showRestoreConfirm = false
 
     private var kind: AgentKind { session.selectedAgentKind }
 
     var body: some View {
-        HStack(spacing: 0) {
-            channelList
-                .frame(width: 240)
+        VStack(spacing: 0) {
+            header
             Divider()
             configPane
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .overlay(alignment: .topTrailing) {
+        .sheet(isPresented: $showChannels) {
+            ChannelPanelView(settings: settings)
+                .frame(width: 880, height: 600)
+        }
+        .onAppear { Task { await session.refreshModel() } }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("模型设置")
+                    .font(.title2.weight(.semibold))
+                Text("\(kind.displayName) · 应用到当前对话所在的主机")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                showChannels = true
+            } label: {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("渠道管理")
             Button {
                 dismiss()
             } label: {
@@ -33,18 +58,10 @@ struct ModelPanelView: View {
             .buttonStyle(.plain)
             .keyboardShortcut(.cancelAction)
             .help("关闭")
-            .padding(10)
         }
-        .padding(12)
-        .sheet(item: $editingChannel) { channel in
-            ChannelEditSheet(channel: channel, isNew: isNewChannel) { saved in
-                settings.upsert(saved)
-                if selectedChannelID == nil {
-                    select(saved)
-                }
-            }
-        }
-        .onAppear { Task { await session.refreshModel() } }
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
     }
 
     // MARK: - 当前 Agent 选中的渠道
@@ -88,127 +105,23 @@ struct ModelPanelView: View {
         }
     }
 
-    // MARK: - 左：渠道列表
-
-    private var channelList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("渠道")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    isNewChannel = true
-                    editingChannel = ModelChannel()
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.plain)
-                .help("添加渠道")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-
-            Divider()
-
-            if settings.channels.isEmpty {
-                Text("还没有渠道")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                Spacer()
-            } else {
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(settings.channels) { channel in
-                            channelRow(channel)
-                        }
-                    }
-                    .padding(6)
-                }
-            }
-
-            Divider()
-
-            Button {
-                isNewChannel = true
-                editingChannel = ModelChannel()
-            } label: {
-                Label("添加渠道", systemImage: "plus")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-        }
-    }
-
-    @ViewBuilder
-    private func channelRow(_ channel: ModelChannel) -> some View {
-        let usable = isUsable(channel)
-        let isSelected = selectedChannelID == channel.id
-        HStack(spacing: 8) {
-            Button {
-                select(channel)
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(channel.enabled ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(channel.name.isEmpty ? "未命名渠道" : channel.name)
-                            .font(.callout)
-                            .lineLimit(1)
-                        Text(usable ? "\(channel.models.count) 个模型" : "不支持 \(kind.displayName)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!usable)
-
-            Button {
-                isNewChannel = false
-                editingChannel = channel
-            } label: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("编辑渠道")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-        }
-        .opacity(usable ? 1 : 0.5)
-    }
-
     // MARK: - 右：按 Agent 变形的配置区
 
     private var configPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("\(kind.displayName) 模型设置")
-                    .font(.title3.weight(.semibold))
-
                 if settings.channels.isEmpty {
-                    Text("先在左侧添加一个渠道（Base URL + API Key + 模型列表），再回来配置模型映射。")
+                    Text("还没有渠道。点右上角的渠道管理，先加一个渠道（Base URL + API Key + 模型列表）。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else if let channel = selectedChannel {
+                    channelPicker
                     channelSummary(channel)
                     Divider()
                     mappingSection(channel)
                 } else {
-                    Text("在左侧选择一个渠道，然后配置模型映射。")
+                    channelPicker
+                    Text("选一个渠道，然后配置模型映射。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -216,7 +129,35 @@ struct ModelPanelView: View {
                 Divider()
                 footer
             }
-            .padding(16)
+            .padding(18)
+        }
+    }
+
+    /// 渠道选择：只列当前 Agent 能用（API 格式兼容）的渠道。
+    private var channelPicker: some View {
+        HStack(spacing: 10) {
+            Text("渠道")
+                .font(.callout)
+                .frame(width: 40, alignment: .leading)
+            Menu {
+                ForEach(settings.channels) { channel in
+                    Button {
+                        select(channel)
+                    } label: {
+                        if channel.id == selectedChannelID {
+                            Label(channel.name.isEmpty ? "未命名渠道" : channel.name, systemImage: "checkmark")
+                        } else {
+                            Text(channel.name.isEmpty ? "未命名渠道" : channel.name)
+                        }
+                    }
+                    .disabled(!isUsable(channel))
+                }
+            } label: {
+                Text(selectedChannel.map { $0.name.isEmpty ? "未命名渠道" : $0.name } ?? "（选择渠道）")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 240)
+            Spacer()
         }
     }
 
@@ -297,7 +238,18 @@ struct ModelPanelView: View {
                     }
                     .frame(width: 220)
 
-                    Text(current?.modelID ?? "—")
+                    Toggle("1M", isOn: Binding(
+                        get: { settings.agents.claude.uses1M(slot) },
+                        set: { on in
+                            settings.agents.claude.set1M(on, for: slot)
+                            settings.save()
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .help("在模型名后加 [1M] 标记，让 Claude Code 对这条映射启用 1M 上下文（真正发请求时会去掉标记）")
+
+                    Text(ClaudeChannelPlan.claudeModelID(current?.modelID ?? "—",
+                                                         oneMillion: settings.agents.claude.uses1M(slot)))
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -570,130 +522,5 @@ struct ModelPanelView: View {
             """
         }
         return target + " 只删本面板写过的键，这些键被覆盖前的原值不会自动还原。"
-    }
-}
-
-// MARK: - 渠道编辑
-
-private struct ChannelEditSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var draft: ModelChannel
-    @State private var revealKey = false
-    private let isNew: Bool
-    private let onSave: (ModelChannel) -> Void
-
-    init(channel: ModelChannel, isNew: Bool, onSave: @escaping (ModelChannel) -> Void) {
-        self._draft = State(initialValue: channel)
-        self.isNew = isNew
-        self.onSave = onSave
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(isNew ? "添加渠道" : "编辑渠道")
-                .font(.title2.weight(.semibold))
-
-            Form {
-                TextField("名称", text: $draft.name, prompt: Text("火山"))
-                TextField("Base URL", text: $draft.baseURL, prompt: Text("https://ark.cn-beijing.volces.com/api/coding"))
-                Picker("API 格式", selection: $draft.apiFormat) {
-                    ForEach(ChannelAPIFormat.allCases) { format in
-                        Text(format.displayName).tag(format)
-                    }
-                }
-                Toggle("启用", isOn: $draft.enabled)
-                if revealKey {
-                    TextField("API Key", text: $draft.apiKey)
-                        .font(.system(.body, design: .monospaced))
-                } else {
-                    SecureField("API Key", text: $draft.apiKey)
-                }
-                Toggle("明文显示 API Key", isOn: $revealKey)
-            }
-            .formStyle(.columns)
-
-            Text("填基础地址即可，版本段由本面板按各 CLI 的约定拼：Claude Code 自己接 /v1/messages，Grok / Codex 的 base URL 会补上 /v1。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Divider()
-
-            HStack {
-                Text("模型列表").font(.headline)
-                Spacer()
-                Text("上下文窗口与思考等级会用于 Codex 的模型目录")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            ScrollView {
-                VStack(spacing: 6) {
-                    ForEach($draft.models) { $model in
-                        modelRow($model)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(height: 180)
-
-            Button {
-                draft.models.append(ChannelModel())
-            } label: {
-                Label("添加模型", systemImage: "plus")
-            }
-
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("保存") {
-                    onSave(draft)
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(24)
-        .frame(width: 680)
-    }
-
-    private func modelRow(_ model: Binding<ChannelModel>) -> some View {
-        HStack(spacing: 6) {
-            TextField("模型 ID", text: model.modelID, prompt: Text("glm-5.2"))
-                .font(.system(.body, design: .monospaced))
-            TextField("显示名", text: model.displayName, prompt: Text("同模型 ID"))
-                .frame(width: 130)
-            TextField("上下文窗口", text: contextText(model), prompt: Text("128000"))
-                .frame(width: 96)
-            TextField("思考等级", text: levelsText(model), prompt: Text("low, medium, high"))
-                .frame(width: 170)
-            Button {
-                draft.models.removeAll { $0.id == model.wrappedValue.id }
-            } label: {
-                Image(systemName: "trash")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func contextText(_ model: Binding<ChannelModel>) -> Binding<String> {
-        Binding(
-            get: { model.wrappedValue.contextWindow.map(String.init) ?? "" },
-            set: { model.wrappedValue.contextWindow = Int($0.trimmingCharacters(in: .whitespaces)) }
-        )
-    }
-
-    private func levelsText(_ model: Binding<ChannelModel>) -> Binding<String> {
-        Binding(
-            get: { model.wrappedValue.reasoningLevels.joined(separator: ", ") },
-            set: {
-                model.wrappedValue.reasoningLevels = $0
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-            }
-        )
     }
 }

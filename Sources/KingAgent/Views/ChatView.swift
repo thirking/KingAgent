@@ -251,6 +251,7 @@ private struct ComposerCircleHover: ViewModifier {
 
 struct ChatView: View {
     @ObservedObject var session: SessionController
+    @ObservedObject var modelSettings: ModelSettingsStore
     let projectName: String
     @State private var previewImage: AttachedImage?
     @State private var slashIndex = 0
@@ -624,31 +625,60 @@ struct ChatView: View {
         session.addComposerImages(images)
     }
 
-    private var modelLabel: String {
-        let name = session.selectedModel.isEmpty
+    /// 菜单候选：配置了渠道就用 Claude Code 那套「按别名列出」的模型名，否则回落到内置列表。
+    private var menuChoices: [ComposerModel] {
+        if session.selectedAgentKind == .claude {
+            let configured = modelSettings.claudeComposerModels(current: currentModelKey)
+            if !configured.isEmpty { return configured }
+        }
+        return (session.modelSnapshot?.availableModels ?? []).map {
+            ComposerModel(id: $0, value: $0, label: $0, detail: "")
+        }
+    }
+
+    /// 远端当前生效的值（可能是别名，也可能是写死的模型名）。
+    private var currentModelKey: String {
+        let raw = session.selectedModel.isEmpty
             ? (session.modelSnapshot?.currentModel ?? "")
             : session.selectedModel
-        return name.isEmpty ? "模型" : name
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isCurrentChoice(_ choice: ComposerModel) -> Bool {
+        choice.value == nil ? currentModelKey.isEmpty : choice.id == currentModelKey
+    }
+
+    private var modelLabel: String {
+        guard session.selectedAgentKind == .claude, !menuChoices.isEmpty else {
+            return currentModelKey.isEmpty ? "模型" : currentModelKey
+        }
+        return modelSettings.claudeComposerLabel(current: currentModelKey)
+    }
+
+    private func chooseModel(_ choice: ComposerModel) {
+        guard let value = choice.value else {
+            Task { await session.clearModelPin() }
+            return
+        }
+        session.selectedModel = value
+        Task { await session.applyRemoteModel() }
     }
 
     private var modelMenu: some View {
-        let models = session.modelSnapshot?.availableModels ?? []
-        let current = session.selectedModel.isEmpty
-            ? (session.modelSnapshot?.currentModel ?? "")
-            : session.selectedModel
+        let choices = menuChoices
         return Menu {
-            if models.isEmpty {
+            if choices.isEmpty {
                 Text("连接后可选模型")
             } else {
-                ForEach(models, id: \.self) { m in
+                ForEach(choices) { c in
                     Button {
-                        session.selectedModel = m
-                        Task { await session.applyRemoteModel() }
+                        chooseModel(c)
                     } label: {
-                        if m == current {
-                            Label(m, systemImage: "checkmark")
+                        let title = c.detail.isEmpty ? c.label : "\(c.label) · \(c.detail)"
+                        if isCurrentChoice(c) {
+                            Label(title, systemImage: "checkmark")
                         } else {
-                            Text(m)
+                            Text(title)
                         }
                     }
                 }
@@ -669,7 +699,7 @@ struct ChatView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .composerHoverChip()
-        .help("切换模型")
+        .help("切换当前模型，写入远端配置的 model 字段。远端若有 ANTHROPIC_MODEL 之类环境变量，会盖过这里的选择——那属于渠道配置的问题")
     }
 
     private var thinkingMenu: some View {

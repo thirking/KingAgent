@@ -252,6 +252,8 @@ struct ModelConfigService {
         let payload: [String: Any] = [
             "baseURL": plan.baseURL,
             "apiKey": plan.apiKey,
+            // 别名集合来自身份源，别在这里硬编码；否则新增别名会被当"非本面板管理"删掉。
+            "slots": ClaudeSlot.allCases.map(\.envSuffix),
             "mappings": plan.mappings.map {
                 ["suffix": $0.slot.envSuffix, "model": $0.modelID, "name": $0.displayName]
             },
@@ -283,9 +285,9 @@ struct ModelConfigService {
                     'ANTHROPIC_CUSTOM_MODEL_OPTION', 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME',
                     'ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION']:
             env.pop(key, None)
-        # 别名默认值只保留本面板管的 opus / sonnet / haiku：其余别名（如 fable）整组清掉，
+        # 别名默认值只保留本面板管的别名：其余别名整组清掉，
         # 本面板管的槽位只保留 _MODEL / _MODEL_NAME，描述类键是上一个模型的残留，一并清掉。
-        keep = ('OPUS', 'SONNET', 'HAIKU')
+        keep = tuple(payload.get('slots') or [])
         for key in list(env.keys()):
             if not key.startswith('ANTHROPIC_DEFAULT_'):
                 continue
@@ -448,6 +450,28 @@ struct ModelConfigService {
     }
 
     // MARK: - 恢复官方渠道
+
+    /// 清掉 `~/.claude/settings.json` 的 `model` 键，回到不指定模型（Claude Code 用它自己的默认）。
+    func clearClaudeModelPin() async throws -> [String] {
+        let py = """
+        import json, os
+        path = os.path.expanduser('~/.claude/settings.json')
+        if not os.path.exists(path):
+            raise SystemExit
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f) or {}
+        if not isinstance(data, dict) or 'model' not in data:
+            raise SystemExit
+        data.pop('model')
+        tmp = path + '.kingagent.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write('\\n')
+        os.replace(tmp, path)
+        print(path)
+        """
+        return pathList(try await runPython(py))
+    }
 
     private func restoreClaude() async throws -> String {
         let py = """
