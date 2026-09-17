@@ -49,27 +49,24 @@ struct SidebarView: View {
 
     /// 侧边栏底部：系统设置入口（渠道管理等都在里面）。
     private var settingsRow: some View {
-        VStack(spacing: 0) {
-            Divider()
-            Button {
-                root.showSystemSettings = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    Text("设置")
-                        .font(.callout)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-                .contentShape(Rectangle())
+        Button {
+            root.showSystemSettings = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13))
+                Text("设置")
+                    .font(.callout)
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .help("系统设置（渠道管理等）")
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .contentShape(Rectangle())
+            .sidebarHoverHighlight(cornerRadius: 8)
         }
-        .background(.bar)
+        .buttonStyle(.plain)
+        .help("系统设置（渠道管理等）")
+        .padding(.all, 8)
     }
 
     /// Bundled app icon, loaded once. `resizable()` scales it; the source is 1024px.
@@ -351,6 +348,7 @@ struct SidebarView: View {
             if session.busyConversationIDs.contains(conv.id) {
                 ProgressView()
                     .controlSize(.mini)
+                    .frame(width: 16, height: 16)
             }
         }
         .padding(.vertical, 2)

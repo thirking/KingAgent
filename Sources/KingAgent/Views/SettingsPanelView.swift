@@ -29,8 +29,6 @@ struct SettingsPanelView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            Divider()
-
             // 面板自带外边距（ChannelPanelView 里有 16），这里不再叠一层。
             TabView {
                 ChannelPanelView(settings: settings)
