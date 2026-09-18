@@ -1200,77 +1200,14 @@ private extension ToolCallRecord {
         case .other: return "wrench"
         }
     }
-
-    /// Model-authored one-liner for the call, e.g. "查找所有未使用的导入".
-    var toolDescription: String? {
-        Self.jsonStringValue(in: input, key: "description").flatMap(Self.trimmedNonEmpty)
-    }
-
-    /// The argument that names the call — shown as the title when there is no `description`.
-    var listLabel: String {
-        let hint = Self.pathHint(from: input)
-        switch category {
-        case .read:
-            return hint.map { "读取 \($0)" } ?? "读取"
-        case .search:
-            return hint.map { "搜索 \($0)" } ?? "搜索"
-        case .edit:
-            return hint.map { "编辑 \($0)" } ?? "编辑"
-        case .run:
-            return hint.map { "运行 \($0)" } ?? "运行命令"
-        case .other:
-            return hint.map { "\(name) \($0)" } ?? name
-        }
-    }
-
-    /// Expanded input half: the model's `description` as a leading `#` line, then the
-    /// argument that identifies the call. Falls back to the raw input when there is no
-    /// recognizable argument key, so the block never hides what was actually sent.
-    var inputBlockText: String {
-        guard !input.isEmpty else { return "" }
-        var lines: [String] = []
-        if let description = toolDescription {
-            lines.append("# \(description)")
-        }
-        lines.append(Self.pathHint(from: input, limit: nil) ?? input)
-        return lines.joined(separator: "\n")
-    }
-
-    private static func pathHint(from input: String, limit: Int? = 48) -> String? {
-        guard !input.isEmpty else { return nil }
-        // `description` is the title, not the identifier — skip it when picking one.
-        let keys = ["command", "cmd", "file_path", "filePath", "path", "notebook_path", "pattern", "query", "glob"]
-        for key in keys {
-            if let value = jsonStringValue(in: input, key: key) {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                guard let limit, trimmed.count > limit else { return trimmed }
-                return "…" + String(trimmed.suffix(limit - 1))
-            }
-        }
-        return nil
-    }
-
-    private static func trimmedNonEmpty(_ text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed
-    }
-
-    private static func jsonStringValue(in text: String, key: String) -> String? {
-        // Input is pretty-printed JSON from the bridge. Parse it instead of regex-matching:
-        // a pattern that stops at the first `"` truncates every command containing a quote.
-        guard let data = text.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let value = object[key] as? String else { return nil }
-        return value
-    }
 }
 
 struct ToolBatchCard: View {
     let tools: [ToolCallRecord]
     @State private var isExpanded = false
     @State private var expandedToolIDs: Set<UUID> = []
+
+    private static let expandAnimation = Animation.easeInOut(duration: 0.22)
 
     private var runningCount: Int {
         tools.filter(\.isRunning).count
@@ -1306,7 +1243,9 @@ struct ToolBatchCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // Header stays a sibling of the list so height animation cannot slide
+        // rows through the title (insertion transitions did, even opacity-only).
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "wrench.and.screwdriver")
                     .font(.system(size: 12))
@@ -1316,20 +1255,26 @@ struct ToolBatchCard: View {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 10))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
-            .onTapGesture { isExpanded.toggle() }
+            .onTapGesture {
+                withAnimation(Self.expandAnimation) {
+                    isExpanded.toggle()
+                }
+            }
+            .zIndex(1)
 
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(tools) { tool in
-                        ToolListRow(
-                            tool: tool,
-                            isExpanded: expandedToolIDs.contains(tool.id)
-                        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(tools) { tool in
+                    ToolListRow(
+                        tool: tool,
+                        isExpanded: expandedToolIDs.contains(tool.id)
+                    ) {
+                        withAnimation(Self.expandAnimation) {
                             if expandedToolIDs.contains(tool.id) {
                                 expandedToolIDs.remove(tool.id)
                             } else {
@@ -1338,8 +1283,11 @@ struct ToolBatchCard: View {
                         }
                     }
                 }
-                .padding(.leading, 24)
             }
+            .padding(.leading, 24)
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipReveal(isExpanded: isExpanded)
         }
     }
 }
@@ -1348,14 +1296,17 @@ private struct ToolListRow: View {
     let tool: ToolCallRecord
     let isExpanded: Bool
     let onToggle: () -> Void
+    /// Keep the detail mounted after the first open so collapse is a height
+    /// clip of real content, not an unmount that also interpolates width.
+    @State private var holdsDetail = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: tool.systemImage)
                     .font(.system(size: 12))
                     .frame(width: 16)
-                Text(tool.toolDescription ?? tool.listLabel)
+                Text(tool.displayTitle)
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -1363,18 +1314,36 @@ private struct ToolListRow: View {
                     ProgressView()
                         .controlSize(.mini)
                 }
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 10))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(.tertiary)
             .contentShape(Rectangle())
-            .onTapGesture(perform: onToggle)
-
-            if isExpanded {
-                tool.detailBody
+            .onTapGesture {
+                if !isExpanded { holdsDetail = true }
+                onToggle()
             }
+            .zIndex(1)
+
+            Group {
+                if holdsDetail {
+                    tool.detailBody
+                        .padding(.top, 8)
+                        .transition(.identity)
+                        // Appear at final size; ClipReveal is what animates (height only).
+                        .transaction { $0.disablesAnimations = true }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipReveal(isExpanded: isExpanded)
         }
         .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            if isExpanded { holdsDetail = true }
+        }
     }
 }
 
@@ -1404,8 +1373,21 @@ private struct ToolDetailBlock: View {
     let kind: Kind
     let text: String
 
+    private var maxHeight: CGFloat {
+        kind == .input ? 200 : 280
+    }
+
+    /// Caption monospaced lines are ~15pt; this column wraps near ~90 chars.
+    /// Decided from the string up front so expand does not measure geometry
+    /// (`onGeometryChange` + `@State` paid a second layout pass on every open).
+    private var scrolls: Bool {
+        let breaks = text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+        let wrapped = text.count / 90
+        return CGFloat(breaks + wrapped + 1) * 15 + 16 > maxHeight
+    }
+
     var body: some View {
-        ScrollView(.vertical) {
+        let scroller = ScrollView(.vertical) {
             Text(text)
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
@@ -1413,11 +1395,21 @@ private struct ToolDetailBlock: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // Without this the block stays height-flexible and a sibling VStack splits the
-        // available height between the input and output blocks, clipping both.
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxHeight: kind == .input ? 200 : 280, alignment: .top)
+
+        Group {
+            if scrolls {
+                // Explicit height: an outer maxHeight alone only clips — it never scrolls.
+                scroller
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: maxHeight, alignment: .top)
+                    .scrollIndicators(.visible)
+            } else {
+                scroller
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, maxHeight: maxHeight, alignment: .top)
+                    .scrollIndicators(.hidden)
+            }
+        }
         .padding(.all, 6)
         .background(kind == .input ? Color.primary.opacity(0.03) : Color.secondary.opacity(0.12))
         .clipShape(RoundedRectangle(cornerRadius: 8))

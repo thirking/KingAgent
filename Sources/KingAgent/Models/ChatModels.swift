@@ -45,6 +45,78 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
     var input: String
     var output: String
     var isRunning: Bool
+    /// Row title and expanded input body, derived from `input` once at init.
+    /// Views must read these — parsing JSON in `body` re-parses every tool on each expand.
+    var displayTitle: String
+    var inputBlockText: String
+
+    init(
+        id: UUID = UUID(),
+        toolUseID: String = "",
+        name: String,
+        input: String,
+        output: String = "",
+        isRunning: Bool
+    ) {
+        self.id = id
+        self.toolUseID = toolUseID
+        self.name = name
+        self.input = input
+        self.output = output
+        self.isRunning = isRunning
+        let derived = Self.deriveDisplay(name: name, input: input)
+        self.displayTitle = derived.title
+        self.inputBlockText = derived.inputBlock
+    }
+
+    /// One JSON parse for both display strings. `pathHint` used to re-parse per key.
+    private static func deriveDisplay(name: String, input: String) -> (title: String, inputBlock: String) {
+        guard !input.isEmpty else {
+            return (title: categoryTitle(name: name, hint: nil), inputBlock: "")
+        }
+        let object = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any]
+        let description = (object?["description"] as? String)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        var hint: String?
+        if let object {
+            for key in ["command", "cmd", "file_path", "filePath", "path", "notebook_path", "pattern", "query", "glob"] {
+                guard let value = object[key] as? String else { continue }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    hint = trimmed
+                    break
+                }
+            }
+        }
+        var blockLines: [String] = []
+        if let description { blockLines.append("# \(description)") }
+        blockLines.append(hint ?? input)
+        return (
+            title: description ?? categoryTitle(name: name, hint: hint),
+            inputBlock: blockLines.joined(separator: "\n")
+        )
+    }
+
+    private static func categoryTitle(name: String, hint: String?) -> String {
+        let shortHint = hint.map { value -> String in
+            let limit = 48
+            guard value.count > limit else { return value }
+            return "…" + String(value.suffix(limit - 1))
+        }
+        switch name.lowercased() {
+        case "read", "view", "ls":
+            return shortHint.map { "读取 \($0)" } ?? "读取"
+        case "glob", "grep", "search", "websearch":
+            return shortHint.map { "搜索 \($0)" } ?? "搜索"
+        case "edit", "write", "multiedit", "notebookedit", "apply_patch", "patch":
+            return shortHint.map { "编辑 \($0)" } ?? "编辑"
+        case "bash", "shell", "execute", "run", "terminal", "powershell":
+            return shortHint.map { "运行 \($0)" } ?? "运行命令"
+        default:
+            return shortHint.map { "\(name) \($0)" } ?? name
+        }
+    }
 }
 
 enum SubagentStatus: String, Codable, Hashable, Sendable {

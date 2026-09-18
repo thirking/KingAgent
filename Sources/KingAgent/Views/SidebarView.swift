@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
-/// Rows are flattened; only conversation rows are selectable. Host/project rows expand/collapse.
+/// Nested tree so expand can height-clip; conversation rows are the only selection.
 struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
@@ -9,25 +9,25 @@ struct SidebarView: View {
 
     /// Collapses the whole host section from the「主机」header row.
     @State private var hostsSectionExpanded = true
+    private static let expandAnimation = Animation.easeInOut(duration: 0.22)
+    private static let rowHeight: CGFloat = 32
+    /// Matches the「主机」header's 12pt inset minus the 4pt label pad, so icons
+    /// sit on the same column as the section title. Extra List insets stacked
+    /// on this and made every row look over-padded.
+    private static let edgeInset: CGFloat = 8
 
     var body: some View {
-        List(selection: Binding(
-            get: { session.selectedConversationID },
-            set: { newValue in
-                guard let newValue else {
-                    session.selectedConversationID = nil
-                    return
-                }
-                if store.conversation(id: newValue) != nil {
-                    session.selectConversation(id: newValue, store: store)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(store.hosts) { host in
+                    hostSubtree(host)
                 }
             }
-        )) {
-            ForEach(visibleRows) { row in
-                rowView(row)
-            }
+            .padding(.horizontal, Self.edgeInset)
+            .padding(.bottom, 8)
+            .containerRelativeFrame(.horizontal, alignment: .topLeading)
+            .clipReveal(isExpanded: hostsSectionExpanded)
         }
-        .listStyle(.sidebar)
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 brandHeader
@@ -94,7 +94,7 @@ struct SidebarView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 10)
     }
@@ -104,14 +104,17 @@ struct SidebarView: View {
     private var hostsSectionHeader: some View {
         HStack(spacing: 6) {
             Button {
-                hostsSectionExpanded.toggle()
+                withAnimation(Self.expandAnimation) {
+                    hostsSectionExpanded.toggle()
+                }
             } label: {
                 HStack(spacing: 5) {
                     Text("主机")
-                        .font(.callout.weight(.medium))
+                        .font(.system(size: 14, weight: .medium))
                         .padding(.horizontal, 4)
-                    Image(systemName: hostsSectionExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10))
+                        .rotationEffect(.degrees(hostsSectionExpanded ? 90 : 0))
                 }
                 .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
@@ -135,93 +138,90 @@ struct SidebarView: View {
             .help("新建主机")
         }
         .padding(.horizontal, 12)
-        .padding(.bottom, 4)
-    }
-
-    private var visibleRows: [SidebarRow] {
-        guard hostsSectionExpanded else { return [] }
-        var rows: [SidebarRow] = []
-        for host in store.hosts {
-            let hostExpanded = store.expandedHostIDs.contains(host.id)
-            rows.append(SidebarRow(payload: .host(host), depth: 0))
-            guard hostExpanded else { continue }
-
-            let projects = store.projects(hostID: host.id)
-            if projects.isEmpty {
-                rows.append(SidebarRow(payload: .emptyHostAction(host), depth: 1))
-                continue
-            }
-
-            for project in projects {
-                let projectExpanded = store.expandedProjectIDs.contains(project.id)
-                rows.append(SidebarRow(payload: .project(project), depth: 1))
-                guard projectExpanded else { continue }
-
-                let convs = store.conversations(projectID: project.id)
-                if convs.isEmpty {
-                    rows.append(SidebarRow(payload: .emptyProjectAction(project), depth: 2))
-                } else {
-                    for conv in convs {
-                        rows.append(SidebarRow(payload: .conversation(conv), depth: 2))
-                    }
-                }
-            }
-        }
-        return rows
+        .padding(.trailing, 4)
     }
 
     @ViewBuilder
-    private func rowView(_ row: SidebarRow) -> some View {
-        switch row.payload {
-        case .host(let host):
+    private func hostSubtree(_ host: HostProfile) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             hostLabel(host)
-                // Host rows only expand/collapse; never change conversation selection.
-                .selectionDisabled()
-        case .project(let project):
-            projectLabel(project)
-                // Project rows only expand/collapse; never change conversation selection.
-                .selectionDisabled()
-                .padding(.leading, 24)
-        case .conversation(let conv):
-            conversationRow(conv)
-                .tag(conv.id)
-                .padding(.leading, 48)
-                .contextMenu {
-                    Button("重命名") {
-                        session.renamingConversationID = conv.id
-                        session.renameConversationTitle = conv.title
-                        session.showRenameConversation = true
+            VStack(alignment: .leading, spacing: 0) {
+                let projects = store.projects(hostID: host.id)
+                if projects.isEmpty {
+                    newConversationButton(leading: 28) {
+                        session.openNewConversationSheet(hostID: host.id)
                     }
-                    Button("删除对话", role: .destructive) {
-                        session.removeConversation(id: conv.id, store: store)
+                } else {
+                    ForEach(projects) { project in
+                        projectSubtree(project)
                     }
                 }
-        case .emptyHostAction(let host):
-            Button {
-                session.openNewConversationSheet(hostID: host.id)
-            } label: {
-                Text("新建对话")
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .sidebarHoverHighlight()
             }
-            .buttonStyle(.borderless)
-            .padding(.leading, 28)
-            .selectionDisabled()
-        case .emptyProjectAction(let project):
-            Button {
-                session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
-            } label: {
-                Text("新建对话")
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .sidebarHoverHighlight()
+            .clipReveal(isExpanded: store.expandedHostIDs.contains(host.id))
+        }
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder
+    private func projectSubtree(_ project: ProjectItem) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            projectLabel(project)
+                .padding(.leading, 24)
+            VStack(alignment: .leading, spacing: 0) {
+                let convs = store.conversations(projectID: project.id)
+                if convs.isEmpty {
+                    newConversationButton(leading: 28) {
+                        session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
+                    }
+                } else {
+                    ForEach(convs) { conv in
+                        conversationItem(conv)
+                    }
+                }
             }
-            .buttonStyle(.borderless)
-            .padding(.leading, 28)
-            .selectionDisabled()
+            .clipReveal(isExpanded: store.expandedProjectIDs.contains(project.id))
+        }
+    }
+
+    private func newConversationButton(leading: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("新建对话")
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .sidebarHoverHighlight()
+        }
+        .buttonStyle(.borderless)
+        .padding(.leading, leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func conversationItem(_ conv: ConversationItem) -> some View {
+        let selected = session.selectedConversationID == conv.id
+        return Button {
+            session.selectConversation(id: conv.id, store: store)
+        } label: {
+            conversationRow(conv, selected: selected)
+                .padding(.leading, 48)
+                .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .selectedContentBackgroundColor))
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("重命名") {
+                session.renamingConversationID = conv.id
+                session.renameConversationTitle = conv.title
+                session.showRenameConversation = true
+            }
+            Button("删除对话", role: .destructive) {
+                session.removeConversation(id: conv.id, store: store)
+            }
         }
     }
 
@@ -237,7 +237,7 @@ struct SidebarView: View {
                     .padding(.horizontal, 4)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
                 toggleHost(host.id)
@@ -274,6 +274,7 @@ struct SidebarView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
     }
 
     @ViewBuilder
@@ -290,7 +291,7 @@ struct SidebarView: View {
                     .padding(.horizontal, 4)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
                 toggleProject(project.id)
@@ -324,7 +325,7 @@ struct SidebarView: View {
         }
         // The hover actions are 28pt tall; pinning the row to the same height stops
         // them from growing it and shifting every row below.
-        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
         .onHover { hovering in
             if hovering {
                 session.hoveredProjectID = project.id
@@ -335,14 +336,15 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func conversationRow(_ conv: ConversationItem) -> some View {
+    private func conversationRow(_ conv: ConversationItem, selected: Bool) -> some View {
         HStack(alignment: .center, spacing: 6) {
             AgentKindIcon(kind: conv.agentKind)
                 // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
                 // White is the system "on accent" contrast in both light and dark.
-                .foregroundStyle(session.selectedConversationID == conv.id ? Color.white : .secondary)
+                .foregroundStyle(selected ? Color.white : .secondary)
             Text(conv.title)
                 .font(.callout)
+                .foregroundStyle(selected ? Color.white : Color.primary)
                 .padding(.horizontal, 4)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -352,23 +354,25 @@ struct SidebarView: View {
                     .frame(width: 28)
             }
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
     }
 
     private func toggleHost(_ id: UUID) {
-        if store.expandedHostIDs.contains(id) {
-            store.expandedHostIDs.remove(id)
-        } else {
-            store.expandedHostIDs.insert(id)
+        withAnimation(Self.expandAnimation) {
+            if store.expandedHostIDs.contains(id) {
+                store.expandedHostIDs.remove(id)
+            } else {
+                store.expandedHostIDs.insert(id)
+            }
         }
     }
 
     private func toggleProject(_ id: UUID) {
-        if store.expandedProjectIDs.contains(id) {
-            store.expandedProjectIDs.remove(id)
-        } else {
-            store.expandedProjectIDs.insert(id)
+        withAnimation(Self.expandAnimation) {
+            if store.expandedProjectIDs.contains(id) {
+                store.expandedProjectIDs.remove(id)
+            } else {
+                store.expandedProjectIDs.insert(id)
+            }
         }
     }
 
@@ -378,30 +382,6 @@ struct SidebarView: View {
         case .connecting: return .yellow
         case .failed: return .red
         case .idle: return Color.secondary.opacity(0.4)
-        }
-    }
-}
-
-/// One flattened visible sidebar row.
-private struct SidebarRow: Identifiable {
-    enum Payload {
-        case host(HostProfile)
-        case project(ProjectItem)
-        case conversation(ConversationItem)
-        case emptyHostAction(HostProfile)
-        case emptyProjectAction(ProjectItem)
-    }
-
-    let payload: Payload
-    let depth: Int
-
-    var id: String {
-        switch payload {
-        case .host(let h): return "h-\(h.id.uuidString)"
-        case .project(let p): return "p-\(p.id.uuidString)"
-        case .conversation(let c): return "c-\(c.id.uuidString)"
-        case .emptyHostAction(let h): return "eh-\(h.id.uuidString)"
-        case .emptyProjectAction(let p): return "ep-\(p.id.uuidString)"
         }
     }
 }
