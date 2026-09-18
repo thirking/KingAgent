@@ -253,7 +253,11 @@ actor AgentBridge {
         case .claude:
             // `--forward-subagent-text` is what puts a subagent's own text/thinking on the
             // stream, tagged with `parent_tool_use_id`. Without it a Task call is opaque.
-            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text"
+            //
+            // `--permission-prompt-tool stdio` is the only way to get `AskUserQuestion` in
+            // print mode: without a host-side prompt surface the CLI does not register the
+            // tool at all, and the model is told the environment does not provide it.
+            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             if let resumeSessionID, !resumeSessionID.isEmpty {
                 base += " --resume \(resumeSessionID)"
@@ -282,6 +286,11 @@ actor AgentBridge {
 
     private func handleStdoutLine(_ line: String) async {
         let parsed = Self.parseAgentEvents(line, kind: agentKind)
+        // A parked `can_use_tool` request blocks the turn until it is answered, so it is dealt
+        // with before anything else on the line.
+        if let request = parsed.permissionRequest {
+            handlePermissionRequest(request)
+        }
         publishContextUsage(from: parsed)
         let events = parsed.events
         if events.isEmpty {
@@ -321,6 +330,75 @@ actor AgentBridge {
                 onEvent?(event)
             }
         }
+    }
+
+    // MARK: - Parked permission requests
+
+    /// Deal with a `can_use_tool` request, which the CLI is parked on until it is answered.
+    ///
+    /// Nothing here may be dropped: an `AskUserQuestion` becomes a panel in the UI, and any
+    /// other tool is allowed outright — the same outcome `--dangerously-skip-permissions`
+    /// gives every tool that never asks. `EnterPlanMode` / `ExitPlanMode` reach this path
+    /// because the prompt surface that buys us `AskUserQuestion` registers them as well.
+    private func handlePermissionRequest(_ request: ParsedPermissionRequest) {
+        guard let questions = request.questions, !questions.isEmpty else {
+            allow(requestID: request.requestID, inputJSON: request.inputJSON)
+            return
+        }
+        onEvent?(.ask(PendingAsk(
+            requestID: request.requestID,
+            inputJSON: request.inputJSON,
+            questions: questions
+        )))
+    }
+
+    /// Hand back the answer to a parked question. `answers` is keyed by the question text —
+    /// the exact string the CLI asked with, which is what it matches on.
+    func answerAsk(_ ask: PendingAsk) async {
+        guard !ask.answers.isEmpty else { return }
+        allow(requestID: ask.requestID, inputJSON: ask.inputJSON, patch: ["answers": ask.answers])
+    }
+
+    /// Dismiss a parked question without answering. The CLI hands the model a failed tool
+    /// result carrying `message`, and the turn carries on with the model deciding for itself.
+    func skipAsk(requestID: String) async {
+        writeControlResponse([
+            "type": "control_response",
+            "response": [
+                "subtype": "success",
+                "request_id": requestID,
+                "response": [
+                    "behavior": "deny",
+                    "message": "用户跳过了这个提问，未作回答。",
+                ],
+            ],
+        ])
+    }
+
+    /// The call's own input is echoed back untouched: the rewritten input has to satisfy the
+    /// same schema it arrived in, so only the answers are added to it.
+    private func allow(requestID: String, inputJSON: String, patch: [String: Any] = [:]) {
+        var input = (try? JSONSerialization.jsonObject(with: Data(inputJSON.utf8))) as? [String: Any] ?? [:]
+        for (key, value) in patch { input[key] = value }
+        writeControlResponse([
+            "type": "control_response",
+            "response": [
+                "subtype": "success",
+                "request_id": requestID,
+                "response": [
+                    "behavior": "allow",
+                    "updatedInput": input,
+                ],
+            ],
+        ])
+    }
+
+    /// Control frames go down the same stdin as user messages. A missing process means the
+    /// turn is already over — the panel waiting on it is cleared by `done` / `error`.
+    private func writeControlResponse(_ payload: [String: Any]) {
+        guard isRunning, processAlive, let stdinHandle, var line = jsonString(payload) else { return }
+        line += "\n"
+        try? stdinHandle.write(contentsOf: Data(line.utf8))
     }
 
     /// The CLI's own counts are authoritative. Anything counted between two of its reports is a
@@ -499,6 +577,26 @@ actor AgentBridge {
             default:
                 return ParsedAgentLine(events: [.system("system:\(subtype)")])
             }
+        case "control_request":
+            // The host-side prompt surface that `--permission-prompt-tool stdio` turns on:
+            // it asks before a tool runs and parks the turn. Only `can_use_tool` concerns us.
+            guard let request = obj["request"] as? [String: Any],
+                  request["subtype"] as? String == "can_use_tool" else {
+                return ParsedAgentLine(isProtocol: true)
+            }
+            let toolName = request["tool_name"] as? String ?? ""
+            let input = request["input"] as? [String: Any]
+            return ParsedAgentLine(
+                permissionRequest: ParsedPermissionRequest(
+                    requestID: obj["request_id"] as? String ?? "",
+                    // Re-encoded rather than kept as a dictionary so the parsed line stays
+                    // `Sendable`; an answer echoes this straight back to the CLI.
+                    inputJSON: input.map { stringify($0) } ?? "{}",
+                    questions: toolName == "AskUserQuestion" ? Self.askQuestions(from: input) : nil
+                ),
+                // Recognized protocol: the line itself is not something to show.
+                isProtocol: true
+            )
         case "assistant":
             var out: [RemoteAgentEvent] = []
             // A parent id means this line came out of a subagent, not the main loop.
@@ -666,6 +764,30 @@ actor AgentBridge {
         return (label, subagentType, prompt)
     }
 
+    /// `AskUserQuestion` 的入参：要问用户的每个问题及其选项。认不出 `questions` 就返回 nil
+    /// ——这种请求没有可画的东西，让调用方按普通工具处理。
+    private static func askQuestions(from input: [String: Any]?) -> [AgentAskQuestion]? {
+        guard let entries = input?["questions"] as? [[String: Any]] else { return nil }
+        let questions = entries.compactMap { entry -> AgentAskQuestion? in
+            guard let text = entry["question"] as? String, !text.isEmpty else { return nil }
+            let options = (entry["options"] as? [[String: Any]] ?? []).compactMap {
+                option -> AgentAskOption? in
+                guard let label = option["label"] as? String, !label.isEmpty else { return nil }
+                return AgentAskOption(
+                    label: label,
+                    description: option["description"] as? String ?? ""
+                )
+            }
+            return AgentAskQuestion(
+                question: text,
+                header: entry["header"] as? String ?? "",
+                multiSelect: entry["multiSelect"] as? Bool ?? false,
+                options: options
+            )
+        }
+        return questions.isEmpty ? nil : questions
+    }
+
     /// `TodoWrite` 的入参带整份清单，所以每次下发都整体替换。认不出 `todos` 就返回 nil
     /// （别的工具、或格式变了的 Claude 版本），界面按「没有任务列表」处理。
     private static func todoItems(from input: [String: Any]?) -> [TodoItem]? {
@@ -794,6 +916,8 @@ actor AgentBridge {
 /// this line knows, so the parsers stay pure and the bridge owns the running state.
 struct ParsedAgentLine {
     var events: [RemoteAgentEvent] = []
+    /// A `can_use_tool` request the CLI is parked on, when this line carries one.
+    var permissionRequest: ParsedPermissionRequest?
     /// Prompt size from `message_start` — partial, held until the call closes.
     var provisionalPromptTokens: Int?
     /// Prompt size from `message_delta`, the figure that closes an API call.
@@ -808,6 +932,17 @@ struct ParsedAgentLine {
     var streamedChars = 0
     /// The line is recognized protocol, so an empty `events` is not unparsed noise.
     var isProtocol = false
+}
+
+/// A `can_use_tool` control request: the CLI is waiting for the host to allow or deny a tool
+/// before the turn can move on. Only `AskUserQuestion` can be put to the user here; everything
+/// else is allowed on the spot.
+struct ParsedPermissionRequest: Sendable {
+    var requestID: String
+    /// The call's `input`, re-encoded so an answer can echo it back.
+    var inputJSON: String
+    /// The questions to ask, or nil when this is not an `AskUserQuestion` request.
+    var questions: [AgentAskQuestion]?
 }
 
 /// Thread-safe line accumulator for process pipes.

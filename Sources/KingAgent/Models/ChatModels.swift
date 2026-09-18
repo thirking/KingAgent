@@ -158,6 +158,46 @@ struct ContextUsage: Equatable, Sendable {
     }
 }
 
+/// One option of an `AskUserQuestion` prompt.
+struct AgentAskOption: Hashable, Sendable {
+    var label: String
+    var description: String
+}
+
+/// One question of an `AskUserQuestion` call.
+struct AgentAskQuestion: Hashable, Sendable {
+    var question: String
+    var header: String
+    var multiSelect: Bool
+    var options: [AgentAskOption]
+}
+
+/// An `AskUserQuestion` call the remote CLI is parked on, waiting for the user to answer.
+///
+/// Transient by design: it exists only while the process that asked it is running and is never
+/// written to `tree.json`. It does live in the conversation workspace, so switching
+/// conversations and back does not lose a question the CLI is still blocked on.
+///
+/// One of these covers one call. A single turn can park more than one (the model may issue two
+/// `AskUserQuestion` calls in parallel), and each needs its own answer.
+struct PendingAsk: Hashable, Sendable {
+    /// The `control_request` id, quoted back with the answer.
+    var requestID: String
+    /// The call's original input, echoed back untouched alongside the answers.
+    var inputJSON: String
+    var questions: [AgentAskQuestion]
+    /// Which question is on screen. One call may park several; they are asked one at a time.
+    var index: Int = 0
+    /// Answers so far, keyed by question text — the exact string the CLI matches on.
+    var answers: [String: String] = [:]
+
+    var current: AgentAskQuestion? {
+        questions.indices.contains(index) ? questions[index] : nil
+    }
+
+    var isLastQuestion: Bool { index + 1 >= questions.count }
+}
+
 /// A subagent's own output, split out from the parent turn. Claude Code forwards it as
 /// ordinary assistant/user messages tagged with the Task call's `parent_tool_use_id`.
 enum SubagentEvent: Sendable {
@@ -187,4 +227,6 @@ enum RemoteAgentEvent: Sendable {
     case subagent(SubagentEvent)
     /// Claude `TodoWrite` 的整份清单；每次都是全量，直接替换上一份。
     case todoList([TodoItem])
+    /// Claude 用 `AskUserQuestion` 向用户提问，CLI 正停在这个请求上等答复。
+    case ask(PendingAsk)
 }

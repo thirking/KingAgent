@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 一条消息分成若干片段渲染：正文片段进**一个** NSTextView（跨段落选择靠它），代码块是独立视图
-/// （单个文本视图里没法让代码块横向滚动）。
+/// 一条消息分成若干片段渲染：正文片段进**一个** NSTextView（跨段落选择靠它），代码块是独立视图/// （单个文本视图里没法让代码块横向滚动）。
 ///
 /// 早先每个 markdown 块各是一个 SwiftUI `Text`，而 `textSelection` 的作用域就是那个 Text，
 /// 拖拽选不到相邻块里去——表现就是「一次只能选中一段」。正文合成一个 NSTextView 之后，
@@ -391,7 +390,30 @@ private enum MarkdownRenderer {
             return codeLines(code, color: color)
         case .table(let header, let alignments, let rows):
             return table(header: header, alignments: alignments, rows: rows, color: color)
+        case .rule:
+            return ruleLine(color: color)
         }
+    }
+
+    /// 分隔线：一行带上下留白的横线，靠一个 tab 撑满正文字宽，用删除线画出来。
+    ///
+    /// 制表位要显式给：默认制表位间隔是 0，`tabStops` 留空时 tab 只占一个字符宽（也就画成
+    /// 一个点）。把默认间隔设成 28pt 并铺满整行，tab 才会一直跑到正文右边缘。
+    private static func ruleLine(color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        MarkdownLineSpacing.apply(to: style, font: bodyFont)
+        style.paragraphSpacing = 12
+        style.defaultTabInterval = 28
+        style.tabStops = (1...40).map {
+            NSTextTab(textAlignment: .left, location: CGFloat($0) * 28)
+        }
+        return NSAttributedString(string: "\t\n", attributes: [
+            .font: bodyFont,
+            .foregroundColor: color,
+            .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+            .strikethroughColor: NSColor.separatorColor,
+            .paragraphStyle: style,
+        ])
     }
 
     private static func bullets(_ items: [String], color: NSColor) -> NSAttributedString {
@@ -402,6 +424,8 @@ private enum MarkdownRenderer {
             style.headIndent = 16
             style.tabStops = [NSTextTab(textAlignment: .left, location: 16)]
             style.paragraphSpacing = index == items.count - 1 ? 0 : 6
+            // 逐段的样式要盖到段末换行符上。跟着 `line()` 走的话，多段块的末段换行符会顶着
+            // 调用方给整块设的块间距（多余空行），而第一段那个换行符反而把行距丢了。
             let paragraph = NSMutableAttributedString()
             paragraph.append(NSAttributedString(string: "•\t", attributes: [
                 .font: bodyFont,
@@ -643,6 +667,8 @@ private enum MarkdownParser {
         case paragraph(String)
         case bullets([String])
         case table(header: [String], alignments: [ColumnAlignment], rows: [[String]])
+        /// `---` 分隔线：块级元素，不并进相邻段落。
+        case rule
     }
 
     enum ColumnAlignment: Hashable {
@@ -653,6 +679,8 @@ private enum MarkdownParser {
     static func topSpacing(before block: Block) -> CGFloat {
         switch block {
         case .heading: return 20
+        // 分隔线上方没东西可分隔，留白交给前一块的下边距，否则会叠出一道空行。
+        case .rule: return 0
         default: return 12
         }
     }
@@ -739,6 +767,9 @@ private enum MarkdownParser {
         var bullets: [String] = []
         var fence: Fence?
         var codeLines: [String] = []
+        /// Last line seen, blanks included. A blank line only ends a list or a paragraph when
+        /// the next non-blank line says so — models routinely space list items out.
+        var previousWasBlank = false
 
         func flushParagraph() {
             let t = paragraph.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -759,14 +790,20 @@ private enum MarkdownParser {
         var pendingTable: [String] = []
 
         func flushTable() {
-            guard let table = parseTable(pendingTable) else {
-                paragraph.append(contentsOf: pendingTable)
-                pendingTable.removeAll()
+            // A blank line inside a table is just spacing, so the table stays open until a line
+            // that cannot belong to it arrives. Once flushed, the rows are kept and put back
+            // verbatim when the header turned out not to be a header — otherwise a stray table
+            // silently drops its rows from the transcript.
+            let wasPending = !pendingTable.isEmpty
+            let collected = pendingTable
+            pendingTable.removeAll()
+            guard wasPending else { return }
+            guard let table = parseTable(collected) else {
+                paragraph.append(contentsOf: collected)
                 return
             }
             flushAll()
             blocks.append(table)
-            pendingTable.removeAll()
         }
 
         for rawLine in source.components(separatedBy: "\n") {
@@ -790,43 +827,61 @@ private enum MarkdownParser {
 
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
-                flushTable()
-                flushAll()
+                // A blank line is spacing. It ends a table (handled above), and a list or a
+                // paragraph only if the next non-blank line is not a continuation of it.
+                previousWasBlank = true
                 continue
             }
             if !pendingTable.isEmpty, trimmed.contains("|") {
                 pendingTable.append(line)
+                previousWasBlank = false
                 continue
             }
             flushTable()
+            // A horizontal rule is a block between the surrounding text, never glued to it.
+            if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "-" || $0 == "*" || $0 == "_" }) {
+                flushAll()
+                blocks.append(.rule)
+                previousWasBlank = false
+                continue
+            }
             if trimmed.hasPrefix("### ") {
                 flushAll()
                 blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+                previousWasBlank = false
                 continue
             }
             if trimmed.hasPrefix("## ") {
                 flushAll()
                 blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+                previousWasBlank = false
                 continue
             }
             if trimmed.hasPrefix("# ") {
                 flushAll()
                 blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+                previousWasBlank = false
                 continue
             }
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushParagraph()
+                // A list carries on across blank lines — models space their bullets out.
+                if bullets.isEmpty { flushParagraph() }
                 bullets.append(String(trimmed.dropFirst(2)))
+                previousWasBlank = false
                 continue
             }
             if trimmed.hasPrefix("1. ") || trimmed.range(of: #"^\d+\. "#, options: .regularExpression) != nil {
-                flushParagraph()
+                if bullets.isEmpty { flushParagraph() }
                 if let dot = trimmed.firstIndex(of: ".") {
                     bullets.append(String(trimmed[trimmed.index(after: dot)...]).trimmingCharacters(in: .whitespaces))
                 }
+                previousWasBlank = false
                 continue
             }
-            flushBullets()
+            // Prose. A blank line before it starts a new paragraph; without one it continues
+            // the line above (soft wrap).
+            if previousWasBlank || !bullets.isEmpty { flushAll() }
+            previousWasBlank = false
             if trimmed.contains("|") {
                 flushAll()
                 pendingTable = [line]

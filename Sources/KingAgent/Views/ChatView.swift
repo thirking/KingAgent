@@ -261,6 +261,9 @@ struct ChatView: View {
     /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
     /// invalidate the view, and the onChange closures read it at call time.
     @State private var follow = ChatScrollFollow()
+    /// 提问面板盖在消息区上的高度上限。滚动区底部要留同样的空，最新消息才不会垫在面板下面。
+    private static let askPanelMaxHeight: CGFloat = 360
+    private static let askPanelBottomPadding: CGFloat = 8
 
     private var slashCatalog: [SlashCommand] {
         SlashCommands.resolved(remoteNames: session.remoteSlashCommandNames)
@@ -292,18 +295,36 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if chatRows.isEmpty && session.liveThinking.isEmpty {
-                emptyState
-            } else {
-                transcript
+            Group {
+                if chatRows.isEmpty && session.liveThinking.isEmpty {
+                    emptyState
+                } else {
+                    transcript
+                }
+            }
+            // 提问面板盖在消息区底部。它的理想高度是问题全文加全部选项，塞进主 VStack
+            // 会把窗口撑出屏幕，输入框跟着被顶没。overlay 不参与父视图的理想尺寸。
+            .overlay(alignment: .bottom) {
+                if let ask = session.pendingAsk {
+                    AskQuestionPanel(
+                        ask: ask,
+                        onAnswer: { session.answerAsk($0) },
+                        onSkip: { session.skipAsk() }
+                    )
+                    .frame(maxWidth: MarkdownBody.maxContentWidth)
+                    .frame(maxHeight: Self.askPanelMaxHeight)
+                    .padding(.horizontal, 16)
+                    .padding(.trailing, scrollerInset)
+                    .padding(.bottom, Self.askPanelBottomPadding)
+                }
             }
 
-            // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：工具调用、
-            // 正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，用户才一眼知道还在跑。
             if session.isAgentBusy {
+                // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：
+                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，
+                // 用户才一眼知道还在跑。
                 AgentRunningView(thinking: session.liveThinking)
                     .padding(.bottom, 8)
-                    // 与输入框共用同一条内容列（含让出传统滚动条宽度的 trailing），否则两者左右错开。
                     .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
@@ -345,8 +366,9 @@ struct ChatView: View {
                 .padding(16)
                 // Follow target at the true content bottom: anchoring to the last row's
                 // bottom stops 16pt short of the padded edge, so the knob never reached max.
+                // 提问面板盖在可视区底部时多留一块，滚到底才能把最新消息送到面板上方。
                 Color.clear
-                    .frame(height: 1)
+                    .frame(height: session.pendingAsk == nil ? 1 : Self.askPanelMaxHeight + Self.askPanelBottomPadding)
                     .id("chat-bottom")
             }
             .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
@@ -390,6 +412,9 @@ struct ChatView: View {
             // offset 没变，上面那段跟随逻辑察觉不到。一个只调工具、迟迟不出正文的 turn 里没有
             // 别的事件来带动滚动，只能在这里补一次。
             .onChange(of: session.isAgentBusy) { _, _ in
+                scrollToLatest(proxy)
+            }
+            .onChange(of: session.pendingAsk != nil) { _, _ in
                 scrollToLatest(proxy)
             }
         }

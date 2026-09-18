@@ -54,6 +54,10 @@ struct ConversationWorkspace {
     var gitState: RemoteGitState? = nil
     /// Agent 最近一次 `TodoWrite` 下发的清单；空表示这个 Agent 不报任务列表。
     var todos: [TodoItem] = []
+    /// 进行中的 `AskUserQuestion`，先进先出；空表示没有。跟着 workspace 走，但不落盘——提问
+    /// 只对提出它的那个进程有效，App 重启后远端会话已经换了。一轮里可以并行挂起多个（模型
+    /// 可能同时发两个 `AskUserQuestion`），所以是队列而不是单个。
+    var pendingAsks: [PendingAsk] = []
 }
 
 @MainActor
@@ -111,6 +115,11 @@ final class SessionController: ObservableObject {
     @Published var gitState: RemoteGitState?
     /// Agent 最近一次 `TodoWrite` 下发的清单。
     @Published var todos: [TodoItem] = []
+    /// Claude 用 `AskUserQuestion` 提的问题。CLI 停在那些请求上，全部答完这一轮才会继续。
+    @Published var pendingAsks: [PendingAsk] = []
+
+    /// 面板上正在问的那一个。
+    var pendingAsk: PendingAsk? { pendingAsks.first }
     /// 提交 / 推送进行中，面板据此禁用按钮。瞬态，不进 workspace——操作是几秒钟的事。
     @Published var gitActionInFlight = false
     /// 进行中的长耗时说明（例如正在让 Agent 写提交信息）。瞬态，同上。
@@ -404,7 +413,8 @@ final class SessionController: ObservableObject {
             openSubagentID: openSubagentID,
             showSubagentPanel: showSubagentPanel,
             gitState: gitState,
-            todos: todos
+            todos: todos,
+            pendingAsks: pendingAsks
         )
     }
 
@@ -460,6 +470,7 @@ final class SessionController: ObservableObject {
         showSubagentPanel = s.showSubagentPanel && openSubagentID != nil
         gitState = s.gitState
         todos = s.todos
+        pendingAsks = s.pendingAsks
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
@@ -871,6 +882,8 @@ final class SessionController: ObservableObject {
         bridgeIsStarted = false
         isAgentBusy = false
         liveThinking = ""
+        // 提问跟着进程走：进程停了就没有可回答的对象了。
+        pendingAsks = []
         flushStreamBuffer()
         Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
         saveWorkspaceIfNeeded()
@@ -1045,6 +1058,7 @@ final class SessionController: ObservableObject {
             )
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
+            snap.pendingAsks = []
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .done:
@@ -1054,6 +1068,8 @@ final class SessionController: ObservableObject {
                 messages: &snap.chatMessages,
                 status: .done
             )
+            // A turn that ended cannot still be waiting on a question.
+            snap.pendingAsks = []
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .slashCommands:
@@ -1062,6 +1078,8 @@ final class SessionController: ObservableObject {
             snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         case .todoList(let items):
             snap.todos = items
+        case .ask(let ask):
+            snap.pendingAsks.append(ask)
         }
         workspaces[conversationID] = snap
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
@@ -1149,12 +1167,15 @@ final class SessionController: ObservableObject {
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
             liveThinking = ""
             appendSystem(Self.compactError(e), isError: true)
+            pendingAsks = []
             compactTipID = nil
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .done)
             liveThinking = ""
+            // A turn that ended cannot still be waiting on a question.
+            pendingAsks = []
             compactTipID = nil
             isAgentBusy = false
         case .slashCommands(let names):
@@ -1163,6 +1184,8 @@ final class SessionController: ObservableObject {
             contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         case .todoList(let items):
             todos = items
+        case .ask(let ask):
+            pendingAsks.append(ask)
         }
     }
 
@@ -1266,6 +1289,37 @@ final class SessionController: ObservableObject {
         }
         messages[idx] = msg
         return true
+    }
+
+    // MARK: - AskUserQuestion
+
+    /// Record the answer to the question on screen and move on: to the next question of the
+    /// same call, or back to the CLI once every one of them is answered. A second parked call
+    /// then takes the panel.
+    func answerAsk(_ answer: String) {
+        guard var ask = pendingAsks.first, let current = ask.current else { return }
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        ask.answers[current.question] = trimmed
+        guard ask.isLastQuestion else {
+            pendingAsks[0] = ask
+            saveWorkspaceIfNeeded()
+            return
+        }
+        pendingAsks.removeFirst()
+        saveWorkspaceIfNeeded()
+        let target = bridge
+        Task { await target?.answerAsk(ask) }
+    }
+
+    /// Dismiss the call on screen without answering. Claude is told the user skipped it and
+    /// decides for itself; a second parked call then takes the panel.
+    func skipAsk() {
+        guard !pendingAsks.isEmpty else { return }
+        let ask = pendingAsks.removeFirst()
+        saveWorkspaceIfNeeded()
+        let target = bridge
+        Task { await target?.skipAsk(requestID: ask.requestID) }
     }
 
     // MARK: - Subagents
