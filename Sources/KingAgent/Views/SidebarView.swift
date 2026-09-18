@@ -338,7 +338,9 @@ struct SidebarView: View {
     private func conversationRow(_ conv: ConversationItem) -> some View {
         HStack(alignment: .center, spacing: 6) {
             AgentKindIcon(kind: conv.agentKind)
-                .foregroundStyle(session.selectedConversationID == conv.id ? Color.accentColor : .secondary)
+                // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
+                // White is the system "on accent" contrast in both light and dark.
+                .foregroundStyle(session.selectedConversationID == conv.id ? Color.white : .secondary)
             Text(conv.title)
                 .font(.callout)
                 .padding(.horizontal, 4)
