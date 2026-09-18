@@ -149,11 +149,13 @@ struct ChannelPanelView: View {
                         } else {
                             SecureField("API Key", text: b.apiKey)
                         }
+                        TextField("代理", text: proxyText(b), prompt: Text("http://192.168.1.10:7897"))
+                            .font(.system(.body, design: .monospaced))
                         Toggle("明文显示 API Key", isOn: $revealKey)
                     }
                     .formStyle(.columns)
 
-                    Text("填基础地址即可，版本段由本面板按各 CLI 的约定拼：Claude Code 自己接 /v1/messages，Grok / Codex 的 base URL 会补上 /v1。")
+                    Text("填基础地址即可，版本段由本面板按各 CLI 的约定拼：Claude Code 自己接 /v1/messages，Grok / Codex 的 base URL 会补上 /v1。代理当前只对 Grok 生效：访问该渠道时注入 HTTPS_PROXY/ALL_PROXY，留空直连；地址必须从远端主机可达。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -234,6 +236,17 @@ struct ChannelPanelView: View {
         Binding(
             get: { model.wrappedValue.contextWindow.map(String.init) ?? "" },
             set: { model.wrappedValue.contextWindow = Int($0.trimmingCharacters(in: .whitespaces)) }
+        )
+    }
+
+    /// 代理是 optional 字段，界面按「空串 = 未设置」换算。
+    private func proxyText(_ channel: Binding<ModelChannel>) -> Binding<String> {
+        Binding(
+            get: { channel.wrappedValue.proxyURL ?? "" },
+            set: {
+                let cleaned = $0.trimmingCharacters(in: .whitespaces)
+                channel.wrappedValue.proxyURL = cleaned.isEmpty ? nil : cleaned
+            }
         )
     }
 

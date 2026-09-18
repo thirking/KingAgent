@@ -99,6 +99,9 @@ final class SessionController: ObservableObject {
     @Published var modelError: String?
     /// grok 官方登录态；nil 表示尚未检测。身份在 `~/.grok/auth.json`，与渠道配置无关。
     @Published var grokAuthStatus: GrokAuthStatus?
+    /// 渠道与代理设置的来源，`attach(_:)` 注入。代理是每次 spawn grok 都要读的动态值，
+    /// 走不了 plan 参数那种一次性通道。
+    var modelSettings: ModelSettingsStore?
     /// 进行中的 grok 登录；nil 表示没有。瞬态状态，不进 workspace——登录是面板
     /// 打开期间的事，跨对话没有意义。
     @Published var grokLoginPhase: GrokLoginPhase?
@@ -192,6 +195,12 @@ final class SessionController: ObservableObject {
 
     func bind(store: HostStore) {
         self.store = store
+    }
+
+    /// 渠道与代理设置的来源。代理是每次 spawn grok 都要读的动态值，走不了 plan 参数
+    /// 那种一次性通道；强引用即可——与 AppRoot 同生命周期，无环。
+    func attach(_ settings: ModelSettingsStore) {
+        modelSettings = settings
     }
 
     /// `isAgentBusy` describes whichever conversation is active *now*, so every write to it is
@@ -567,6 +576,7 @@ final class SessionController: ObservableObject {
             }
             if bridge == nil {
                 bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
+                await bridge?.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
             }
             await refreshFiles()
             await refreshModel()
@@ -595,6 +605,7 @@ final class SessionController: ObservableObject {
             }
             ssh = client
             bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
+            await bridge?.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
             remoteFS = RemoteFS(ssh: client, profile: host)
             let term = TerminalSession(profile: host, controlPath: client.controlPath)
             terminals = [term]
@@ -858,6 +869,10 @@ final class SessionController: ObservableObject {
                     isAgentBusy = false
                 }
             case .grok, .codex:
+                if agentKind == .grok {
+                    // 每次发送前同步，面板里改了代理立即生效，不必重连。
+                    await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+                }
                 try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                 isAgentBusy = false
             }
@@ -1489,7 +1504,7 @@ final class SessionController: ObservableObject {
         guard let ssh else { return }
         modelError = nil
         modelStatus = "读取远程配置…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind)
+        let service = ModelConfigService(ssh: ssh, profile: agentKind, grokProxyURL: modelSettings?.grokEffectiveProxyURL)
         do {
             let snap = try await service.loadSnapshot()
             modelSnapshot = snap
@@ -1533,7 +1548,7 @@ final class SessionController: ObservableObject {
         grokLoginPhase = .starting
         Task {
             do {
-                try await login.start { [weak self] phase in
+                try await login.start(proxyURL: modelSettings?.grokOfficialProxyURL) { [weak self] phase in
                     Task { @MainActor in
                         guard let self else { return }
                         self.grokLoginPhase = phase
@@ -1639,6 +1654,13 @@ final class SessionController: ObservableObject {
         let service = ModelConfigService(ssh: ssh, profile: agentKind)
         do {
             let paths = try await service.restoreOfficialConfiguration()
+            // grok 的官方模式有本地状态（登录/代理面板）：只清远端配置、不清本地选择的话，
+            // 面板会继续停在渠道模式，看起来「恢复没生效」。按下恢复就是明确要去官方。
+            if agentKind == .grok {
+                modelSettings?.agents.grok.channelID = nil
+                modelSettings?.agents.grok.modelID = nil
+                modelSettings?.save()
+            }
             await refreshModel()
             modelStatus = paths.isEmpty
                 ? "已经是官方渠道，无需修改"
@@ -1704,6 +1726,10 @@ final class SessionController: ObservableObject {
     /// 进行的流式回合，也不会把这次总结记进对话上下文。
     private func generateCommitMessage(includeUnstaged: Bool, path: String) async -> String? {
         guard let bridge else { return nil }
+        if agentKind == .grok {
+            // 中间可能没发过消息，这里也要刷新，改完代理立即生效。
+            await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+        }
         do {
             let raw = try await bridge.oneShotText(
                 prompt: Self.commitMessagePrompt(includeUnstaged: includeUnstaged),

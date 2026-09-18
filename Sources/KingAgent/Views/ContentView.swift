@@ -80,6 +80,7 @@ struct ContentView: View {
         }
         .onAppear {
             session.bind(store: store)
+            session.attach(root.modelSettings)
         }
     }
 

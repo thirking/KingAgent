@@ -71,6 +71,16 @@ enum ShellQuoting {
         }
     }
 
+    /// 代理前缀：HTTPS_PROXY + ALL_PROXY（reqwest 只认这两个就够，覆盖 http 与 https）。
+    ///
+    /// 值走 `environmentPrefix` 的引号规则，拼进远端 shell 不会注入；`;` 与换行在那里
+    /// 是条目分隔符，值里带了会被截断——代理地址不含这些，可接受。
+    static func proxyPrefix(_ url: String?, kind: RemoteShellKind) -> String {
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return "" }
+        return environmentPrefix("HTTPS_PROXY=\(trimmed)\nALL_PROXY=\(trimmed)", kind: kind)
+    }
+
     /// Change directory for the remote shell, without a trailing separator: usable as a
     /// prefix for another command and as the line typed into an interactive terminal.
     static func cdCommand(for path: String, kind: RemoteShellKind) -> String? {

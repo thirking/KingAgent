@@ -136,7 +136,20 @@ struct ModelPanelView: View {
     private var configPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if settings.channels.isEmpty {
+                if kind == .grok, selectedChannel == nil {
+                    // 官方模式：不写远端配置，但登录与代理都只在这时才用得上。
+                    // 一个渠道都没有时就没有可挑的，直接进官方面板。
+                    if !settings.channels.isEmpty {
+                        channelPicker
+                        Text("未选渠道，使用 Grok 官方端点与官方登录凭据。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Divider()
+                    }
+                    grokAuthSection
+                    Divider()
+                    officialGrokProxySection
+                } else if settings.channels.isEmpty {
                     Text("还没有渠道。点右上角的渠道管理，先加一个渠道（Base URL + API Key + 模型列表）。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -163,6 +176,21 @@ struct ModelPanelView: View {
                 .font(.callout)
                 .frame(width: 40, alignment: .leading)
             Menu {
+                // grok 的官方模式是一等状态（登录与代理都只在这时用得上），必须能选回去；
+                // 其余 Agent 的官方态由底部「恢复官方渠道」负责，不在这里占一项。
+                if kind == .grok {
+                    Button {
+                        settings.agents.grok.channelID = nil
+                        settings.agents.grok.modelID = nil
+                        settings.save()
+                    } label: {
+                        if selectedChannelID == nil {
+                            Label("官方渠道（不使用渠道）", systemImage: "checkmark")
+                        } else {
+                            Text("官方渠道（不使用渠道）")
+                        }
+                    }
+                }
                 ForEach(settings.channels) { channel in
                     Button {
                         select(channel)
@@ -176,7 +204,8 @@ struct ModelPanelView: View {
                     .disabled(!isUsable(channel))
                 }
             } label: {
-                Text(selectedChannel.map { $0.name.isEmpty ? "未命名渠道" : $0.name } ?? "（选择渠道）")
+                Text(selectedChannel.map { $0.name.isEmpty ? "未命名渠道" : $0.name }
+                     ?? (kind == .grok ? "官方渠道" : "（选择渠道）"))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(width: 240)
@@ -327,6 +356,42 @@ struct ModelPanelView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// 官方渠道专用的代理：注入到远端 grok 命令前（HTTPS_PROXY/ALL_PROXY），
+    /// 不写任何远端配置文件，所以没有「应用」这一步，填了就生效。
+    private var officialGrokProxySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader(
+                "代理",
+                hint: "官方端点（auth.x.ai / cli-chat-proxy.grok.com）需要代理才能访问的网络里必填；地址必须从远端主机可达"
+            )
+            HStack(spacing: 10) {
+                Text("代理地址")
+                    .font(.callout)
+                    .frame(width: 64, alignment: .leading)
+                TextField("如 http://192.168.1.10:7897", text: officialProxyBinding)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+                Text("留空 = 直连。发送消息时即时生效，无需应用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 改完即存：清洗成单行（粘贴多行时框里看不出、值里却留着换行），空串存 nil。
+    private var officialProxyBinding: Binding<String> {
+        Binding(
+            get: {
+                settings.agents.grok.officialProxyURL ?? ""
+            },
+            set: { raw in
+                let cleaned = ChannelFieldSanitizer.singleLine(raw)
+                settings.agents.grok.officialProxyURL = cleaned.isEmpty ? nil : cleaned
+                settings.save()
+            }
+        )
     }
 
     private func authLabel(_ auth: GrokAuthStatus) -> String {

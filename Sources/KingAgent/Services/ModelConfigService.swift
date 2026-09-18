@@ -3,6 +3,9 @@ import Foundation
 struct ModelConfigService {
     let ssh: SSHClient
     let profile: AgentKind
+    /// `grok models` 拉官方模型目录要用的代理；官方端点在部分网络必须代理才可达，
+    /// 缺了它发现会静默失败、面板只剩内置目录。python 脚本不需要它。
+    var grokProxyURL: String? = nil
 
     /// Built-in catalogs + remote discovery.
     static func knownModels(for kind: AgentKind) -> [String] {
@@ -125,10 +128,12 @@ struct ModelConfigService {
 
     private func discoverGrokModels() async throws -> [String]? {
         let kind = await ssh.shellKind
+        // 代理前缀放整条命令最前：ssh.run 会把一切包进同一条登录 shell，export 对后面的 grok 生效。
+        let proxy = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind)
         let out = try await ssh.run(
             kind == .powershell
-                ? "if (Get-Command grok -ErrorAction SilentlyContinue) { grok models 2>$null }"
-                : "command -v grok >/dev/null && grok models 2>/dev/null || true"
+                ? proxy + "if (Get-Command grok -ErrorAction SilentlyContinue) { grok models 2>$null }"
+                : proxy + "command -v grok >/dev/null && grok models 2>/dev/null || true"
         )
         var names: [String] = []
         for line in out.split(separator: "\n") {

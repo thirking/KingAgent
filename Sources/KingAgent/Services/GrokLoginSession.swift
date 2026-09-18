@@ -42,9 +42,16 @@ actor GrokLoginSession {
         self.ssh = ssh
     }
 
-    func start(onEvent: @escaping @Sendable (GrokLoginPhase) -> Void) async throws {
+    func start(
+        proxyURL: String? = nil,
+        onEvent: @escaping @Sendable (GrokLoginPhase) -> Void
+    ) async throws {
         self.onEvent = onEvent
-        let proc = try await ssh.makeExecProcess("grok login --device-auth", cwd: nil, forceTTY: false)
+        // 设备码请求发往 auth.x.ai；没有代理的网络里这一步到不了，45 秒后只会报
+        // 「需要代理」。有代理就带上，让登录真正走通。
+        let kind = await ssh.shellKind
+        let command = ShellQuoting.proxyPrefix(proxyURL, kind: kind) + "grok login --device-auth"
+        let proc = try await ssh.makeExecProcess(command, cwd: nil, forceTTY: false)
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe

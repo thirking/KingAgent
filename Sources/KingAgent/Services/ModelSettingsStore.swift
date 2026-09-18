@@ -84,6 +84,27 @@ final class ModelSettingsStore: ObservableObject {
         return channels.first { $0.id == id }
     }
 
+    // MARK: - Grok 代理
+
+    /// grok 运行时实际注入的代理：选了渠道用渠道自己的，官方模式（channelID 为空）用
+    /// 官方专用的——两处分别设置、互不影响。空串与 nil 等价于不代理。
+    var grokEffectiveProxyURL: String? {
+        let raw: String?
+        if let channel = channel(id: agents.grok.channelID) {
+            raw = channel.proxyURL
+        } else {
+            raw = agents.grok.officialProxyURL
+        }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 登录流程专用：登录只与官方端点（auth.x.ai）打交道，不看渠道代理。
+    var grokOfficialProxyURL: String? {
+        let trimmed = (agents.grok.officialProxyURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     func upsert(_ channel: ModelChannel) {
         let channel = ChannelFieldSanitizer.sanitize(channel)
         if let idx = channels.firstIndex(where: { $0.id == channel.id }) {

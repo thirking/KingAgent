@@ -111,7 +111,7 @@ struct ComposerModel: Hashable, Identifiable, Sendable {
     let detail: String
 }
 
-/// 渠道里的单行字段（渠道名 / Base URL / API Key / 模型 ID / 显示名）。
+/// 渠道里的单行字段（渠道名 / Base URL / API Key / 代理 / 模型 ID / 显示名）。
 ///
 /// 把这些字段做成单行是有意的，但单行输入框粘贴多行文本时**框里只显示第一行、值里却留着换行**，
 /// 用户看不出问题，写进配置后 CLI 会把它当成一个带换行的、不存在的模型名。所以落盘与读盘
@@ -128,6 +128,7 @@ enum ChannelFieldSanitizer {
         out.name = singleLine(out.name)
         out.baseURL = singleLine(out.baseURL)
         out.apiKey = singleLine(out.apiKey)
+        out.proxyURL = out.proxyURL.map(singleLine).flatMap { $0.isEmpty ? nil : $0 }
         out.models = out.models.map { model in
             var cleaned = model
             cleaned.modelID = singleLine(cleaned.modelID)
@@ -157,6 +158,13 @@ struct ModelChannel: Codable, Identifiable, Hashable, Sendable {
     var baseURL: String = ""
     var apiFormat: ChannelAPIFormat = .anthropicMessages
     var apiKey: String = ""
+    /// 访问该渠道 Base URL 时走的代理（HTTPS_PROXY/ALL_PROXY），nil = 直连。
+    /// 当前只对 Grok 生效；地址必须从远端主机可达。
+    ///
+    /// 必须是 optional：合成 Codable 对有默认值的非 optional 字段仍要求键存在，
+    /// 而 `ModelSettingsStore.load()` 用 `try?` 整体吞错——旧 models.json 没有这个键
+    /// 时渠道列表会被静默清空（`HostProfile.environment` 记录过同款陷阱）。
+    var proxyURL: String? = nil
     var enabled: Bool = true
     var models: [ChannelModel] = []
 
@@ -222,6 +230,10 @@ struct GrokChannelConfig: Codable, Hashable, Sendable {
     /// 一个渠道地址常常同时支持三种协议，而各家（尤其自建中转站）的实现完整度差别很大，
     /// 所以留一个 per-agent 的口子，不用为此复制渠道。
     var apiFormatOverride: ChannelAPIFormat?
+    /// 官方渠道（channelID 为空）专用的代理，与渠道自己的 `ModelChannel.proxyURL` 分别设置：
+    /// 官方端点 auth.x.ai / cli-chat-proxy.grok.com 在部分网络必须代理才可达。
+    /// 也要覆盖登录流程——登录只与官方端点打交道。地址必须从远端主机可达。
+    var officialProxyURL: String? = nil
 }
 
 struct AgentChannelSettings: Codable, Hashable, Sendable {

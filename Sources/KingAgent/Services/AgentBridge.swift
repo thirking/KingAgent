@@ -12,6 +12,10 @@ actor AgentBridge {
     private var sessionId: String?
     private var isRunning = false
     private var isPersistent = false
+    /// grok 单发命令要注入的代理。官方登录的推理端点在部分网络必须代理才可达，而 grok
+    /// 对连接失败是零输出的静默重试——不注入时界面就是无限「没有回复」。由会话在发送前
+    /// 同步（用户改了代理立即生效），对 claude / codex 无意义。
+    private var grokProxyURL: String?
     /// Prompt size of the most recent API call. A call opens with a partial figure and closes
     /// with its full one, so the largest seen is the true current size — until `/compact`, which
     /// shrinks the prompt and clears the baseline.
@@ -47,6 +51,10 @@ actor AgentBridge {
     var activeSessionId: String? { sessionId }
     var persistentStarted: Bool { isPersistent }
     var processAlive: Bool { isRunning && (process?.isRunning ?? false) }
+
+    func setGrokProxy(_ url: String?) {
+        grokProxyURL = url
+    }
 
     func start(
         workdir: String? = nil,
@@ -276,7 +284,8 @@ actor AgentBridge {
         case .claude:
             return "claude -p \(q) --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
         case .grok:
-            return "grok --single \(q) --output-format streaming-json"
+            // runOnce 与 oneShotText 都从这里走，代理注入一处覆盖两条路。
+            return ShellQuoting.proxyPrefix(grokProxyURL, kind: kind) + "grok --single \(q) --output-format streaming-json"
         case .codex:
             return "codex exec --skip-git-repo-check \(q)"
         }
