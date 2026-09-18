@@ -14,6 +14,11 @@ private enum PanelMetrics {
 struct EnvironmentPanelView: View {
     @ObservedObject var session: SessionController
 
+    /// popover 里不再套一层卡片：popover 自带背景和箭头，再叠圆角描边加阴影就是「卡片里的卡片」。
+    var isEmbedded = false
+    /// popover 形态下头部那个「收起」按钮换成「关闭」，由外层负责收起 popover。
+    var onClose: (() -> Void)? = nil
+
     @State private var isCollapsed = false
     @State private var showRemoteDetail = false
     @State private var showBranchDetail = false
@@ -22,7 +27,8 @@ struct EnvironmentPanelView: View {
     @State private var commitMessage = ""
     @State private var includeUnstaged = true
 
-    private static let panelWidth: CGFloat = 296
+    /// 窄档下由顶栏 popover 承载时，外层给的宽度就按这个来。
+    static var panelWidth: CGFloat { DetailLayout.sidePanelWidth }
 
     private var status: RemoteGitStatus? {
         if case .ready(let value) = session.gitState { return value }
@@ -47,17 +53,24 @@ struct EnvironmentPanelView: View {
                 }
             }
         }
-        .frame(width: Self.panelWidth)
+        .frame(width: isEmbedded ? nil : Self.panelWidth)
         // 用显式表面色，不用 Material：Material 是 `NSVisualEffectView` 的 vibrancy 混合，
         // 它会把背后的底色往中间灰调校——白底上叠出来是一张灰卡，而且卡片底下压着聊天正文
         // 时字也会透出来。`windowBackgroundColor` 与仓库其余面板（SubagentView）一致，
         // 浅色 #FFFFFF / 深色 #1E1E1E，浮起来这件事交给描边和阴影。
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+        .background {
+            if !isEmbedded {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(Color(nsColor: .windowBackgroundColor))
+            }
         }
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .overlay {
+            if !isEmbedded {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            }
+        }
+        .shadow(color: .black.opacity(isEmbedded ? 0 : 0.18), radius: 12, y: 4)
         // 切对话时把输入态清干净：否则上一条对话里打的提交信息会留在框里，
         // 而下面的「提交」按钮现在指向另一个项目的工作区。
         .onChange(of: session.selectedConversationID) { _, _ in
@@ -80,11 +93,15 @@ struct EnvironmentPanelView: View {
             PanelGlyphButton(systemImage: "arrow.clockwise", help: "重新读取远端状态") {
                 Task { await session.refreshGit() }
             }
-            PanelGlyphButton(
-                systemImage: isCollapsed ? "chevron.down" : "chevron.up",
-                help: isCollapsed ? "展开" : "收起"
-            ) {
-                withAnimation(.easeInOut(duration: 0.15)) { isCollapsed.toggle() }
+            if let onClose {
+                PanelGlyphButton(systemImage: "xmark", help: "关闭", action: onClose)
+            } else {
+                PanelGlyphButton(
+                    systemImage: isCollapsed ? "chevron.down" : "chevron.up",
+                    help: isCollapsed ? "展开" : "收起"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.15)) { isCollapsed.toggle() }
+                }
             }
         }
         .padding(.leading, 12)

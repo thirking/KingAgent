@@ -12,6 +12,7 @@ struct MarkdownBody: View {
     let tint: Color?
 
     /// 正文阅读宽度：窗口再宽也不让一行拉到近百字。聊天区和子代理面板都按它收窄。
+    /// 改这里要一并看 `DetailLayout.contentColumnWidth`——并排/收起阈值按同一个值算。
     static let maxContentWidth: CGFloat = 720
 
     private let segments: [Segment]

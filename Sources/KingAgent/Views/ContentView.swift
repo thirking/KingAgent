@@ -21,12 +21,92 @@ final class AppRoot: ObservableObject {
     @Published var showSystemSettings = false
 }
 
+/// 详情栏里正文与环境信息面板的尺寸约定。
+///
+/// 环境面板是悬浮层，不能进 HStack：否则 ScrollView 被挤窄，滚动条会落在正文和面板中间。
+/// 滚动容器始终铺满详情栏，正文列靠 `trailingReserve` 在「去掉面板占用后的轨道」里居中。
+///
+/// 窗口宽于 1800 时沿用旧布局：720 列在整栏居中，面板浮在右侧留白。
+/// 缩到 1800 及以下才走三档（跟 Codex 同一套）：
+/// - 中等：正文在「去掉面板占用后的轨道」里居中（轨道窄于 720 时跟着收缩），面板仍贴右
+/// - 再窄到剩余轨道放不下可读正文：面板收进顶栏按钮的下拉
+///
+/// 面板宽度挂在这里而不是 `EnvironmentPanelView` 上：后者是 MainActor 隔离的视图类型，
+/// 它的静态属性在非隔离上下文里读不到（Swift 6 严格并发），而这个常量要在布局计算里用。
+enum DetailLayout {
+    static let sidePanelWidth: CGFloat = 296
+    static let sidePanelTrailingPadding: CGFloat = 24
+    static let sidePanelTopPadding: CGFloat = 12
+    /// 正文与面板之间、以及正文左侧，收起前各留这么多。
+    static let sidePanelGap: CGFloat = 20
+    /// 与 `MarkdownBody.maxContentWidth` 同步；那边是 MainActor 隔离，这里不能引用。
+    static let contentColumnWidth: CGFloat = 720
+    static let contentHorizontalPadding: CGFloat = 32
+    /// 中等档正文会随剩余轨道收缩；低于这个宽度再并排，输入栏按钮会挤在一起。
+    static let minContentWidth: CGFloat = 400
+
+    /// 面板贴右时从详情栏右缘量起的占位：卡片宽度 + 右侧内边距。
+    static let panelOccupancy: CGFloat = sidePanelWidth + sidePanelTrailingPadding
+
+    /// 剩余轨道不够放下最小正文 + 内边距 + 两侧间隙时收起面板。
+    static let collapseBelowWidth: CGFloat =
+        minContentWidth + contentHorizontalPadding + panelOccupancy + sidePanelGap * 2
+
+    /// 详情栏高于此值时，整栏居中的 720 列右侧留白已经够放下面板 + 间隙。
+    /// 窗口虽宽、但 inspector / 侧栏把详情栏吃到这个值以下时，仍走剩余轨道以免重叠。
+    static let centerInFullWidthAt: CGFloat =
+        contentColumnWidth + contentHorizontalPadding + (panelOccupancy + sidePanelGap) * 2
+
+    /// 窗口缩到此时起改走剩余轨道居中；更宽则沿用整栏居中的旧布局。
+    static let compactLayoutAtWindowWidth: CGFloat = 1800
+
+    enum Chrome: Equatable {
+        /// 面板悬浮贴右。`trailingReserve` 为 0 时正文在整栏居中；为 `panelOccupancy`
+        /// 时正文在剩余轨道里居中。
+        case floating(trailingReserve: CGFloat)
+        case collapsed
+
+        var showsSidePanel: Bool {
+            if case .floating = self { return true }
+            return false
+        }
+
+        var isCollapsed: Bool {
+            if case .collapsed = self { return true }
+            return false
+        }
+
+        var trailingReserve: CGFloat {
+            switch self {
+            case .floating(let reserve): return reserve
+            case .collapsed: return 0
+            }
+        }
+    }
+
+    static func chrome(windowWidth: CGFloat, detailWidth: CGFloat) -> Chrome {
+        if detailWidth < collapseBelowWidth {
+            return .collapsed
+        }
+        // 窗口仍宽、且详情栏本身也够放下整栏居中：沿用旧布局。
+        if windowWidth > compactLayoutAtWindowWidth, detailWidth >= centerInFullWidthAt {
+            return .floating(trailingReserve: 0)
+        }
+        return .floating(trailingReserve: panelOccupancy)
+    }
+}
+
 struct ContentView: View {
     @ObservedObject private var root = AppRoot.shared
     @ObservedObject private var store = AppRoot.shared.store
     @ObservedObject private var session = AppRoot.shared.session
     @State private var showTerminal = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// 环境信息展示档。默认按「很宽 / 旧布局」处理，避免首帧先闪收起按钮或把正文往左推。
+    @State private var envChrome: DetailLayout.Chrome = .floating(trailingReserve: 0)
+    /// 默认按宽窗，首帧量到真实尺寸前不误走中等档。
+    @State private var windowWidth: CGFloat = DetailLayout.compactLayoutAtWindowWidth + 1
+    @State private var detailWidth: CGFloat = DetailLayout.centerInFullWidthAt
 
     private var selectedHost: HostProfile? {
         store.hosts.first { $0.id == session.selectedHostID }
@@ -82,6 +162,13 @@ struct ContentView: View {
             session.bind(store: store)
             session.attach(root.modelSettings)
         }
+        // 窗口宽度（含侧栏、inspector）：>1800 走旧布局，缩到 1800 起走剩余轨道。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: {
+            windowWidth = $0
+            envChrome = DetailLayout.chrome(windowWidth: $0, detailWidth: detailWidth)
+        }
     }
 
     @ViewBuilder
@@ -92,6 +179,7 @@ struct ContentView: View {
                     title: conv.title,
                     subtitle: "\(host.name) · \(host.displayTarget)",
                     isSidebarCollapsed: columnVisibility == .detailOnly,
+                    isEnvironmentCollapsed: envChrome.isCollapsed,
                     store: store,
                     session: session,
                     modelSettings: root.modelSettings,
@@ -101,15 +189,18 @@ struct ContentView: View {
                 ChatView(
                     session: session,
                     modelSettings: root.modelSettings,
-                    projectName: store.project(id: conv.projectID)?.name ?? ""
+                    projectName: store.project(id: conv.projectID)?.name ?? "",
+                    trailingReserve: envChrome.trailingReserve
                 )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // 悬浮面板：只占自己那一块，聊天区其余部分照常可点可滚。
-                    .overlay(alignment: .topTrailing) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // 悬浮在滚动层之上：ScrollView 仍铺满详情栏，滚动条贴右缘。
+                .overlay(alignment: .topTrailing) {
+                    if envChrome.showsSidePanel {
                         EnvironmentPanelView(session: session)
-                            .padding(.top, 12)
-                            .padding(.trailing, 24)
+                            .padding(.top, DetailLayout.sidePanelTopPadding)
+                            .padding(.trailing, DetailLayout.sidePanelTrailingPadding)
                     }
+                }
 
                 if showTerminal {
                     Divider()
@@ -127,6 +218,14 @@ struct ContentView: View {
                 // rectangle instead of covering the whole detail column.
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        // 详情栏自己的宽度：收起面板、以及窗口虽宽但侧栏/inspector 把栏吃窄时，
+        // 仍按栏宽决定是否重叠。窗口尺寸、侧栏开合都会经过这里重新量。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: {
+            detailWidth = $0
+            envChrome = DetailLayout.chrome(windowWidth: windowWidth, detailWidth: $0)
         }
         .ignoresSafeArea(.container, edges: .top)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -171,12 +270,15 @@ struct HeaderView: View {
     let title: String
     let subtitle: String
     let isSidebarCollapsed: Bool
+    /// 详情栏放不下并排的环境面板时，环境信息改从这个按钮的下拉菜单里看。
+    let isEnvironmentCollapsed: Bool
 
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
     @ObservedObject var modelSettings: ModelSettingsStore
     @Binding var showTerminal: Bool
     @State private var showModel = false
+    @State private var showEnvironment = false
 
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
@@ -202,6 +304,21 @@ struct HeaderView: View {
 
             Spacer(minLength: 12)
 
+            if isEnvironmentCollapsed {
+                HeaderIconButton(systemImage: "sidebar.right", help: "环境信息") {
+                    showEnvironment.toggle()
+                }
+                .popover(isPresented: $showEnvironment, arrowEdge: .bottom) {
+                    EnvironmentPanelView(
+                        session: session,
+                        isEmbedded: true,
+                        onClose: { showEnvironment = false }
+                    )
+                    .padding(12)
+                    .frame(width: EnvironmentPanelView.panelWidth)
+                }
+            }
+
             HeaderIconButton(
                 systemImage: showTerminal ? "terminal.fill" : "terminal",
                 help: showTerminal ? "收起终端" : "展开终端"
@@ -224,6 +341,9 @@ struct HeaderView: View {
         // 编辑中切走对话时收尾；鼠标点击已在事件监听里提交，这里是键盘切换等路径的兜底。
         .onChange(of: session.selectedConversationID) { _, _ in
             endTitleEdit()
+        }
+        .onChange(of: isEnvironmentCollapsed) { _, collapsed in
+            if !collapsed { showEnvironment = false }
         }
         .onDisappear { removeClickMonitor() }
     }

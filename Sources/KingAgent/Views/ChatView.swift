@@ -232,6 +232,14 @@ private extension View {
     func composerCircleHover() -> some View {
         modifier(ComposerCircleHover())
     }
+
+    /// 滚动条贴详情栏右缘，所以不能靠挤窄 ScrollView 给面板让位。
+    /// 只把这一列在「去掉面板占用后的宽度」里居中：空白 | 内容 | 空白 | 悬浮面板。
+    func reservedChatColumn(trailing: CGFloat) -> some View {
+        self
+            .frame(maxWidth: .infinity)
+            .padding(.trailing, trailing)
+    }
 }
 
 /// Hover feedback for the composer's "+" button: fills with the same tint as the
@@ -253,7 +261,12 @@ struct ChatView: View {
     @ObservedObject var session: SessionController
     @ObservedObject var modelSettings: ModelSettingsStore
     let projectName: String
+    /// 右侧悬浮环境面板占掉的宽度。滚动条要贴着详情栏右缘，所以 ScrollView 仍铺满，
+    /// 只把正文列、输入框在剩余轨道里居中（左右留白等宽）。
+    var trailingReserve: CGFloat = 0
     @State private var previewImage: AttachedImage?
+    /// 聊天区视口宽度。中等档要用它算出剩余轨道里正文列的实际宽度。
+    @State private var viewportWidth: CGFloat = 0
     @State private var slashIndex = 0
     /// 编辑器上报的文字高度（空框为 0，靠下限兜成一行）。
     @State private var composerEditorHeight: CGFloat = 32
@@ -311,11 +324,13 @@ struct ChatView: View {
                         onAnswer: { session.answerAsk($0) },
                         onSkip: { session.skipAsk() }
                     )
-                    .frame(maxWidth: MarkdownBody.maxContentWidth)
+                    .frame(maxWidth: columnMaxWidth)
                     .frame(maxHeight: Self.askPanelMaxHeight)
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
                     .padding(.bottom, Self.askPanelBottomPadding)
+                    // overlay 不能撑满宽，否则会挡住底下消息的点击；只把面板挪到剩余轨道中心。
+                    .offset(x: -trailingReserve / 2)
                 }
             }
 
@@ -325,13 +340,17 @@ struct ChatView: View {
                 // 用户才一眼知道还在跑。
                 AgentRunningView(thinking: session.liveThinking)
                     .padding(.bottom, 8)
-                    .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
+                    .reservedChatColumn(trailing: trailingReserve)
             }
 
             composer
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { viewportWidth = $0 }
         .sheet(item: $previewImage) { img in
             ImagePreviewSheet(image: img)
         }
@@ -347,6 +366,14 @@ struct ChatView: View {
         }
     }
 
+    /// 很宽 / 收起：720 居中。中等：在剩余轨道里居中，轨道窄于 720 时跟着收缩。
+    private var columnMaxWidth: CGFloat {
+        if trailingReserve <= 0 { return MarkdownBody.maxContentWidth }
+        let inner = viewportWidth - trailingReserve - 32
+        guard inner > 0 else { return MarkdownBody.maxContentWidth }
+        return min(MarkdownBody.maxContentWidth, inner)
+    }
+
     /// The transcript scroller, kept out of `body` so a conversation with no rows can show
     /// `emptyState` on its own: an empty scroll view still reserves scroller space and lets the
     /// pane scroll, which is what drew a scrollbar over the blank pane.
@@ -356,20 +383,23 @@ struct ChatView: View {
                 // Not LazyVStack: its estimated content size for the same rows swung between
                 // ~1x and ~5x the real height while scrolling, which resized the scrollbar
                 // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
-                VStack(alignment: .leading, spacing: 24) {
-                    ForEach(chatRows) { row in
-                        rowView(row)
-                            .id(row.id)
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 24) {
+                        ForEach(chatRows) { row in
+                            rowView(row)
+                                .id(row.id)
+                        }
                     }
+                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
+                    .padding(16)
+                    // Follow target at the true content bottom: anchoring to the last row's
+                    // bottom stops 16pt short of the padded edge, so the knob never reached max.
+                    // 提问面板盖在可视区底部时多留一块，滚到底才能把最新消息送到面板上方。
+                    Color.clear
+                        .frame(height: session.pendingAsk == nil ? 1 : Self.askPanelMaxHeight + Self.askPanelBottomPadding)
+                        .id("chat-bottom")
                 }
-                .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
-                .padding(16)
-                // Follow target at the true content bottom: anchoring to the last row's
-                // bottom stops 16pt short of the padded edge, so the knob never reached max.
-                // 提问面板盖在可视区底部时多留一块，滚到底才能把最新消息送到面板上方。
-                Color.clear
-                    .frame(height: session.pendingAsk == nil ? 1 : Self.askPanelMaxHeight + Self.askPanelBottomPadding)
-                    .id("chat-bottom")
+                .reservedChatColumn(trailing: trailingReserve)
             }
             .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
                 ChatScrollMetrics(
@@ -437,6 +467,7 @@ struct ChatView: View {
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.trailing, trailingReserve)
     }
 
     /// Loaded once: the bundled mark never changes at runtime.
@@ -629,9 +660,10 @@ struct ChatView: View {
             .padding(.bottom, 16)
         }
         // 与消息列同宽：正文列被 ScrollView 居中，这里也必须居中，否则两者左右错开。
-        .frame(maxWidth: MarkdownBody.maxContentWidth, alignment: .leading)
+        .frame(maxWidth: columnMaxWidth, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.trailing, scrollerInset)
+        .reservedChatColumn(trailing: trailingReserve)
     }
 
     private func chooseImageFiles() {

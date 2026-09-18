@@ -17,24 +17,24 @@ struct SidebarView: View {
     private static let edgeInset: CGFloat = 8
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(store.hosts) { host in
-                    hostSubtree(host)
+        // NavigationSplitView + ScrollView: safeAreaInset does not clip the
+        // scrolling content on macOS, so a long host tree drew over the footer.
+        VStack(spacing: 0) {
+            brandHeader
+            hostsSectionHeader
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(store.hosts) { host in
+                        hostSubtree(host)
+                    }
                 }
+                .padding(.horizontal, Self.edgeInset)
+                .padding(.bottom, 8)
+                .containerRelativeFrame(.horizontal, alignment: .topLeading)
+                .clipReveal(isExpanded: hostsSectionExpanded)
             }
-            .padding(.horizontal, Self.edgeInset)
-            .padding(.bottom, 8)
-            .containerRelativeFrame(.horizontal, alignment: .topLeading)
-            .clipReveal(isExpanded: hostsSectionExpanded)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                brandHeader
-                hostsSectionHeader
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             settingsRow
         }
         .onAppear {
@@ -49,24 +49,28 @@ struct SidebarView: View {
 
     /// 侧边栏底部：系统设置入口（渠道管理等都在里面）。
     private var settingsRow: some View {
-        Button {
-            root.showSystemSettings = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 13))
-                Text("设置")
-                    .font(.callout)
-                Spacer(minLength: 0)
+        VStack(spacing: 0) {
+            Divider()
+            Button {
+                root.showSystemSettings = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13))
+                    Text("设置")
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+                .sidebarHoverHighlight(cornerRadius: 8)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .contentShape(Rectangle())
-            .sidebarHoverHighlight(cornerRadius: 8)
+            .buttonStyle(.plain)
+            .help("系统设置（渠道管理等）")
+            .padding(.all, 8)
         }
-        .buttonStyle(.plain)
-        .help("系统设置（渠道管理等）")
-        .padding(.all, 8)
+        .background(.bar)
     }
 
     /// Bundled app icon, loaded once. `resizable()` scales it; the source is 1024px.
