@@ -299,6 +299,6 @@ enum RemoteAgentEvent: Sendable {
     case subagent(SubagentEvent)
     /// Claude `TodoWrite` 的整份清单；每次都是全量，直接替换上一份。
     case todoList([TodoItem])
-    /// Claude 用 `AskUserQuestion` 向用户提问，CLI 正停在这个请求上等答复。
+    /// Agent 向用户提问（Claude `AskUserQuestion` / Grok `_x.ai/ask_user_question`），CLI 正停在这个请求上等答复。
     case ask(PendingAsk)
 }

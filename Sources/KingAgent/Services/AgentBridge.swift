@@ -16,6 +16,14 @@ actor AgentBridge {
     /// 对连接失败是零输出的静默重试——不注入时界面就是无限「没有回复」。由会话在发送前
     /// 同步（用户改了代理立即生效），对 claude / codex 无意义。
     private var grokProxyURL: String?
+    /// Proxy baked into the current `grok agent stdio` process. A mismatch with
+    /// `grokProxyURL` means the next send has to relaunch so the new proxy takes effect.
+    private var grokLaunchedProxy: String?
+    /// JSON-RPC ids we mint for ACP requests. Start at 1: Grok's reverse-requests use `0`.
+    private var grokRPCID = 1
+    private var grokPendingRPC: [String: CheckedContinuation<[String: Any], Error>] = [:]
+    /// In-flight `session/prompt` id. Its JSON-RPC result is the turn boundary (`.done`).
+    private var grokPromptRPCID: String?
     /// Prompt size of the most recent API call. A call opens with a partial figure and closes
     /// with its full one, so the largest seen is the true current size — until `/compact`, which
     /// shrinks the prompt and clears the baseline.
@@ -56,6 +64,11 @@ actor AgentBridge {
         grokProxyURL = url
     }
 
+    /// Persistent grok process was launched with a different proxy than the one now selected.
+    var grokProxyMismatched: Bool {
+        agentKind == .grok && isPersistent && processAlive && grokLaunchedProxy != grokProxyURL
+    }
+
     func start(
         workdir: String? = nil,
         resumeSessionID: String? = nil,
@@ -93,9 +106,20 @@ actor AgentBridge {
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
 
-        try await Task.sleep(nanoseconds: 800_000_000)
-        if !isRunning {
-            throw SSHError.processFailed("远程 Agent 进程已退出，请查看系统消息")
+        if agentKind == .grok {
+            do {
+                // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
+                try await grokHandshake(cwd: try await grokAbsoluteCwd(cwd))
+                grokLaunchedProxy = grokProxyURL
+            } catch {
+                stop()
+                throw error
+            }
+        } else {
+            try await Task.sleep(nanoseconds: 800_000_000)
+            if !isRunning {
+                throw SSHError.processFailed("远程 Agent 进程已退出，请查看系统消息")
+            }
         }
     }
 
@@ -146,6 +170,8 @@ actor AgentBridge {
             }
             line += "\n"
             try stdinHandle.write(contentsOf: Data(line.utf8))
+        } else if agentKind == .grok {
+            try sendGrokPrompt(text)
         } else {
             try stdinHandle.write(contentsOf: Data((text + "\n").utf8))
         }
@@ -206,6 +232,16 @@ actor AgentBridge {
     }
 
     func stop() {
+        if agentKind == .grok, let sid = sessionId, grokPromptRPCID != nil {
+            try? writeJSONRPC([
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": ["sessionId": sid],
+            ])
+        }
+        failGrokPending(SSHError.processFailed("远程 Agent 进程已停止"))
+        grokPromptRPCID = nil
+        grokLaunchedProxy = nil
         if let stdinHandle {
             try? stdinHandle.close()
         }
@@ -272,7 +308,15 @@ actor AgentBridge {
             }
             // `exec` is a POSIX shell builtin — PowerShell will reject it.
             return kind == .powershell ? base : "exec " + base
-        case .grok, .codex:
+        case .grok:
+            // Headless `grok --single` is non-interactive: `ask_user_question` fails
+            // immediately. ACP stdio is the bidirectional path (questions, permissions).
+            // `--no-leader` keeps this conversation off a TUI leader that may already
+            // be running on the same host.
+            let base = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind)
+                + "grok --no-auto-update agent --always-approve --no-leader stdio"
+            return kind == .powershell ? base : "exec " + base
+        case .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
         }
     }
@@ -294,6 +338,10 @@ actor AgentBridge {
     // MARK: - Output handling
 
     private func handleStdoutLine(_ line: String) async {
+        if agentKind == .grok {
+            await handleGrokLine(line)
+            return
+        }
         let parsed = Self.parseAgentEvents(line, kind: agentKind)
         // A parked `can_use_tool` request blocks the turn until it is answered, so it is dealt
         // with before anything else on the line.
@@ -365,12 +413,32 @@ actor AgentBridge {
     /// the exact string the CLI asked with, which is what it matches on.
     func answerAsk(_ ask: PendingAsk) async {
         guard !ask.answers.isEmpty else { return }
+        if agentKind == .grok {
+            try? writeJSONRPC([
+                "jsonrpc": "2.0",
+                "id": GrokACP.jsonRPCIdWire(ask.requestID),
+                "result": [
+                    "outcome": "accepted",
+                    "answers": ask.answers,
+                    "partial_answers": [:] as [String: String],
+                ],
+            ])
+            return
+        }
         allow(requestID: ask.requestID, inputJSON: ask.inputJSON, patch: ["answers": ask.answers])
     }
 
     /// Dismiss a parked question without answering. The CLI hands the model a failed tool
     /// result carrying `message`, and the turn carries on with the model deciding for itself.
     func skipAsk(requestID: String) async {
+        if agentKind == .grok {
+            try? writeJSONRPC([
+                "jsonrpc": "2.0",
+                "id": GrokACP.jsonRPCIdWire(requestID),
+                "result": ["outcome": "cancelled"],
+            ])
+            return
+        }
         writeControlResponse([
             "type": "control_response",
             "response": [
@@ -408,6 +476,240 @@ actor AgentBridge {
         guard isRunning, processAlive, let stdinHandle, var line = jsonString(payload) else { return }
         line += "\n"
         try? stdinHandle.write(contentsOf: Data(line.utf8))
+    }
+
+    // MARK: - Grok ACP
+
+    private func writeJSONRPC(_ payload: [String: Any]) throws {
+        guard isRunning, processAlive, let stdinHandle, var line = jsonString(payload) else {
+            throw SSHError.processFailed("无法写入 Grok 会话")
+        }
+        line += "\n"
+        try stdinHandle.write(contentsOf: Data(line.utf8))
+    }
+
+    /// Grok 1.0.13+ `session/new` requires an absolute cwd. `wrap()` already cd'd
+    /// the process, so `pwd` in that directory is the reliable answer for `~` paths.
+    private func grokAbsoluteCwd(_ workdir: String?) async throws -> String {
+        if let workdir {
+            let trimmed = workdir.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("/") { return trimmed }
+            let chars = Array(trimmed)
+            if chars.count >= 3, chars[0].isLetter, chars[1] == ":",
+               chars[2] == "\\" || chars[2] == "/" {
+                return trimmed
+            }
+        }
+        let kind = await ssh.shellKind
+        let cmd = kind == .powershell ? "(Get-Location).Path" : "pwd -P"
+        let path = try await ssh.run(cmd, cwd: workdir, timeout: 15)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else {
+            throw SSHError.processFailed("无法解析 Grok 工作目录")
+        }
+        return path
+    }
+
+    private func grokHandshake(cwd: String) async throws {
+        grokRPCID = 1
+        grokPromptRPCID = nil
+        let initResult = try await grokRPC("initialize", params: [
+            "protocolVersion": 1,
+            "clientInfo": [
+                "name": "KingAgent",
+                "version": "1.0.0",
+            ],
+            "clientCapabilities": [:] as [String: Any],
+        ], timeout: .seconds(45))
+        let methods = initResult["authMethods"] as? [[String: Any]] ?? []
+        if methods.contains(where: { ($0["id"] as? String) == "cached_token" }) {
+            _ = try? await grokRPC(
+                "authenticate",
+                params: ["methodId": "cached_token"],
+                timeout: .seconds(12)
+            )
+        }
+        let created = try await grokRPC("session/new", params: [
+            "cwd": cwd,
+            "mcpServers": [] as [Any],
+            "_meta": ["yoloMode": true],
+        ], timeout: .seconds(45))
+        guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
+            throw SSHError.processFailed("Grok ACP session/new 没有返回 sessionId")
+        }
+        sessionId = sid
+        if let window = GrokACP.contextWindow(fromSessionNew: created) {
+            contextWindow = window
+        }
+        onEvent?(.system("会话已就绪 · \(sid.prefix(8))"))
+    }
+
+    private func grokRPC(
+        _ method: String,
+        params: [String: Any],
+        timeout: Duration
+    ) async throws -> [String: Any] {
+        let id = grokRPCID
+        grokRPCID += 1
+        let key = String(id)
+        return try await withCheckedThrowingContinuation { cont in
+            grokPendingRPC[key] = cont
+            do {
+                try writeJSONRPC([
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                ])
+            } catch {
+                grokPendingRPC.removeValue(forKey: key)
+                cont.resume(throwing: error)
+                return
+            }
+            Task {
+                try await Task.sleep(for: timeout)
+                timeoutGrokRPC(key)
+            }
+        }
+    }
+
+    private func timeoutGrokRPC(_ id: String) {
+        guard let cont = grokPendingRPC.removeValue(forKey: id) else { return }
+        cont.resume(throwing: SSHError.timeout)
+    }
+
+    private func failGrokPending(_ error: Error) {
+        let pending = grokPendingRPC
+        grokPendingRPC.removeAll()
+        for (_, cont) in pending {
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func sendGrokPrompt(_ text: String) throws {
+        guard let sid = sessionId, !sid.isEmpty else {
+            throw SSHError.notConnected("Grok ACP 会话未就绪")
+        }
+        let id = grokRPCID
+        grokRPCID += 1
+        grokPromptRPCID = String(id)
+        try writeJSONRPC([
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": [
+                "sessionId": sid,
+                "prompt": [["type": "text", "text": text]],
+            ],
+        ])
+    }
+
+    private func handleGrokLine(_ line: String) async {
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if !line.hasPrefix("{") && !line.hasPrefix("[") {
+                onEvent?(.assistantText(line))
+            }
+            return
+        }
+
+        let method = obj["method"] as? String
+        let rpcID = GrokACP.jsonRPCId(obj["id"])
+
+        if let method, let rpcID {
+            handleGrokReverseRequest(method: method, id: rpcID, obj: obj)
+            return
+        }
+
+        if method == nil, let rpcID {
+            if let cont = grokPendingRPC.removeValue(forKey: rpcID) {
+                if obj["error"] != nil {
+                    cont.resume(throwing: SSHError.processFailed(GrokACP.errorMessage(from: obj)))
+                } else {
+                    cont.resume(returning: obj["result"] as? [String: Any] ?? [:])
+                }
+                return
+            }
+            if rpcID == grokPromptRPCID {
+                grokPromptRPCID = nil
+                if obj["error"] != nil {
+                    onEvent?(.error(GrokACP.errorMessage(from: obj)))
+                } else {
+                    publishGrokOccupancy(GrokACP.occupancyTokens(from: obj))
+                    onEvent?(.done)
+                }
+                return
+            }
+            return
+        }
+
+        let parsed = Self.parseGrokEvents(obj, raw: line)
+        publishContextUsage(from: parsed)
+        if parsed.events.isEmpty { return }
+        for event in parsed.events {
+            onEvent?(event)
+        }
+    }
+
+    private func handleGrokReverseRequest(method: String, id: String, obj: [String: Any]) {
+        let params = obj["params"] as? [String: Any] ?? [:]
+        if GrokACP.isAskUserQuestionMethod(method) {
+            let questions = Self.askQuestions(from: params)
+            if let questions, !questions.isEmpty {
+                onEvent?(.ask(PendingAsk(
+                    requestID: id,
+                    inputJSON: "{}",
+                    questions: questions
+                )))
+            } else {
+                try? writeJSONRPC([
+                    "jsonrpc": "2.0",
+                    "id": GrokACP.jsonRPCIdWire(id),
+                    "result": ["outcome": "cancelled"],
+                ])
+            }
+            return
+        }
+        if method == "session/request_permission" {
+            let options = params["options"] as? [[String: Any]] ?? []
+            let optionID = options.first(where: { ($0["kind"] as? String) == "allow_once" })?["optionId"] as? String
+                ?? options.first?["optionId"] as? String
+                ?? "allow-once"
+            try? writeJSONRPC([
+                "jsonrpc": "2.0",
+                "id": GrokACP.jsonRPCIdWire(id),
+                "result": [
+                    "outcome": [
+                        "outcome": "selected",
+                        "optionId": optionID,
+                    ],
+                ],
+            ])
+            return
+        }
+        if GrokACP.isExitPlanModeMethod(method) {
+            try? writeJSONRPC([
+                "jsonrpc": "2.0",
+                "id": GrokACP.jsonRPCIdWire(id),
+                "result": ["outcome": "approved"],
+            ])
+            return
+        }
+        try? writeJSONRPC([
+            "jsonrpc": "2.0",
+            "id": GrokACP.jsonRPCIdWire(id),
+            "error": [
+                "code": -32601,
+                "message": "Method not found",
+            ],
+        ])
+    }
+
+    private func publishGrokOccupancy(_ used: Int?) {
+        guard let used, let window = contextWindow, window > 0 else { return }
+        lastCallTokens = used
+        unmeasuredChars = 0
+        onEvent?(.contextUsage(used: used, total: window, isEstimate: false))
     }
 
     /// The CLI's own counts are authoritative. Anything counted between two of its reports is a
@@ -472,12 +774,23 @@ actor AgentBridge {
               cleaned != "Line |",
               !cleaned.hasPrefix("~~~~"),
               !cleaned.contains("ssh-cmd-") else { return }
+        // Grok ACP keeps the process alive across turns. A stderr line must not
+        // look like a turn failure — that would clear the ask panel and busy state.
+        if agentKind == .grok {
+            if AgentNotice.looksLikeNotice(cleaned) {
+                onEvent?(.system(cleaned))
+            }
+            return
+        }
         onEvent?(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
     }
 
     private func handleExit(_ status: Int32) async {
         isRunning = false
         isPersistent = false
+        grokLaunchedProxy = nil
+        grokPromptRPCID = nil
+        failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
         onEvent?(.done)
     }
 
@@ -490,8 +803,7 @@ actor AgentBridge {
         case .claude:
             return parseClaudeEvents(obj, raw: line)
         case .grok:
-            if let e = parseGrok(obj, raw: line) { return ParsedAgentLine(events: [e]) }
-            return ParsedAgentLine()
+            return parseGrokEvents(obj, raw: line)
         case .codex:
             if let e = parseGeneric(obj, raw: line) { return ParsedAgentLine(events: [e]) }
             return ParsedAgentLine()
@@ -773,8 +1085,8 @@ actor AgentBridge {
         return (label, subagentType, prompt)
     }
 
-    /// `AskUserQuestion` 的入参：要问用户的每个问题及其选项。认不出 `questions` 就返回 nil
-    /// ——这种请求没有可画的东西，让调用方按普通工具处理。
+    /// `AskUserQuestion` / Grok `ask_user_question` 的入参：要问用户的每个问题及其选项。
+    /// 认不出 `questions` 就返回 nil——这种请求没有可画的东西，让调用方按普通工具处理。
     private static func askQuestions(from input: [String: Any]?) -> [AgentAskQuestion]? {
         guard let entries = input?["questions"] as? [[String: Any]] else { return nil }
         let questions = entries.compactMap { entry -> AgentAskQuestion? in
@@ -787,10 +1099,13 @@ actor AgentBridge {
                     description: option["description"] as? String ?? ""
                 )
             }
+            let multi = (entry["multiSelect"] as? Bool)
+                ?? (entry["multi_select"] as? Bool)
+                ?? false
             return AgentAskQuestion(
                 question: text,
                 header: entry["header"] as? String ?? "",
-                multiSelect: entry["multiSelect"] as? Bool ?? false,
+                multiSelect: multi,
                 options: options
             )
         }
@@ -825,49 +1140,55 @@ actor AgentBridge {
         return total > 0 ? total : nil
     }
 
-    private static func parseGrok(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {
-        // ACP multi-turn path: method: session/update
-        if let method = obj["method"] as? String, method.contains("session/update") {
-            if let params = obj["params"] as? [String: Any],
-               let update = params["update"] as? [String: Any] {
-                let ut = update["sessionUpdate"] as? String ?? update["type"] as? String ?? ""
-                if ut.contains("agent_message") || ut.contains("agent_message_chunk"),
-                   let content = update["content"] as? [String: Any],
-                   let text = content["text"] as? String {
-                    return .assistantText(text)
-                }
-                if ut.contains("tool_call"), let title = update["title"] as? String {
-                    return .toolStart(id: "", name: title, input: stringify(update))
-                }
+    private static func parseGrokEvents(_ obj: [String: Any], raw: String) -> ParsedAgentLine {
+        if let method = obj["method"] as? String {
+            if method == "session/update" || method.hasSuffix("session/update") {
+                return GrokACP.parseSessionUpdate(obj)
             }
-            return .system(raw)
+            return ParsedAgentLine(isProtocol: true)
+        }
+        if obj["jsonrpc"] != nil {
+            return ParsedAgentLine(isProtocol: true)
         }
 
-        // Headless streaming-json: one typed event per line.
+        // Headless streaming-json: one typed event per line (`grok --single` fallback).
         let type = obj["type"] as? String ?? ""
         switch type {
         case "text":
-            if let data = obj["data"] as? String { return .assistantText(data) }
-            return nil
+            if let data = obj["data"] as? String {
+                return ParsedAgentLine(events: [.assistantText(data)], streamedChars: data.count)
+            }
+            return ParsedAgentLine(isProtocol: true)
         case "tool_call":
             let name = (obj["title"] as? String) ?? (obj["toolName"] as? String) ?? "tool"
             let input = obj["rawInput"].map { stringifyAny($0) } ?? ""
-            return .toolStart(id: "", name: name, input: input)
+            let id = (obj["toolCallId"] as? String) ?? ""
+            return ParsedAgentLine(events: [.toolStart(id: id, name: name, input: input)])
         case "tool_call_update":
-            guard let status = obj["status"] as? String, status == "completed" else { return nil }
+            guard let status = obj["status"] as? String, status == "completed" || status == "failed" else {
+                return ParsedAgentLine(isProtocol: true)
+            }
             let output = obj["rawOutput"].map { stringifyAny($0) } ?? ""
-            return .toolEnd(id: "", name: "tool", input: "", output: output, isError: false)
-        case "available_commands", "usage", "end", "reasoning", "thinking":
-            return nil
+            let id = (obj["toolCallId"] as? String) ?? ""
+            return ParsedAgentLine(
+                events: [.toolEnd(id: id, name: "tool", input: "", output: output, isError: status == "failed")],
+                streamedChars: output.count
+            )
+        case "available_commands", "usage", "end", "reasoning", "thinking", "thought":
+            return ParsedAgentLine(isProtocol: true)
         case "":
             break
         default:
-            return nil
+            return ParsedAgentLine(isProtocol: true)
         }
 
-        if let text = obj["text"] as? String { return .assistantText(text) }
-        if let message = obj["message"] as? String { return .assistantText(message) }
-        return .system(raw)
+        if let text = obj["text"] as? String {
+            return ParsedAgentLine(events: [.assistantText(text)], streamedChars: text.count)
+        }
+        if let message = obj["message"] as? String {
+            return ParsedAgentLine(events: [.assistantText(message)], streamedChars: message.count)
+        }
+        return ParsedAgentLine(events: [.system(raw)])
     }
 
     private static func stringifyAny(_ value: Any) -> String {

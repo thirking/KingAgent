@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Claude 用 `AskUserQuestion` 提问时浮在输入框上方的面板。
+/// Agent 提问时浮在输入框上方的面板（Claude `AskUserQuestion` / Grok `ask_user_question`）。
 ///
 /// 它不进聊天记录，因为问题只对提出它的那个进程有效：CLI 正停在这个请求上，答完才继续。
 /// 同一调用里的多个问题逐个问，多选的那个要点「确定」才提交。

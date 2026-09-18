@@ -118,7 +118,7 @@ final class SessionController: ObservableObject {
     @Published var gitState: RemoteGitState?
     /// Agent 最近一次 `TodoWrite` 下发的清单。
     @Published var todos: [TodoItem] = []
-    /// Claude 用 `AskUserQuestion` 提的问题。CLI 停在那些请求上，全部答完这一轮才会继续。
+    /// Agent 提的问题（Claude `AskUserQuestion` / Grok `ask_user_question`）。CLI 停在那些请求上，全部答完这一轮才会继续。
     @Published var pendingAsks: [PendingAsk] = []
 
     /// 面板上正在问的那一个。
@@ -868,11 +868,33 @@ final class SessionController: ObservableObject {
                     try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                     isAgentBusy = false
                 }
-            case .grok, .codex:
-                if agentKind == .grok {
-                    // 每次发送前同步，面板里改了代理立即生效，不必重连。
-                    await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+            case .grok:
+                // 代理写进 spawn 命令。改了之后旧进程还拿着旧值，必须重拉一回。
+                await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+                if await bridge.grokProxyMismatched {
+                    await bridge.stop()
+                    bridgeIsStarted = false
                 }
+                let grokAlive = await bridge.processAlive
+                if !bridgeIsStarted || !grokAlive {
+                    await startPersistentGrok()
+                }
+                let grokAlive2 = await bridge.processAlive
+                if bridgeIsStarted, grokAlive2 {
+                    do {
+                        try await bridge.send(outboundText, images: images)
+                    } catch {
+                        appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
+                        bridgeIsStarted = false
+                        try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
+                        isAgentBusy = false
+                    }
+                } else {
+                    appendSystem("流式会话不可用，使用单次调用", isError: true)
+                    try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
+                    isAgentBusy = false
+                }
+            case .codex:
                 try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
                 isAgentBusy = false
             }
@@ -944,6 +966,24 @@ final class SessionController: ObservableObject {
         }
         if bridgeIsStarted, let cid = convID {
             await persistClaudeSessionID(conversationID: cid, bridge: bridge)
+        }
+        saveWorkspaceIfNeeded()
+    }
+
+    func startPersistentGrok() async {
+        guard agentKind == .grok, let bridge else { return }
+        let convID = selectedConversationID
+        await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+        do {
+            try await bridge.start(workdir: remotePath) { [weak self] event in
+                Task { @MainActor in
+                    self?.handle(event, conversationID: convID)
+                }
+            }
+            bridgeIsStarted = true
+        } catch {
+            appendSystem("启动 Grok 会话失败: \(error.localizedDescription)", isError: true)
+            bridgeIsStarted = false
         }
         saveWorkspaceIfNeeded()
     }
