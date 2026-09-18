@@ -1455,6 +1455,13 @@ struct ComposerImageStrip: View {
             HStack(spacing: 8) {
                 ForEach(images) { img in
                     ThumbnailImage(image: img, size: 56)
+                        .contextMenu {
+                            Button {
+                                ImagePasteSupport.copyToPasteboard(img)
+                            } label: {
+                                Label("拷贝图片", systemImage: "doc.on.doc")
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
                             Button {
                                 onRemove(img.id)
@@ -1484,6 +1491,13 @@ struct MessageImageStrip: View {
             ForEach(images) { img in
                 ThumbnailImage(image: img, size: 72)
                     .onTapGesture { onPreview?(img) }
+                    .contextMenu {
+                        Button {
+                            ImagePasteSupport.copyToPasteboard(img)
+                        } label: {
+                            Label("拷贝图片", systemImage: "doc.on.doc")
+                        }
+                    }
             }
         }
     }
@@ -1509,6 +1523,13 @@ struct ImagePreviewSheet: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 900, maxHeight: 640)
                     .padding()
+                    .contextMenu {
+                        Button {
+                            ImagePasteSupport.copyToPasteboard(image)
+                        } label: {
+                            Label("拷贝图片", systemImage: "doc.on.doc")
+                        }
+                    }
             } else {
                 ContentUnavailableView("无法解码图片", systemImage: "exclamationmark.triangle")
             }

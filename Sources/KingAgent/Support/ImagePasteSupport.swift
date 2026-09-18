@@ -185,4 +185,17 @@ enum ImagePasteSupport {
     static func nsImage(from image: AttachedImage) -> NSImage? {
         NSImage(data: image.data)
     }
+
+    /// Put an attachment onto the system clipboard (right-click 拷贝图片).
+    /// Publishes both TIFF and PNG so any receiving app finds a format it reads.
+    static func copyToPasteboard(_ image: AttachedImage) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard let nsImage = nsImage(from: image), let tiff = nsImage.tiffRepresentation else { return }
+        pasteboard.setData(tiff, forType: .tiff)
+        if let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            pasteboard.setData(png, forType: .png)
+        }
+    }
 }
