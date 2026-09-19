@@ -1091,8 +1091,8 @@ final class SessionController: ObservableObject {
                 streamBuffer: &snap.streamBuffer,
                 messages: &snap.chatMessages
             )
-        case .toolEnd(let id, _, _, let output, _):
-            Self.applyToolEnd(id: id, output: output, to: &snap.chatMessages)
+        case .toolEnd(let id, _, _, let output, _, let images):
+            Self.applyToolEnd(id: id, output: output, images: images, to: &snap.chatMessages)
         case .subagent(let sub):
             Self.applySubagentEvent(
                 sub,
@@ -1190,8 +1190,8 @@ final class SessionController: ObservableObject {
         case .toolStart(let id, let name, let input):
             Self.beginToolCall(id: id, name: name, input: input, streamBuffer: &streamBuffer, messages: &chatMessages)
             liveThinking = ""
-        case .toolEnd(let id, _, _, let output, _):
-            if !Self.applyToolEnd(id: id, output: output, to: &chatMessages) {
+        case .toolEnd(let id, _, _, let output, _, let images):
+            if !Self.applyToolEnd(id: id, output: output, images: images, to: &chatMessages) {
                 var msg = ChatMessage(role: .assistant, text: "")
                 msg.toolCalls = [
                     ToolCallRecord(
@@ -1199,7 +1199,8 @@ final class SessionController: ObservableObject {
                         name: "tool",
                         input: "",
                         output: String(output.prefix(4000)),
-                        isRunning: false
+                        isRunning: false,
+                        outputImages: images
                     ),
                 ]
                 chatMessages.append(msg)
@@ -1315,7 +1316,12 @@ final class SessionController: ObservableObject {
 
     /// Fill the tool call a result names. Returns whether a match was found.
     @discardableResult
-    private static func applyToolEnd(id: String, output: String, to messages: inout [ChatMessage]) -> Bool {
+    private static func applyToolEnd(
+        id: String,
+        output: String,
+        images: [AttachedImage],
+        to messages: inout [ChatMessage]
+    ) -> Bool {
         let capped = String(output.prefix(4000))
         // An id-bearing result lands on the call that issued it, wherever it sits in the turn:
         // parallel calls finish out of order, so "the newest open one" is a wrong answer.
@@ -1325,6 +1331,7 @@ final class SessionController: ObservableObject {
                     continue
                 }
                 messages[idx].toolCalls[runIdx].output = capped
+                messages[idx].toolCalls[runIdx].outputImages = images
                 messages[idx].toolCalls[runIdx].isRunning = false
                 return true
             }
@@ -1335,9 +1342,11 @@ final class SessionController: ObservableObject {
         var msg = messages[idx]
         if let runIdx = msg.toolCalls.lastIndex(where: \.isRunning) {
             msg.toolCalls[runIdx].output = capped
+            msg.toolCalls[runIdx].outputImages = images
             msg.toolCalls[runIdx].isRunning = false
         } else if let lastIdx = msg.toolCalls.indices.last {
             msg.toolCalls[lastIdx].output = capped
+            msg.toolCalls[lastIdx].outputImages = images
             msg.toolCalls[lastIdx].isRunning = false
         } else {
             return false
@@ -1415,9 +1424,9 @@ final class SessionController: ObservableObject {
             guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
             attachToolStart(id: toolCallID, name: name, input: input, to: &runs[idx].messages)
 
-        case .toolEnd(let toolUseID, let toolCallID, let output):
+        case .toolEnd(let toolUseID, let toolCallID, let output, let images):
             guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
-            applyToolEnd(id: toolCallID, output: output, to: &runs[idx].messages)
+            applyToolEnd(id: toolCallID, output: output, images: images, to: &runs[idx].messages)
 
         case .finished(let toolUseID, let isError):
             guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }

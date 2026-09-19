@@ -49,6 +49,12 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
     /// Views must read these — parsing JSON in `body` re-parses every tool on each expand.
     var displayTitle: String
     var inputBlockText: String
+    /// Images a tool handed back — today only a `Read` on an image file produces these.
+    /// Bytes stay in memory: like user attachments they are not written to `tree.json`.
+    var outputImages: [AttachedImage] = []
+    /// Restored-from-disk count when `outputImages` is empty (bytes not persisted),
+    /// so a reloaded conversation says the images existed instead of dropping them silently.
+    var outputImagePlaceholderCount: Int = 0
 
     init(
         id: UUID = UUID(),
@@ -56,7 +62,8 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
         name: String,
         input: String,
         output: String = "",
-        isRunning: Bool
+        isRunning: Bool,
+        outputImages: [AttachedImage] = []
     ) {
         self.id = id
         self.toolUseID = toolUseID
@@ -64,6 +71,7 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
         self.input = input
         self.output = output
         self.isRunning = isRunning
+        self.outputImages = outputImages
         let derived = Self.deriveDisplay(name: name, input: input)
         self.displayTitle = derived.title
         self.inputBlockText = derived.inputBlock
@@ -80,7 +88,8 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
             .flatMap { $0.isEmpty ? nil : $0 }
         var hint: String?
         if let object {
-            for key in ["command", "cmd", "file_path", "filePath", "path", "notebook_path", "pattern", "query", "glob"] {
+            // `target_file` is Grok's spelling; Claude Code uses `file_path`.
+            for key in ["command", "cmd", "file_path", "filePath", "target_file", "path", "notebook_path", "pattern", "query", "glob"] {
                 guard let value = object[key] as? String else { continue }
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -99,22 +108,34 @@ struct ToolCallRecord: Identifiable, Hashable, Sendable {
     }
 
     private static func categoryTitle(name: String, hint: String?) -> String {
-        let shortHint = hint.map { value -> String in
+        switch name.lowercased() {
+        // `read_file` is what the Grok ACP path reports.
+        case "read", "view", "ls", "read_file":
+            // A read is about one file: the last path component reads better than a
+            // truncated path, and the block that repeated the path is dropped anyway.
+            return hint.map { "读取 \(lastPathComponent(of: $0))" } ?? "读取"
+        case "glob", "grep", "search", "websearch":
+            return shortHint(hint).map { "搜索 \($0)" } ?? "搜索"
+        case "edit", "write", "multiedit", "notebookedit", "apply_patch", "patch":
+            return shortHint(hint).map { "编辑 \($0)" } ?? "编辑"
+        case "bash", "shell", "execute", "run", "terminal", "powershell":
+            return shortHint(hint).map { "运行 \($0)" } ?? "运行命令"
+        default:
+            return shortHint(hint).map { "\(name) \($0)" } ?? name
+        }
+    }
+
+    /// The file a path names, keeping its raw separators so a Windows path reads back
+    /// as typed. Falls back to the whole string when there is no separator.
+    private static func lastPathComponent(of path: String) -> String {
+        path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
+    }
+
+    private static func shortHint(_ hint: String?) -> String? {
+        hint.map { value -> String in
             let limit = 48
             guard value.count > limit else { return value }
             return "…" + String(value.suffix(limit - 1))
-        }
-        switch name.lowercased() {
-        case "read", "view", "ls":
-            return shortHint.map { "读取 \($0)" } ?? "读取"
-        case "glob", "grep", "search", "websearch":
-            return shortHint.map { "搜索 \($0)" } ?? "搜索"
-        case "edit", "write", "multiedit", "notebookedit", "apply_patch", "patch":
-            return shortHint.map { "编辑 \($0)" } ?? "编辑"
-        case "bash", "shell", "execute", "run", "terminal", "powershell":
-            return shortHint.map { "运行 \($0)" } ?? "运行命令"
-        default:
-            return shortHint.map { "\(name) \($0)" } ?? name
         }
     }
 }
@@ -277,7 +298,7 @@ enum SubagentEvent: Sendable {
     case text(toolUseID: String, text: String)
     case thinking(toolUseID: String, text: String)
     case toolStart(toolUseID: String, toolCallID: String, name: String, input: String)
-    case toolEnd(toolUseID: String, toolCallID: String, output: String)
+    case toolEnd(toolUseID: String, toolCallID: String, output: String, images: [AttachedImage])
     case finished(toolUseID: String, isError: Bool)
 }
 
@@ -287,7 +308,7 @@ enum RemoteAgentEvent: Sendable {
     case thinking(String)
     /// `id` is the provider's tool-call id (empty when it sends none).
     case toolStart(id: String, name: String, input: String)
-    case toolEnd(id: String, name: String, input: String, output: String, isError: Bool)
+    case toolEnd(id: String, name: String, input: String, output: String, isError: Bool, images: [AttachedImage])
     case system(String)
     case error(String)
     case done

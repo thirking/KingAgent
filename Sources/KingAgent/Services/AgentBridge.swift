@@ -375,7 +375,7 @@ actor AgentBridge {
             case .subagent(.started(let toolUseID, _, _, _)):
                 if !toolUseID.isEmpty { subagentToolUseIDs.insert(toolUseID) }
                 onEvent?(event)
-            case .toolEnd(let id, _, _, _, let isError):
+            case .toolEnd(let id, _, _, _, let isError, _):
                 // The result handed back to a Task call ends that subagent; it never was a
                 // tool row in the parent turn to begin with.
                 if !id.isEmpty, subagentToolUseIDs.contains(id) {
@@ -616,7 +616,7 @@ actor AgentBridge {
         let method = obj["method"] as? String
         let rpcID = GrokACP.jsonRPCId(obj["id"])
 
-        if let method, let rpcID {
+        if let method, let rpcID, Self.grokReverseRequestMethods.contains(method) {
             handleGrokReverseRequest(method: method, id: rpcID, obj: obj)
             return
         }
@@ -650,6 +650,16 @@ actor AgentBridge {
             onEvent?(event)
         }
     }
+
+    /// ACP sends its notifications as methods carrying no `id` — `session/update` is one of
+    /// them, and treating every non-response method as a reverse request answered it with
+    /// "Method not found" and dropped the update. This is the full set of methods Grok asks
+    /// the client to answer.
+    private static let grokReverseRequestMethods: Set<String> = [
+        "session/request_permission",
+        "_x.ai/ask_user_question",
+        "_x.ai/exit_plan_mode",
+    ]
 
     private func handleGrokReverseRequest(method: String, id: String, obj: [String: Any]) {
         let params = obj["params"] as? [String: Any] ?? [:]
@@ -1022,16 +1032,29 @@ actor AgentBridge {
                 for block in content {
                     if block["type"] as? String == "tool_result",
                        let contentVal = block["content"] {
-                        let output = stringifyToolResult(contentVal)
+                        let split = splitToolResult(contentVal)
+                        let output = split.text
                         let callID = block["tool_use_id"] as? String ?? ""
                         let isError = block["is_error"] as? Bool ?? false
                         if let parent {
                             return ParsedAgentLine(events: [
-                                .subagent(.toolEnd(toolUseID: parent, toolCallID: callID, output: output)),
+                                .subagent(.toolEnd(
+                                    toolUseID: parent,
+                                    toolCallID: callID,
+                                    output: output,
+                                    images: split.images
+                                )),
                             ])
                         }
                         return ParsedAgentLine(
-                            events: [.toolEnd(id: callID, name: "tool", input: "", output: output, isError: isError)],
+                            events: [.toolEnd(
+                                id: callID,
+                                name: "tool",
+                                input: "",
+                                output: output,
+                                isError: isError,
+                                images: split.images
+                            )],
                             streamedChars: output.count
                         )
                     }
@@ -1171,7 +1194,7 @@ actor AgentBridge {
             let output = obj["rawOutput"].map { stringifyAny($0) } ?? ""
             let id = (obj["toolCallId"] as? String) ?? ""
             return ParsedAgentLine(
-                events: [.toolEnd(id: id, name: "tool", input: "", output: output, isError: status == "failed")],
+                events: [.toolEnd(id: id, name: "tool", input: "", output: output, isError: status == "failed", images: [])],
                 streamedChars: output.count
             )
         case "available_commands", "usage", "end", "reasoning", "thinking", "thought":
@@ -1215,16 +1238,44 @@ actor AgentBridge {
         return "\(dict)"
     }
 
-    private static func stringifyToolResult(_ value: Any) -> String {
-        if let s = value as? String { return s }
-        if let arr = value as? [[String: Any]] {
-            return arr.map { block in
-                if let t = block["text"] as? String { return t }
-                return stringify(block)
-            }.joined(separator: "\n")
+    /// Split a tool result into its text half and any image blocks. A `Read` on an image
+    /// file hands back an image payload, which used to fall through to the `stringify`
+    /// branch and dump the whole base64 body into the transcript.
+    ///
+    /// A plain string is re-read as JSON when it looks like one: transcripts written by an
+    /// older build stored the stringified payload, and this recovers those images too.
+    private static func splitToolResult(_ value: Any) -> (text: String, images: [AttachedImage]) {
+        if let s = value as? String {
+            if let block = ImagePayload.jsonObject(s), let image = ImagePayload.image(from: block) {
+                return ("", [image])
+            }
+            return (s, [])
         }
-        if let dict = value as? [String: Any] { return stringify(dict) }
-        return "\(value)"
+        if let arr = value as? [[String: Any]] {
+            var texts: [String] = []
+            var images: [AttachedImage] = []
+            for block in arr {
+                if let image = ImagePayload.image(from: block) {
+                    images.append(image)
+                    continue
+                }
+                if let t = block["text"] as? String {
+                    texts.append(t)
+                    continue
+                }
+                texts.append(stringify(block))
+            }
+            return (texts.joined(separator: "\n"), images)
+        }
+        if let dict = value as? [String: Any] {
+            if let image = ImagePayload.image(from: dict) { return ("", [image]) }
+            return (stringify(dict), [])
+        }
+        return ("\(value)", [])
+    }
+
+    private static func stringifyToolResult(_ value: Any) -> String {
+        splitToolResult(value).text
     }
 
     private static func firstJSONString(_ line: String, key: String) -> String? {

@@ -146,12 +146,19 @@ enum GrokACP {
                 return ParsedAgentLine(callPromptTokens: occupancy, finalizesCall: occupancy != nil, isProtocol: true)
             }
             let id = (update["toolCallId"] as? String) ?? ""
-            let output = update["rawOutput"].map { stringifyAny($0) } ?? contentText(update) ?? ""
+            let split = splitToolOutput(update)
             return ParsedAgentLine(
-                events: [.toolEnd(id: id, name: name, input: "", output: output, isError: status == "failed")],
+                events: [.toolEnd(
+                    id: id,
+                    name: name,
+                    input: "",
+                    output: split.text,
+                    isError: status == "failed",
+                    images: split.images
+                )],
                 callPromptTokens: occupancy,
                 finalizesCall: occupancy != nil,
-                streamedChars: output.count
+                streamedChars: split.text.count
             )
         default:
             break
@@ -165,6 +172,74 @@ enum GrokACP {
     private static func isAskTool(_ name: String) -> Bool {
         let lower = name.lowercased()
         return lower == "ask_user_question" || lower == "askuserquestion" || lower.hasPrefix("ask:")
+    }
+
+    /// Split a tool result into text and any image it carries. Grok returns images as
+    /// `{"ImageContent":{"data":"…"}}`; without this the base64 body is JSON-stringified
+    /// straight into the transcript. Falls back to the old text handling for everything else.
+    ///
+    /// `content` repeats the image payload as a sibling of `rawOutput`, so it is read for
+    /// text only — searching it too would collect the same image twice.
+    private static func splitToolOutput(_ update: [String: Any]) -> (text: String, images: [AttachedImage]) {
+        var texts: [String] = []
+        var images: [AttachedImage] = []
+
+        if let raw = update["rawOutput"] ?? update["output"] {
+            if let dict = raw as? [String: Any] {
+                if let image = ImagePayload.image(from: dict) {
+                    images.append(image)
+                } else {
+                    texts.append(contentText(dict) ?? stringify(dict))
+                }
+            } else if let arr = raw as? [[String: Any]] {
+                for block in arr {
+                    if let image = ImagePayload.image(from: block) {
+                        images.append(image)
+                    } else {
+                        texts.append(contentText(block) ?? stringify(block))
+                    }
+                }
+            } else if let s = raw as? String {
+                texts.append(s)
+            } else {
+                texts.append(stringifyAny(raw))
+            }
+        }
+
+        if let content = update["content"] {
+            if let arr = content as? [[String: Any]] {
+                if !arr.contains(where: { ImagePayload.image(from: $0) != nil }) {
+                    for block in arr {
+                        if let text = contentText(block) { texts.append(text) }
+                    }
+                }
+            } else if let dict = content as? [String: Any], let text = contentText(dict) {
+                texts.append(text)
+            } else if let s = content as? String {
+                texts.append(s)
+            }
+        }
+
+        let joined = texts.filter { !$0.isEmpty }.joined(separator: "\n")
+        if joined.isEmpty, let title = update["title"] as? String, !title.isEmpty {
+            // ACP results carry no prose — a read reports the file it opened through `title`,
+            // and that is all a user has to read once the image itself is rendered. The
+            // backticks Grok wraps the path in are dropped; the tool row supplies the verb.
+            return (nameTitle(title), images)
+        }
+        return (joined, images)
+    }
+
+    /// `Read \`/tmp/x.png\`` → `/tmp/x.png`, leaving any other title untouched.
+    private static func nameTitle(_ title: String) -> String {
+        var text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let space = text.firstIndex(of: " ") else { return text }
+        let head = String(text[text.startIndex..<space]).lowercased()
+        guard head == "read" || head == "view" || head == "ls" else { return text }
+        text = String(text[text.index(after: space)...]).trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("`") { text.removeFirst() }
+        if text.hasSuffix("`") { text.removeLast() }
+        return text.isEmpty ? title : text
     }
 
     private static func toolName(from update: [String: Any]) -> String {

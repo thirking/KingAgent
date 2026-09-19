@@ -1210,7 +1210,7 @@ private enum ToolCategory {
 private extension ToolCallRecord {
     var category: ToolCategory {
         switch name.lowercased() {
-        case "read", "view", "ls":
+        case "read", "view", "ls", "read_file":
             return .read
         case "glob", "grep", "search", "websearch":
             return .search
@@ -1384,13 +1384,42 @@ private extension ToolCallRecord {
     @ViewBuilder
     var detailBody: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !inputBlockText.isEmpty {
+            // A read names its target in the title, so a block repeating the path is noise.
+            if !inputBlockText.isEmpty, !Self.inputIsRedundant(name: name, title: displayTitle) {
                 ToolDetailBlock(kind: .input, text: inputBlockText)
             }
-            if !output.isEmpty {
+            if !output.isEmpty, !Self.outputIsRedundant(name: name, title: displayTitle, output: output) {
                 ToolDetailBlock(kind: .output, text: output)
             }
+            if !outputImages.isEmpty {
+                ToolOutputImageRow(images: outputImages)
+            } else if outputImagePlaceholderCount > 0 {
+                Label("\(outputImagePlaceholderCount) 张图片（未随会话持久化）", systemImage: "photo")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+            }
         }
+    }
+
+    /// Whether the title already carries everything the input block would show.
+    static func inputIsRedundant(name: String, title: String) -> Bool {
+        switch name.lowercased() {
+        case "read", "view", "ls", "read_file":
+            // `读取 <path>` — the block holds that same path, or the output does.
+            return title.hasPrefix("读取 ")
+        default:
+            return false
+        }
+    }
+
+    /// A read's output is the path the title already names, so the block would repeat it.
+    static func outputIsRedundant(name: String, title: String, output: String) -> Bool {
+        guard inputIsRedundant(name: name, title: title) else { return false }
+        let path = String(title.dropFirst("读取 ".count))
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == path || trimmed.hasSuffix("/" + path) || trimmed.hasSuffix("\\" + path)
     }
 }
 
@@ -1453,6 +1482,52 @@ private struct ToolDetailBlock: View {
 }
 
 // MARK: - Image attachments
+
+/// Images a tool returned (a `Read` on an image file). Fits inside a fixed height budget:
+/// the image scales down proportionally, so a tall screenshot shrinks instead of being cropped.
+private struct ToolOutputImageRow: View {
+    let images: [AttachedImage]
+
+    var body: some View {
+        ForEach(images) { img in
+            ToolOutputImage(image: img)
+        }
+    }
+}
+
+private struct ToolOutputImage: View {
+    let image: AttachedImage
+
+    @State private var isPreviewing = false
+
+    private static let maxHeight: CGFloat = 280
+    private static let maxWidth: CGFloat = 420
+
+    var body: some View {
+        Group {
+            if let nsImage = ImagePasteSupport.nsImage(from: image) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: Self.maxWidth, maxHeight: Self.maxHeight, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
+                    )
+                    .onTapGesture { isPreviewing = true }
+                    .help("点击查看大图")
+            } else {
+                Label("无法解码图片", systemImage: "photo")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $isPreviewing) {
+            ImagePreviewSheet(image: image)
+        }
+    }
+}
 
 private struct ThumbnailImage: View {
     let image: AttachedImage

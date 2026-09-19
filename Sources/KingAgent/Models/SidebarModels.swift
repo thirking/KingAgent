@@ -33,6 +33,25 @@ struct StoredToolCall: Codable, Hashable, Sendable {
     var name: String = ""
     var input: String = ""
     var output: String = ""
+    /// Image count only — raw bytes are intentionally not written to tree.json.
+    var imageCount: Int = 0
+
+    init(name: String = "", input: String = "", output: String = "", imageCount: Int = 0) {
+        self.name = name
+        self.input = input
+        self.output = output
+        self.imageCount = imageCount
+    }
+
+    /// Hand-written so `imageCount` stays a plain Int for callers while tree.json written
+    /// before the field existed still decodes — a synthesized init would demand the key.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        input = try c.decodeIfPresent(String.self, forKey: .input) ?? ""
+        output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        imageCount = try c.decodeIfPresent(Int.self, forKey: .imageCount) ?? 0
+    }
 }
 
 struct StoredChatMessage: Codable, Hashable, Sendable {
@@ -66,7 +85,12 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
-            StoredToolCall(name: $0.name, input: $0.input, output: $0.output)
+            StoredToolCall(
+                name: $0.name,
+                input: $0.input,
+                output: $0.output,
+                imageCount: $0.outputImages.count + $0.outputImagePlaceholderCount
+            )
         }
         if let tool = message.toolCalls.first {
             self.toolName = tool.name
@@ -88,7 +112,14 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         msg.subagent = subagent?.asSubagentCard()
         if !toolCalls.isEmpty {
             msg.toolCalls = toolCalls.map {
-                ToolCallRecord(name: $0.name, input: $0.input, output: $0.output, isRunning: false)
+                var record = ToolCallRecord(
+                    name: $0.name,
+                    input: $0.input,
+                    output: Self.stripUnreadableImagePayload($0.output),
+                    isRunning: false
+                )
+                record.outputImagePlaceholderCount = $0.imageCount
+                return record
             }
         } else if !toolName.isEmpty {
             msg.toolCalls = [
@@ -96,6 +127,15 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
             ]
         }
         return msg
+    }
+
+    /// Transcripts written before images were parsed stored the image payload as text, and
+    /// the 4000-character cap kept only a few KB of it — too little to decode, so the tool
+    /// row would otherwise open onto a wall of base64. The payload is replaced by a note
+    /// saying why it is gone; nothing readable is lost, since the rest was never stored.
+    static func stripUnreadableImagePayload(_ output: String) -> String {
+        guard output.contains("iVBORw0") else { return output }
+        return "（图片数据在旧版本中被截断，已无法恢复）"
     }
 }
 
