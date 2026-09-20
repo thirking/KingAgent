@@ -218,6 +218,11 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     /// 摘要生成的那一刻。渲染「3 分钟前」用它而不是 `createdAt`——两者通常相同，但摘要
     /// 行可能是从盘上读回来的，落盘字段只有一个就够。
     var recapUpdatedAt: Date?
+    /// 这一轮处理开始的时刻。挂在 Agent 回合的第一条消息上，界面据此显示「已处理 Ns」。
+    /// nil 表示这条消息不属于任何计时回合（用户消息、系统提示、盘上读回来的老记录）。
+    var turnStartedAt: Date?
+    /// 这一轮结束（`.done` / 出错 / 停止）的时刻。nil 表示还在跑，界面按当前时间实时计时。
+    var turnFinishedAt: Date?
     var createdAt = Date()
 }
 

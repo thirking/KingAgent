@@ -1182,6 +1182,12 @@ struct AgentTurnBubble: View {
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
 
+    /// 折叠区（工具卡、思考、中途正文）展开与否。处理中默认展开——用户要看着它干活；
+    /// 一轮结束后自动收起，只把结案陈词留在外面。
+    @State private var isProcessExpanded = true
+    /// 用户有没有自己动过这个开关。动过之后，回合结束就不再替他收起。
+    @State private var didToggleManually = false
+
     /// Identity comes from position, not content. A streaming token rewrites the text on every
     /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
     /// per token — which showed up as the transcript scrollbar moving on its own.
@@ -1225,34 +1231,166 @@ struct AgentTurnBubble: View {
         return out
     }
 
+    /// 本轮处理的起止时刻。起点挂在回合的第一条消息上，终点在回合收尾时写回同一条。
+    private var turned: (start: Date, end: Date?)? {
+        guard let start = messages.compactMap(\.turnStartedAt).first else { return nil }
+        return (start, messages.compactMap(\.turnFinishedAt).first)
+    }
+
+    /// 最后一段正文就是结案陈词；它前面的全部（思考、工具、中途说明）都属于「过程」。
+    /// 只有正文的回合（没有工具、没有中途段落）没有可折叠的东西，直接当陈词显示。
+    private var lastTextIndex: Int? {
+        sections.indices.last { index in
+            if case .text = sections[index] { return true }
+            return false
+        }
+    }
+
     var body: some View {
         let items = sections
+        let conclusionIndex = lastTextIndex
 
         VStack(alignment: .leading, spacing: 16) {
-            ForEach(items.indices, id: \.self) { index in
-                switch items[index] {
-                case .images(let images, let placeholder):
-                    if !images.isEmpty {
-                        MessageImageStrip(images: images, onPreview: onPreviewImage)
-                    } else if placeholder > 0 {
-                        Label("\(placeholder) 张图片（未随会话持久化）", systemImage: "photo")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+            if let turned {
+                processSection(
+                    items: conclusionIndex.map { Array(items[..<$0]) } ?? items,
+                    hasConclusion: conclusionIndex != nil,
+                    start: turned.start,
+                    end: turned.end
+                )
+            }
+
+            if conclusionIndex == nil {
+                // 没有计时（老会话）或整轮都是正文：原样铺开，不做折叠。
+                if turned == nil {
+                    ForEach(items.indices, id: \.self) { index in
+                        sectionView(items[index])
                     }
-                case .text(let text, let isError):
-                    // 和子代理面板一致：正文直接渲染，不套外层气泡。
-                    MarkdownBody(source: text, tint: isError ? .red : nil)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                case .tools(let tools):
-                    ToolBatchCard(tools: tools)
-                case .subagent(let card):
-                    SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
                 }
+            } else if let conclusionIndex {
+                sectionView(items[conclusionIndex])
             }
         }
+    }
+
+    /// 「已处理 Ns」一行 + 它管着的过程内容。跑动中实时计时并展开，跑完定格并收起。
+    @ViewBuilder
+    private func processSection(
+        items: [Section],
+        hasConclusion: Bool,
+        start: Date,
+        end: Date?
+    ) -> some View {
+        let isRunning = end == nil
+        // 没有可折叠的过程（整轮只有一段正文）时不画这一行，免得出现一个空壳标题。
+        if !items.isEmpty || !hasConclusion {
+            VStack(alignment: .leading, spacing: 12) {
+                ElapsedHeader(
+                    start: start,
+                    end: end,
+                    isExpanded: isProcessExpanded,
+                    onToggle: {
+                        didToggleManually = true
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            isProcessExpanded.toggle()
+                        }
+                    }
+                )
+                .zIndex(1)
+
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(items.indices, id: \.self) { index in
+                        sectionView(items[index])
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipReveal(isExpanded: isProcessExpanded)
+            }
+            // 处理中必须展开：这段就是「正在干什么」。跑完自动收起，除非用户自己动过开关。
+            .onChange(of: isRunning) { _, running in
+                guard !running, !didToggleManually else { return }
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    isProcessExpanded = false
+                }
+            }
+            .onAppear {
+                if !isRunning, !didToggleManually { isProcessExpanded = false }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionView(_ section: Section) -> some View {
+        switch section {
+        case .images(let images, let placeholder):
+            if !images.isEmpty {
+                MessageImageStrip(images: images, onPreview: onPreviewImage)
+            } else if placeholder > 0 {
+                Label("\(placeholder) 张图片（未随会话持久化）", systemImage: "photo")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+            }
+        case .text(let text, let isError):
+            // 和子代理面板一致：正文直接渲染，不套外层气泡。
+            MarkdownBody(source: text, tint: isError ? .red : nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .tools(let tools):
+            ToolBatchCard(tools: tools)
+        case .subagent(let card):
+            SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
+        }
+    }
+}
+
+/// 「已处理 Ns」这一行：跑动中每秒走一次，结束后定格成总时长。
+///
+/// 计时按绝对时刻算而不是自己累加：展开、重建、切回对话都会重开这个视图，
+/// 用绝对时刻才不会把已经跑过的时间丢掉。
+private struct ElapsedHeader: View {
+    let start: Date
+    let end: Date?
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Group {
+                if let end {
+                    Text("已处理 \(Self.duration(end.timeIntervalSince(start)))")
+                } else {
+                    // 1 秒一跳足够；「已处理」这类读数不需要更密的刷新。
+                    TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                        Text("已处理 \(Self.duration(timeline.date.timeIntervalSince(start)))")
+                    }
+                }
+            }
+            .font(.body)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+
+            if end == nil {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                .foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggle)
+        .help(isExpanded ? "收起处理过程" : "展开处理过程")
+    }
+
+    /// `67` → `"1m 7s"`，与子代理面板同一口径。
+    static func duration(_ seconds: TimeInterval) -> String {
+        let total = Int(max(0, seconds).rounded())
+        guard total >= 60 else { return "\(total)s" }
+        return "\(total / 60)m \(total % 60)s"
     }
 }
 

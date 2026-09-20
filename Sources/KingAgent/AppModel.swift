@@ -45,6 +45,8 @@ struct ConversationWorkspace {
     var grokAuthStatus: GrokAuthStatus? = nil
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
+    /// 本轮处理的开始时刻；切走再切回时「已处理 Ns」不该从头计时。
+    var turnStartedAt: Date? = nil
     var thinkingEffort: ThinkingEffort = .high
     var contextUsage: ContextUsage? = nil
     var subagents: [SubagentRun] = []
@@ -186,6 +188,9 @@ final class SessionController: ObservableObject {
     private var streamBuffer: ChatMessage?
     private var bridgeIsStarted = false
     private var agentKind: AgentKind = .claude
+    /// 当前这一轮处理的开始时刻。`streamBuffer` 会在回合中途被替换、落后台又重建，
+    /// 不能靠它携带计时起点，所以单独存一份；回合结束时按它给首条消息打上完成时刻。
+    private var turnStartedAt: Date?
     /// After a failed `/compact`, the next assistant line often repeats the same reason — skip it.
     private var suppressNextAssistantContaining: String?
     /// The single in-flight `/compact` tip, updated in place as the turn progresses.
@@ -443,6 +448,7 @@ final class SessionController: ObservableObject {
             grokAuthStatus: grokAuthStatus,
             agentKind: agentKind,
             streamBuffer: streamBuffer,
+            turnStartedAt: turnStartedAt,
             thinkingEffort: thinkingEffort,
             contextUsage: contextUsage,
             subagents: subagents,
@@ -498,6 +504,7 @@ final class SessionController: ObservableObject {
         grokAuthStatus = s.grokAuthStatus
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
+        turnStartedAt = s.turnStartedAt
         thinkingEffort = s.thinkingEffort
         contextUsage = s.contextUsage
         subagents = s.subagents
@@ -879,7 +886,9 @@ final class SessionController: ObservableObject {
         }
         isAgentBusy = true
         liveThinking = ""
-        streamBuffer = ChatMessage(role: .assistant, text: "")
+        let turnStart = Date()
+        turnStartedAt = turnStart
+        streamBuffer = ChatMessage(role: .assistant, text: "", turnStartedAt: turnStart)
 
         let convID = selectedConversationID
         let onEvent: @Sendable (RemoteAgentEvent) -> Void = { [weak self] event in
@@ -974,6 +983,9 @@ final class SessionController: ObservableObject {
         pendingAsks = []
         flushStreamBuffer()
         Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
+        // 用户主动停止也算这一轮结束，计时同样定格。
+        Self.finishTurn(messages: &chatMessages)
+        turnStartedAt = nil
         saveWorkspaceIfNeeded()
         if let cid = selectedConversationID, let store {
             persistChatIfNeeded(conversationID: cid, store: store)
@@ -1234,7 +1246,9 @@ final class SessionController: ObservableObject {
         var snap = workspaces[conversationID] ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
         switch event {
         case .assistantText(let text):
-            if snap.streamBuffer == nil { snap.streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if snap.streamBuffer == nil {
+                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages))
+            }
             snap.streamBuffer?.text += text
             if let buf = snap.streamBuffer {
                 if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
@@ -1244,7 +1258,9 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            if snap.streamBuffer == nil { snap.streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if snap.streamBuffer == nil {
+                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages))
+            }
             if !(snap.streamBuffer?.thinking.isEmpty ?? true) { snap.streamBuffer?.thinking += "\n\n" }
             snap.streamBuffer?.thinking += think
         case .textDelta(let d):
@@ -1255,6 +1271,7 @@ final class SessionController: ObservableObject {
                 id: id,
                 name: name,
                 input: input,
+                turnStartedAt: Self.turnStart(in: snap.chatMessages),
                 streamBuffer: &snap.streamBuffer,
                 messages: &snap.chatMessages
             )
@@ -1281,6 +1298,7 @@ final class SessionController: ObservableObject {
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
             snap.pendingAsks = []
+            Self.finishTurn(messages: &snap.chatMessages)
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .done:
@@ -1292,6 +1310,7 @@ final class SessionController: ObservableObject {
             )
             // A turn that ended cannot still be waiting on a question.
             snap.pendingAsks = []
+            Self.finishTurn(messages: &snap.chatMessages)
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
         case .slashCommands:
@@ -1345,7 +1364,7 @@ final class SessionController: ObservableObject {
                     return
                 }
             }
-            if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt) }
             streamBuffer?.text += text
             liveThinking = ""
             if let buf = streamBuffer {
@@ -1356,14 +1375,21 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            if streamBuffer == nil { streamBuffer = ChatMessage(role: .assistant, text: "") }
+            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt) }
             if !(streamBuffer?.thinking.isEmpty ?? true) { streamBuffer?.thinking += "\n\n" }
             streamBuffer?.thinking += think
             liveThinking = streamBuffer?.thinking ?? ""
         case .textDelta(let d):
             applyEventToLive(.assistantText(d))
         case .toolStart(let id, let name, let input):
-            Self.beginToolCall(id: id, name: name, input: input, streamBuffer: &streamBuffer, messages: &chatMessages)
+            Self.beginToolCall(
+                id: id,
+                name: name,
+                input: input,
+                turnStartedAt: turnStartedAt,
+                streamBuffer: &streamBuffer,
+                messages: &chatMessages
+            )
             liveThinking = ""
         case .toolEnd(let id, _, _, let output, _, let images):
             if !Self.applyToolEnd(id: id, output: output, images: images, to: &chatMessages) {
@@ -1400,6 +1426,8 @@ final class SessionController: ObservableObject {
             appendSystem(Self.compactError(e), isError: true)
             pendingAsks = []
             compactTipID = nil
+            Self.finishTurn(messages: &chatMessages)
+            turnStartedAt = nil
             isAgentBusy = false
         case .done:
             flushStreamBuffer()
@@ -1408,6 +1436,8 @@ final class SessionController: ObservableObject {
             // A turn that ended cannot still be waiting on a question.
             pendingAsks = []
             compactTipID = nil
+            Self.finishTurn(messages: &chatMessages)
+            turnStartedAt = nil
             isAgentBusy = false
         case .slashCommands(let names):
             remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
@@ -1449,13 +1479,44 @@ final class SessionController: ObservableObject {
         Self.publishStreamBuffer(streamBuffer: &streamBuffer, messages: &chatMessages)
     }
 
+    /// 一个携带本轮计时起点的空 Agent 消息。回合中途重建缓冲区时用它，否则「已处理 Ns」
+    /// 会从重建那一刻重新计时，而不是从本轮真正开始的时候。
+    ///
+    /// 起点取当前缓冲区的起点；缓冲区在回合中可能被替换过（正文落地后开新的一块），
+    /// 那份起点由 `turnStartedAt` 兜底。
+    private static func makeTurnBuffer(_ startedAt: Date?) -> ChatMessage {
+        ChatMessage(role: .assistant, text: "", turnStartedAt: startedAt)
+    }
+
+    /// 后台对话的回合起点：它没有 workspace 级的 `turnStartedAt`，但一条回合总是紧跟在
+    /// 用户消息之后开始，所以取最后一条用户消息的时刻即可（缺了用户消息就取当下）。
+    private static func turnStart(in messages: [ChatMessage]) -> Date {
+        messages.last(where: { $0.role == .user })?.createdAt ?? Date()
+    }
+
+    /// 回合结束：把完成时刻写到本轮那条带起点的消息上，界面据此把「已处理 Ns」定格。
+    ///
+    /// 起点只由 `turnStartedAt` 记着；找不到就什么都不做——老会话读回来时本来就没有计时，
+    /// 凭一个孤立的起点硬造一条空消息只会多出一个空气泡。
+    private static func finishTurn(messages: inout [ChatMessage]) {
+        guard let idx = messages.indices.last(where: { messages[$0].turnStartedAt != nil }),
+              messages[idx].turnFinishedAt == nil else { return }
+        messages[idx].turnFinishedAt = Date()
+    }
+
     /// Attach a tool call to the current Agent message so tools stay inside the Agent turn.
-    private static func attachToolStart(id: String, name: String, input: String, to messages: inout [ChatMessage]) {
+    private static func attachToolStart(
+        id: String,
+        name: String,
+        input: String,
+        turnStartedAt: Date?,
+        to messages: inout [ChatMessage]
+    ) {
         let record = ToolCallRecord(toolUseID: id, name: name, input: input, output: "", isRunning: true)
         if let last = messages.last, last.role == .assistant {
             messages[messages.count - 1].toolCalls.append(record)
         } else {
-            var msg = ChatMessage(role: .assistant, text: "")
+            var msg = makeTurnBuffer(turnStartedAt)
             msg.toolCalls = [record]
             messages.append(msg)
         }
@@ -1488,6 +1549,7 @@ final class SessionController: ObservableObject {
         id: String,
         name: String,
         input: String,
+        turnStartedAt: Date?,
         streamBuffer: inout ChatMessage?,
         messages: inout [ChatMessage]
     ) {
@@ -1498,12 +1560,14 @@ final class SessionController: ObservableObject {
                 messages.append(buf)
             }
             streamBuffer = nil
-            attachToolStart(id: id, name: name, input: input, to: &messages)
+            attachToolStart(id: id, name: name, input: input, turnStartedAt: turnStartedAt, to: &messages)
             return
         }
         let pendingThinking = streamBuffer?.thinking ?? ""
+        // 缓冲区被清掉时用它自身的起点，别把这一轮已经跑过的时间丢掉。
+        let start = streamBuffer?.turnStartedAt ?? turnStartedAt
         streamBuffer = nil
-        attachToolStart(id: id, name: name, input: input, to: &messages)
+        attachToolStart(id: id, name: name, input: input, turnStartedAt: start, to: &messages)
         guard !pendingThinking.isEmpty,
               let lastIdx = messages.indices.last,
               messages[lastIdx].role == .assistant else { return }
@@ -1622,7 +1686,7 @@ final class SessionController: ObservableObject {
 
         case .toolStart(let toolUseID, let toolCallID, let name, let input):
             guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }
-            attachToolStart(id: toolCallID, name: name, input: input, to: &runs[idx].messages)
+            attachToolStart(id: toolCallID, name: name, input: input, turnStartedAt: nil, to: &runs[idx].messages)
 
         case .toolEnd(let toolUseID, let toolCallID, let output, let images):
             guard let idx = runs.firstIndex(where: { $0.toolUseID == toolUseID }) else { return }

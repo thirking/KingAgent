@@ -81,6 +81,9 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     /// Set on inline subagent card rows; the transcript itself is stored under
     /// `ConversationItem.subagents`.
     var subagent: StoredSubagentCard? = nil
+    /// 「已处理 Ns」的起止时刻。可选，理由同 `isNotice`：老 `tree.json` 没有这两个键。
+    var turnStartedAt: Date? = nil
+    var turnFinishedAt: Date? = nil
 
     init(from message: ChatMessage) {
         self.role = message.role
@@ -91,6 +94,8 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.isNotice = message.isNotice
         self.isRecap = message.isRecap
         self.recapUpdatedAt = message.recapUpdatedAt
+        self.turnStartedAt = message.turnStartedAt
+        self.turnFinishedAt = message.turnFinishedAt
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
@@ -114,6 +119,8 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         msg.isNotice = isNotice
         msg.isRecap = isRecap
         msg.recapUpdatedAt = recapUpdatedAt
+        msg.turnStartedAt = turnStartedAt
+        msg.turnFinishedAt = turnFinishedAt
         // 归一化早于本字段写下的记录：当时这类提示被当成了 error。
         if AgentNotice.looksLikeNotice(text) {
             msg.isNotice = true
