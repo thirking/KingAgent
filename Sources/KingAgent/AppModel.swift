@@ -1068,54 +1068,6 @@ final class SessionController: ObservableObject {
         }
     }
 
-    /// 时间线上最后一条用户消息的 id。只有它能被重新编辑——改更早的那条意味着要丢掉它
-    /// 后面所有轮次，而用户看到的「重新编辑」通常是「上一句话我说错了」。
-    var lastUserMessageID: UUID? {
-        chatMessages.last(where: { $0.role == .user })?.id
-    }
-
-    /// 重新编辑并重发指定的一条用户消息（界面只在最后一条上给这个入口）。
-    ///
-    /// 时间线截断到这条消息之前，把改后的文字按正常路径重发。截断之后远端 CLI 那份上下文
-    /// 就和界面分叉了，所以这里连带丢掉 CLI 会话（`discardSession` / 清 `claudeSessionID`）：
-    /// 代价是之前几轮的模型上下文一起没了，换来的是「界面里有什么，模型就记得什么」。
-    ///
-    /// 重发复用 `sendPrompt`，它的前置检查、图片上传、标题推导、失败兜底都照旧生效。
-    func resendEditedMessage(id: UUID, newText: String) async {
-        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !isAgentBusy, !isPreparingConversation else { return }
-        guard let index = chatMessages.lastIndex(where: { $0.id == id && $0.role == .user }) else {
-            return
-        }
-        let original = chatMessages[index]
-        guard !trimmed.isEmpty || !original.images.isEmpty else { return }
-
-        // 截断：这条消息自己也要去掉，`sendPrompt` 会把改后的版本重新追加回去。
-        chatMessages.removeSubrange(index...)
-        // 截掉的那些消息里可能挂着正在跑的回合（计时、子代理、提问面板），一并收干净。
-        Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
-        turnStartedAt = nil
-        pendingAsks = []
-        liveThinking = ""
-        streamBuffer = nil
-        contextUsage = nil
-
-        // 界面截断了，远端那份上下文也得跟着断，否则「界面没有、模型记得」。
-        if let cid = selectedConversationID, let store, var conv = store.conversation(id: cid) {
-            conv.claudeSessionID = nil
-            conv.grokSessionID = nil
-            store.updateConversation(conv)
-        }
-        if let bridge {
-            await bridge.discardSession()
-        }
-        bridgeIsStarted = false
-
-        composerText = ""
-        composerImages = original.images
-        await sendPrompt(trimmed)
-    }
-
     func stopAgent() async {
         guard let bridge else {
             isAgentBusy = false

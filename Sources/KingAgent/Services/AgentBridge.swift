@@ -276,16 +276,6 @@ actor AgentBridge {
         isPersistent = false
     }
 
-    /// 停进程，并把远端 CLI 的会话 id 一并丢掉，下次 `start` 起的是全新会话。
-    ///
-    /// 用户重新编辑历史消息后界面会截断时间线，但 CLI 自己那份上下文已经吃过旧提问，
-    /// 带着 `--resume` / ACP session 重发就会出现「界面没有、模型记得」的分叉。宁可
-    /// 丢掉之前几轮的模型上下文，也不要两边对不上。
-    func discardSession() {
-        stop()
-        sessionId = nil
-    }
-
     // MARK: - Non-blocking process I/O
 
     private func attachIO(proc: Process, stdout: FileHandle, stderr: FileHandle) {
