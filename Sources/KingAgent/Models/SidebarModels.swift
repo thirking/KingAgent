@@ -22,6 +22,9 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var messages: [StoredChatMessage] = []
     /// Remote Claude Code session id for `--resume` after process/app restart.
     var claudeSessionID: String? = nil
+    /// Remote Grok ACP session id, reattached with `session/resume` on restart. Optional for
+    /// the same reason as `subagents`: old `tree.json` has no such key.
+    var grokSessionID: String? = nil
     /// Task-tool subagents run in this conversation, each with its own transcript.
     /// Optional on purpose: a synthesized `init(from:)` ignores property defaults, so a
     /// non-optional field would fail the whole `tree.json` decode for every file written

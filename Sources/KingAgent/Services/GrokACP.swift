@@ -61,6 +61,15 @@ enum GrokACP {
         return "Grok ACP 请求失败"
     }
 
+    /// `session/load` 的重放标记。挂在 `params._meta.isReplay` 上；实测 33 条重放事件里
+    /// 26 条带它，其余是 `available_commands_update` 这类本来就不出界面的通知。
+    static func isReplay(_ params: [String: Any]?) -> Bool {
+        let meta = params?["_meta"] as? [String: Any]
+        if let b = meta?["isReplay"] as? Bool { return b }
+        if let n = intValue(meta?["isReplay"]) { return n != 0 }
+        return false
+    }
+
     /// Occupancy from ACP `_meta.totalTokens` (session/update params or prompt result).
     /// This is the context-window fill, not the billing aggregate on `usage`.
     static func occupancyTokens(from obj: [String: Any]) -> Int? {
@@ -135,6 +144,12 @@ enum GrokACP {
         let update = params?["update"] as? [String: Any] ?? [:]
         let kind = update["sessionUpdate"] as? String ?? update["type"] as? String ?? ""
         let occupancy = occupancyTokens(from: obj)
+        // `session/load` 会把整个旧会话按原样重放一遍，每条都带 `_meta.isReplay: true`。
+        // 那些内容界面上早就有了，放进来就是「上一轮又输出一遍」。整条丢弃，连用量一起——
+        // 重放的 totalTokens 是历史值，拿它当当前占用会让上下文环跳回旧刻度。
+        if isReplay(params) {
+            return ParsedAgentLine(isProtocol: true)
+        }
 
         switch kind {
         case "agent_message_chunk", "agent_message":

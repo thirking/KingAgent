@@ -753,9 +753,9 @@ final class SessionController: ObservableObject {
                 await startPersistentClaude()
             } else if agentKind == .grok {
                 // A cold connect means any grok ACP session this conversation had is gone —
-                // the process died with the old connection. Sending a prompt starts a fresh
-                // remote session, so mark this one unstarted instead of leaving a bridge whose
-                // `bridgeIsStarted` claims it is up.
+                // the process died with the old connection. The first send relaunches it and
+                // `session/resume` reattaches the stored session, so start unstarted and let
+                // the send path drive the handshake rather than holding a stale `bridgeIsStarted`.
                 bridgeIsStarted = false
             }
         } catch {
@@ -1103,6 +1103,7 @@ final class SessionController: ObservableObject {
         // 界面截断了，远端那份上下文也得跟着断，否则「界面没有、模型记得」。
         if let cid = selectedConversationID, let store, var conv = store.conversation(id: cid) {
             conv.claudeSessionID = nil
+            conv.grokSessionID = nil
             store.updateConversation(conv)
         }
         if let bridge {
@@ -1203,17 +1204,27 @@ final class SessionController: ObservableObject {
     func startPersistentGrok() async {
         guard agentKind == .grok, let bridge else { return }
         let convID = selectedConversationID
+        let resumeID = convID.flatMap { store?.conversation(id: $0)?.grokSessionID }
         await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
         do {
-            try await bridge.start(workdir: remotePath, effort: effortArgument) { [weak self] event in
+            try await bridge.start(workdir: remotePath, resumeSessionID: resumeID, effort: effortArgument) { [weak self] event in
                 Task { @MainActor in
                     self?.handle(event, conversationID: convID)
                 }
             }
             bridgeIsStarted = true
         } catch {
-            appendSystem("启动 Grok 会话失败: \(error.localizedDescription)", isError: true)
             bridgeIsStarted = false
+            // 恢复失败不建新会话、不动原 id：界面历史还在，用户能自己判断要不要放弃这轮上下文。
+            if let resumeID, !resumeID.isEmpty {
+                appendSystem(
+                    "无法恢复 Grok 会话（\(resumeID.prefix(8))…）：\(error.localizedDescription)。"
+                        + "本地聊天记录不受影响；发送消息前请先选择是否新建会话。",
+                    isError: true
+                )
+            } else {
+                appendSystem("启动 Grok 会话失败: \(error.localizedDescription)", isError: true)
+            }
         }
         saveWorkspaceIfNeeded()
     }
@@ -1324,6 +1335,22 @@ final class SessionController: ObservableObject {
         store.updateConversation(conv)
     }
 
+    /// Grok 的那份：ACP 会话 id 只活在内存里，不落盘就必然在重开后丢上下文。
+    /// 与 claude 同一套写法，只是 `grokSessionID` 是独立字段——同一段对话换过 Agent，
+    /// 两边各留各的 id，不互相覆盖。
+    ///
+    /// **已有 id 一律不回写。** 桥上的 id 只可能在两种情况下与库里不同：手上这段对话的会话
+    /// 换了（不该发生），或写入的是另一段对话的 id（并发切对话时更危险）。两种都不该覆盖。
+    private func persistGrokSessionID(conversationID: UUID, bridge: AgentBridge?) async {
+        guard let store, let bridge else { return }
+        guard let sid = await bridge.activeSessionId, !sid.isEmpty else { return }
+        guard var conv = store.conversation(id: conversationID) else { return }
+        // 空 → 写入（新对话的首次绑定）；非空 → 只在完全一致时无事发生，不一致就保留原值。
+        if let existing = conv.grokSessionID, !existing.isEmpty { return }
+        conv.grokSessionID = sid
+        store.updateConversation(conv)
+    }
+
     private func handle(_ event: RemoteAgentEvent, conversationID: UUID?) {
         guard let conversationID else { return }
         // `system/init` carries session_id — sync it once rather than per stream delta.
@@ -1331,7 +1358,14 @@ final class SessionController: ObservableObject {
             let targetBridge = conversationID == activeConversationID
                 ? bridge
                 : workspaces[conversationID]?.bridge
-            Task { await persistClaudeSessionID(conversationID: conversationID, bridge: targetBridge) }
+            let kind = store?.conversation(id: conversationID)?.agentKind
+            Task {
+                if kind == .grok {
+                    await persistGrokSessionID(conversationID: conversationID, bridge: targetBridge)
+                } else {
+                    await persistClaudeSessionID(conversationID: conversationID, bridge: targetBridge)
+                }
+            }
         }
         if conversationID != activeConversationID {
             applyEventToWorkspace(event, conversationID: conversationID)

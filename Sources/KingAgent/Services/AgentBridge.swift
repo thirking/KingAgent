@@ -130,7 +130,7 @@ actor AgentBridge {
         if agentKind == .grok {
             do {
                 // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
-                try await grokHandshake(cwd: try await grokAbsoluteCwd(cwd))
+                try await grokHandshake(cwd: try await grokAbsoluteCwd(cwd), resumeSessionID: resumeSessionID)
                 grokLaunchedProxy = grokProxyURL
             } catch {
                 stop()
@@ -556,7 +556,7 @@ actor AgentBridge {
         return path
     }
 
-    private func grokHandshake(cwd: String) async throws {
+    private func grokHandshake(cwd: String, resumeSessionID: String? = nil) async throws {
         grokRPCID = 1
         grokPromptRPCID = nil
         let initResult = try await grokRPC("initialize", params: [
@@ -577,11 +577,36 @@ actor AgentBridge {
         }
         // 思考档位不走 `_meta`：Grok 把它做成了 `grok agent --effort <level>`
         // （别名 `--reasoning-effort`，见 `grok agent --help`），在 spawn 时拼进命令行。
-        let created = try await grokRPC("session/new", params: [
+        let params: [String: Any] = [
             "cwd": cwd,
             "mcpServers": [] as [Any],
             "_meta": ["yoloMode": true],
-        ], timeout: .seconds(45))
+        ]
+        // 优先 `session/resume`：它只把会话接回来，**不重放历史**（实测同一会话 load 会吐 34 条
+        // 带 `_meta.isReplay` 的 update，resume 一条都没有）。界面自己就是历史，重放纯属噪声。
+        // 老版本 CLI 没有 resume（`initialize` 的 sessionCapabilities 里才宣告），退回 `session/load`，
+        // 那条路上的重放由 `GrokACP.isReplay` 挡掉。
+        if let resumeSessionID, !resumeSessionID.isEmpty {
+            var resumed = params
+            resumed["sessionId"] = resumeSessionID
+            for method in ["session/resume", "session/load"] {
+                if let result = try? await grokRPC(method, params: resumed, timeout: .seconds(45)) {
+                    sessionId = resumeSessionID
+                    if let window = GrokACP.contextWindow(fromSessionNew: result) {
+                        contextWindow = window
+                    }
+                    return
+                }
+            }
+            // 恢复失败**不再回退 `session/new`**。以前那条兜底会静默丢掉原会话：新 id 被写回
+            // 对话覆盖掉旧的，用户只看到「能继续聊」，而上下文已经换了另一间空房子。
+            // 换成把失败抛出去，由上层提示用户并保留原 id（见 AppModel.startPersistentGrok）。
+            // 这里必须把 `start()` 事前乐观写下的那个 id 清掉：它已经证明是死的，留在桥上
+            // 会让「会话已就绪」的假象继续存在。
+            sessionId = nil
+            throw SSHError.processFailed("无法恢复 Grok 会话 \(resumeSessionID)")
+        }
+        let created = try await grokRPC("session/new", params: params, timeout: .seconds(45))
         guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
             throw SSHError.processFailed("Grok ACP session/new 没有返回 sessionId")
         }
