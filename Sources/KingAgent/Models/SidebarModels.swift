@@ -84,6 +84,9 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     /// 「已处理 Ns」的起止时刻。可选，理由同 `isNotice`：老 `tree.json` 没有这两个键。
     var turnStartedAt: Date? = nil
     var turnFinishedAt: Date? = nil
+    /// 消息落地的时刻，界面据此显示用户消息下方的时间。可选，理由同 `isNotice`：老
+    /// `tree.json` 没有这个键，解出来是 nil，界面就不显示时间，而不是拿重开对话的时刻冒充。
+    var createdAt: Date? = nil
 
     init(from message: ChatMessage) {
         self.role = message.role
@@ -96,6 +99,7 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.recapUpdatedAt = message.recapUpdatedAt
         self.turnStartedAt = message.turnStartedAt
         self.turnFinishedAt = message.turnFinishedAt
+        self.createdAt = message.createdAt
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
@@ -121,6 +125,8 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         msg.recapUpdatedAt = recapUpdatedAt
         msg.turnStartedAt = turnStartedAt
         msg.turnFinishedAt = turnFinishedAt
+        // 老记录没有落盘时间：留 nil，界面不显示时间，也不拿读盘时刻顶替。
+        msg.createdAt = createdAt ?? Date()
         // 归一化早于本字段写下的记录：当时这类提示被当成了 error。
         if AgentNotice.looksLikeNotice(text) {
             msg.isNotice = true

@@ -233,12 +233,36 @@ private extension View {
         modifier(ComposerCircleHover())
     }
 
+    /// 用户消息下方图标按钮的 hover 反馈：圆角矩形底色 + 一个够手点的命中区。
+    /// 尺寸必须留在这里——只给图标画背景的话，底色紧贴字形，点起来也太小。
+    func messageIconHover() -> some View {
+        modifier(MessageIconHover())
+    }
+
     /// 滚动条贴详情栏右缘，所以不能靠挤窄 ScrollView 给面板让位。
     /// 只把这一列在「去掉面板占用后的宽度」里居中：空白 | 内容 | 空白 | 悬浮面板。
     func reservedChatColumn(trailing: CGFloat) -> some View {
         self
             .frame(maxWidth: .infinity)
             .padding(.trailing, trailing)
+    }
+}
+
+/// 用户消息下方图标按钮（拷贝 / 重新编辑）的悬停底色。圆角矩形而不是胶囊/圆形：
+/// 这两个图标并排贴着，方一点和消息气泡的圆角是同一种观感。
+private struct MessageIconHover: ViewModifier {
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: 22, height: 20)
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.primary.opacity(isHovered ? 0.08 : 0))
+            )
+            .onHover { isHovered = $0 }
+            .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
 }
 
@@ -289,6 +313,9 @@ struct ChatView: View {
     /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
     /// invalidate the view, and the onChange closures read it at call time.
     @State private var follow = ChatScrollFollow()
+    /// 正在重新编辑的那条用户消息；nil 表示普通发送。点铅笔进入，发送或取消时退出。
+    /// 只存 id——正文在 `session.composerText` 里，改到一半切走再切回也还在。
+    @State private var editingMessageID: UUID?
     /// 提问面板盖在消息区上的高度上限。滚动区底部要留同样的空，最新消息才不会垫在面板下面。
     private static let askPanelMaxHeight: CGFloat = 360
     private static let askPanelBottomPadding: CGFloat = 8
@@ -317,6 +344,32 @@ struct ChatView: View {
     private func confirmSlashCommand() {
         guard slashIndex >= 0, slashIndex < slashMatches.count else { return }
         session.composerText = slashMatches[slashIndex].display + " "
+    }
+
+    /// 编辑态存在时按「重新编辑并发送」，否则普通发送。截断时间线只发生在这里——
+    /// 点铅笔本身不删任何消息，用户改到一半退出也什么都没丢。
+    private func submitComposer() {
+        guard canSend else { return }
+        guard let editingMessageID else {
+            Task { await session.sendPrompt(session.composerText) }
+            return
+        }
+        let text = session.composerText
+        self.editingMessageID = nil
+        Task { await session.resendEditedMessage(id: editingMessageID, newText: text) }
+    }
+
+    /// 点铅笔：把这条消息的正文和图片回填到输入框，时间线原样不动。
+    private func beginEditing(_ message: ChatMessage) {
+        session.composerText = message.text
+        session.composerImages = message.images
+        editingMessageID = message.id
+    }
+
+    private func cancelEditing() {
+        editingMessageID = nil
+        session.composerText = ""
+        session.composerImages = []
     }
 
     private func moveSlashSelection(_ delta: Int) {
@@ -605,7 +658,14 @@ struct ChatView: View {
     private func rowView(_ row: ChatRow) -> some View {
         switch row {
         case .message(let message):
-            MessageBubble(message: message, onPreviewImage: { previewImage = $0 })
+            MessageBubble(
+                message: message,
+                onPreviewImage: { previewImage = $0 },
+                // 只有时间线上最后一条用户消息能重新编辑。
+                canEdit: message.id == session.lastUserMessageID,
+                isEditDisabled: session.isAgentBusy,
+                onEdit: { beginEditing(message) }
+            )
         case .agentTurn(_, let messages):
             AgentTurnBubble(
                 messages: messages,
@@ -647,6 +707,10 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if editingMessageID != nil {
+                editingBanner
+            }
+
             if showSlashMenu {
                 SlashCommandMenu(
                     commands: slashMatches,
@@ -674,7 +738,7 @@ struct ChatView: View {
                     text: $session.composerText,
                     isEditable: true,
                     onSubmit: {
-                        Task { await session.sendPrompt(session.composerText) }
+                        submitComposer()
                     },
                     canSubmit: { canSend },
                     onPasteImages: { session.addComposerImages($0) },
@@ -887,6 +951,33 @@ struct ChatView: View {
         return "思考强度：改档会重启 Agent 进程以生效（靠 --resume 接回上下文）"
     }
 
+    /// 编辑态提示条：说清楚「发送会丢掉这条消息之后的内容」，并给一个不改了的退路。
+    private var editingBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "pencil")
+                .font(.system(size: 11))
+            Text("正在重新编辑这条消息，发送后它之后的内容会被替换")
+                .font(.caption)
+            Spacer(minLength: 0)
+            Button("取消") { cancelEditing() }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("退出编辑，时间线保持不变")
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.secondary.opacity(0.12))
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.trailing, scrollerInset)
+        .reservedChatColumn(trailing: trailingReserve)
+    }
+
     private var sendButton: some View {
         Group {
             if session.isAgentBusy {
@@ -901,7 +992,7 @@ struct ChatView: View {
                 .help("停止 Agent")
             } else {
                 Button {
-                    Task { await session.sendPrompt(session.composerText) }
+                    submitComposer()
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 28))
@@ -1087,10 +1178,94 @@ private struct SlashCommandRow: View {
     }
 }
 
+/// 消息下方那行「复制 + 时间」。用户消息与 Agent 结案陈词共用，差别只在顺序：
+/// 用户消息是「时间 复制 （铅笔）」，结案陈词是「复制 时间」。
+///
+/// 自己不管显隐——两边的 hover 区间不一样（用户消息悬停整条，结案陈词悬停整个回合），
+/// 由调用方用 `.opacity` 控制。这里保持无状态，谁都能复用。
+struct MessageActionRow: View {
+    let text: String
+    /// 显示的时刻；nil 表示不可知（老会话缺计时字段），这时只画复制按钮。
+    let date: Date?
+    /// 结案陈词那行放在文字下方，需要和正文左对齐；用户消息右对齐由调用方的 VStack 决定。
+    var showsEdit: Bool = false
+    var isEditDisabled: Bool = false
+    var onEdit: (() -> Void)? = nil
+    /// 时间画在图标之前（用户消息）还是之后（结案陈词）。
+    var timeFirst: Bool = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if timeFirst { timeLabel }
+            copyButton
+            if showsEdit { editButton }
+            if !timeFirst { timeLabel }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var timeLabel: some View {
+        if let label = Self.timeLabel(date) {
+            Text(label)
+                .foregroundStyle(.tertiary)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    private var copyButton: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        } label: {
+            Image(systemName: "doc.on.doc")
+        }
+        .buttonStyle(.plain)
+        .messageIconHover()
+        .help("拷贝消息")
+    }
+
+    private var editButton: some View {
+        Button {
+            onEdit?()
+        } label: {
+            Image(systemName: "pencil")
+        }
+        .buttonStyle(.plain)
+        .disabled(isEditDisabled)
+        .messageIconHover()
+        .help(isEditDisabled ? "Agent 正在回复，稍后再编辑" : "重新编辑并发送")
+    }
+
+    /// `9月20日 15:41`。时刻未知时返回 nil，整块不画，免得显示一个假的时间。
+    ///
+    /// 用 `DateFormatter` 而不是 `Date.FormatStyle`：后者的 `.locale(zh_CN)` 在这里不生效，
+    /// 出来的是 `9/20 16:02`，和中文界面对不上。
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+
+    private static func timeLabel(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        return timeFormatter.string(from: date)
+    }
+}
+
 struct MessageBubble: View {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
+    /// 只有时间线上最后一条用户消息给「重新编辑」入口：改更早的那条要丢掉后面所有轮次。
+    var canEdit: Bool = false
+    /// Agent 正在跑 / 会话没连上时不能重发，按钮置灰。
+    var isEditDisabled: Bool = false
+    var onEdit: (() -> Void)? = nil
+    /// 鼠标是否悬停在这条用户消息上。悬停才显示时间与按钮（见 `userFooter`）。
+    @State private var isHovered = false
 
     var body: some View {
         if let card = message.subagent {
@@ -1143,9 +1318,36 @@ struct MessageBubble: View {
                     if !message.toolCalls.isEmpty {
                         ToolBatchCard(tools: message.toolCalls)
                     }
+
+                    if isUser {
+                        userFooter
+                    }
                 }
             }
+            // 悬停检测挂在整条消息上：只挂在那一行图标上的话，鼠标得精准落在图标上才显形。
+            .onHover { if isUser { isHovered = $0 } }
+            // opacity 为 0 的视图默认不参与命中测试，鼠标移到那一行的占位区时事件会穿过去，
+            // hover 就断在气泡底部。这块可命中的形状把整条消息（含 footer 占位）都圈进来。
+            .contentShape(Rectangle())
         }
+    }
+
+    /// 用户消息下方的一行：时间 + 拷贝 + （仅最后一条）重新编辑。
+    /// 加号里的按钮是图标——消息本身已经很长，文字标签会把这一行撑得比气泡还宽。
+    ///
+    /// 整行只在鼠标悬停时显形，平时留空占位：每条消息都挂一行时间会很吵，但直接不画
+    /// 又会让悬停时消息跳一下，所以用透明度切换而不是插入/移除。
+    private var userFooter: some View {
+        MessageActionRow(
+            text: message.text,
+            date: message.createdAt,
+            showsEdit: canEdit,
+            isEditDisabled: isEditDisabled,
+            onEdit: onEdit
+        )
+        .padding(.trailing, 2)
+        .opacity(isHovered ? 1 : 0)
+        .animation(.easeInOut(duration: 0.12), value: isHovered)
     }
 
     private var roleTitle: String {
@@ -1263,6 +1465,8 @@ struct AgentTurnBubble: View {
     @State private var isProcessExpanded = true
     /// 用户有没有自己动过这个开关。动过之后，回合结束就不再替他收起。
     @State private var didToggleManually = false
+    /// 鼠标是否悬停在这一轮上。结案陈词下方的「复制 + 时间」只在这时显形，平时留空占位。
+    @State private var isHovered = false
 
     /// Identity comes from position, not content. A streaming token rewrites the text on every
     /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
@@ -1345,7 +1549,32 @@ struct AgentTurnBubble: View {
                 }
             } else if let conclusionIndex {
                 sectionView(items[conclusionIndex])
+                // 结案陈词下面挂一行「复制 + 时间」。时间取回合结束时刻——陈词是流式追写的，
+                // 落笔那一刻还不算完，用户关心的也是「这轮什么时候定下来」。
+                if case .text(let text, _) = items[conclusionIndex] {
+                    conclusionFooter(text: text)
+                }
             }
+        }
+        .onHover { isHovered = $0 }
+        .contentShape(Rectangle())
+    }
+
+    /// 结案陈词下方那行「复制 + 时间」。悬停整个回合才显形，平时留空占位。
+    ///
+    /// 回合还在跑（`turned` 存在但 `end` 是 nil）时整行不画：那时时间还没有，先冒出一个
+    /// 只有复制的行、结束后旁边再长出一个时间，宽度会跳一下。老会话（`turned == nil`）
+    /// 没有时间可显示，但仍然给复制按钮——回看旧记录时照样用得上。
+    @ViewBuilder
+    private func conclusionFooter(text: String) -> some View {
+        // 跑动中（有计时但还没结束）不画；老会话没有计时，`date` 留 nil 只画复制按钮。
+        let date = turned?.end
+        if turned == nil || date != nil {
+            MessageActionRow(text: text, date: date, timeFirst: false)
+                // 结案陈词靠左，和它上面的正文对齐。
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(isHovered ? 1 : 0)
+                .animation(.easeInOut(duration: 0.12), value: isHovered)
         }
     }
 
