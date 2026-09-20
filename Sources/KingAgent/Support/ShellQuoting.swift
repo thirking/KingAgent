@@ -113,6 +113,19 @@ enum ShellQuoting {
         guard let cmd = cdCommand(for: path, kind: kind) else { return nil }
         return cmd + (kind == .unix ? " && " : "; ")
     }
+
+    /// `cd` 到路径再把绝对路径打出来：返回的就是远端自己认的那个目录。
+    /// 调用方手上有项目路径但还没展开 `~` 时用它，比先问 home 目录再拼少一次往返。
+    /// 依赖 `cdCommand` 已经对路径做过引号处理，这里只负责拼上取路径的那半句。
+    static func cdPwdCommand(for path: String, kind: RemoteShellKind) -> String? {
+        guard let cd = cdCommand(for: path, kind: kind) else { return nil }
+        switch kind {
+        case .unix:
+            return cd + " && pwd -P"
+        case .powershell:
+            return cd + "; (Get-Location).Path"
+        }
+    }
 }
 
 enum ANSI {

@@ -452,6 +452,27 @@ final class SessionController: ObservableObject {
 
     // MARK: - Workspace snapshot
 
+    /// 一段已有缓存、但缓存里缺东西的 workspace 需要在切回时补读什么。都齐了返回 nil，
+    /// `ensureConnected` 便只把连接引用接回去。
+    ///
+    /// 缺件只可能来自更早的版本：那时这些字段还没进 workspace，或那时 `remotePath` 会重置成
+    /// `~`。不能改成「每次都补读」——那正是切回时要等的那几次 SSH 往返。
+    private func needsPrime(_ w: ConversationWorkspace) -> (files: Bool, model: Bool, git: Bool)? {
+        var files = w.files.isEmpty
+        if !files,
+           let project = store?.project(id: w.projectID),
+           !project.remotePath.isEmpty,
+           w.remotePath.isEmpty || w.remotePath == "~" {
+            // 文件列表还在，但目录没了（老缓存不存 remotePath）。拿项目目录当线索补读一次。
+            files = true
+        }
+        // 非 git 项目本来就永远是 unavailable，反复去问一次仓库状态没有意义。
+        let git = w.gitState == nil && w.projectID != UUID()
+        let model = w.modelSnapshot == nil
+        guard files || model || git else { return nil }
+        return (files, model, git)
+    }
+
     private func captureWorkspace() -> ConversationWorkspace {
         ConversationWorkspace(
             hostID: selectedHostID ?? UUID(),
@@ -523,6 +544,14 @@ final class SessionController: ObservableObject {
         isAgentBusy = s.isAgentBusy
         bridgeIsStarted = s.bridgeIsStarted
         remotePath = s.remotePath
+        // 缓存里还是占位的 `~` 时先用项目目录顶上：文件页立刻显示对的地方，而不是先闪一下
+        // home 再跳过去。`~` 原样交给 `refreshFiles`，它自己会展开。
+        if (remotePath.isEmpty || remotePath == "~"),
+           let id = selectedProjectID,
+           let project = store?.project(id: id),
+           !project.remotePath.isEmpty {
+            remotePath = project.remotePath
+        }
         files = s.files
         selectedFilePath = s.selectedFilePath
         editorText = s.editorText
@@ -646,6 +675,10 @@ final class SessionController: ObservableObject {
     private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore, prepareToken token: Int) async {
         defer { finishPreparing(token: token) }
         if let client = hostSSH[host.id] {
+            // 已经有缓存的对话只需把引用接回来：模型配置、文件列表、git 状态、claude 持久会话
+            // 都在切走时随 workspace 保存了，重读一遍不会带来新信息，只是让切回时又等一遍
+            // SSH 往返、界面再盖一次「正在准备会话」。只有真正缺东西时才去读（见 needsPrime）。
+            let resuming = workspaces[conversationID].flatMap { needsPrime($0) }
             ssh = client
             if remoteFS == nil {
                 remoteFS = RemoteFS(ssh: client, profile: host)
@@ -658,16 +691,27 @@ final class SessionController: ObservableObject {
             if status != .connected {
                 status = .connected
             }
-            if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
-                remotePath = expanded
-            }
             if bridge == nil {
                 bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
                 await bridge?.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
             }
-            await refreshFiles()
-            await refreshModel()
-            await refreshGit()
+            if let prime = resuming {
+                if prime.files {
+                    if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
+                        remotePath = expanded
+                    }
+                    await refreshFiles()
+                }
+                if prime.model { await refreshModel() }
+                if prime.git { await refreshGit() }
+            } else if workspaces[conversationID] == nil {
+                if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
+                    remotePath = expanded
+                }
+                await refreshFiles()
+                await refreshModel()
+                await refreshGit()
+            }
             if agentKind == .claude, !bridgeIsStarted {
                 await startPersistentClaude()
             }
@@ -707,6 +751,12 @@ final class SessionController: ObservableObject {
             await refreshGit()
             if agentKind == .claude {
                 await startPersistentClaude()
+            } else if agentKind == .grok {
+                // A cold connect means any grok ACP session this conversation had is gone —
+                // the process died with the old connection. Sending a prompt starts a fresh
+                // remote session, so mark this one unstarted instead of leaving a bridge whose
+                // `bridgeIsStarted` claims it is up.
+                bridgeIsStarted = false
             }
         } catch {
             markHostNotConnected(host.id)
@@ -886,9 +936,18 @@ final class SessionController: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = composerImages
         guard !trimmed.isEmpty || !images.isEmpty else { return }
-        guard let bridge else {
+        guard let bridge, let ssh else {
             appendSystem("尚未连接 Agent，请先连接主机", isError: true)
             return
+        }
+        // 切回对话时补读的目录还可能在路上，此时 remotePath 仍是保留的占位 `~`：照它拉起
+        // 的会话会落在 home 而不是项目里。发送前现查一次。
+        if remotePath.trimmingCharacters(in: .whitespaces) == "~",
+           let project = projectDirectory(),
+           let cmd = ShellQuoting.cdPwdCommand(for: project, kind: await ssh.shellKind) {
+            let expanded = (try? await ssh.run(cmd))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            remotePath = expanded.isEmpty ? project : expanded
         }
         composerText = ""
         composerImages = []

@@ -169,15 +169,21 @@ struct RemoteFS {
     func expandPath(_ path: String) async throws -> String {
         if path.hasPrefix("~") || path.isEmpty {
             let home = try await homeDirectory()
-            if path == "~" || path.isEmpty { return home }
-            if path.hasPrefix("~/") {
-                let rest = String(path.dropFirst(2))
-                if home.contains("\\") || home.contains(":") {
-                    return home + "\\" + rest.replacingOccurrences(of: "/", with: "\\")
-                }
-                return home + "/" + rest
-            }
+            return Self.expandingTilde(path, home: home)
         }
         return path
+    }
+
+    /// 展开 `~` 的纯函数形式，不碰远端。缓存了 home 目录的地方用它，省掉一次 SSH 往返。
+    /// 口径必须与 `expandPath` 完全一致。
+    static func expandingTilde(_ path: String, home: String) -> String {
+        guard path.hasPrefix("~") || path.isEmpty else { return path }
+        if path == "~" || path.isEmpty { return home }
+        guard path.hasPrefix("~/") else { return path }
+        let rest = String(path.dropFirst(2))
+        if home.contains("\\") || home.contains(":") {
+            return home + "\\" + rest.replacingOccurrences(of: "/", with: "\\")
+        }
+        return home + "/" + rest
     }
 }
