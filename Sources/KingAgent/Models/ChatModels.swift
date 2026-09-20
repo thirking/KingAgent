@@ -18,20 +18,24 @@ enum ChatRole: String, Codable, Sendable {
     case subagent
 }
 
+/// Claude Code `--effort <level>`。取值域与 CLI 一致（2.1.270 `claude --help`：low / medium /
+/// high / xhigh / max），**没有 off**——「不指定」用 nil 表示，不是某一个档。
 enum ThinkingEffort: String, CaseIterable, Identifiable, Codable, Sendable {
-    case off
     case low
     case medium
     case high
+    case xhigh
+    case max
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .off: return "关闭"
         case .low: return "低"
         case .medium: return "中"
         case .high: return "高"
+        case .xhigh: return "极高"
+        case .max: return "最高"
         }
     }
 }

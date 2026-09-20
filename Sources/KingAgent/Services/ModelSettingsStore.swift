@@ -135,11 +135,11 @@ final class ModelSettingsStore: ObservableObject {
 
     // MARK: - 解析成写入计划
 
-    func plan(for kind: AgentKind) throws -> ChannelPlan {
+    func plan(for kind: AgentKind, effort: ThinkingEffort? = nil) throws -> ChannelPlan {
         switch kind {
         case .claude: return .claude(try claudePlan())
         case .grok: return .grok(try grokPlan())
-        case .codex: return .codex(try codexPlan())
+        case .codex: return .codex(try codexPlan(effort: effort))
         }
     }
 
@@ -234,11 +234,46 @@ final class ModelSettingsStore: ObservableObject {
         return model.label
     }
 
+    // MARK: - 思考强度档位
+
+    /// claude 当前解析到的模型：别名走槽位映射，具体模型名（或空 = 默认）原样返回。
+    func claudeEffectiveModel(current: String) -> ChannelModel? {
+        let key = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty,
+              let slot = ClaudeSlot(rawValue: key.lowercased()),
+              let channel = channel(id: agents.claude.channelID) else { return nil }
+        return channel.model(id: agents.claude.modelID(for: slot))
+    }
+
+    func grokEffectiveModel() -> ChannelModel? {
+        guard let channel = channel(id: agents.grok.channelID) else { return nil }
+        return channel.model(id: agents.grok.modelID)
+    }
+
+    /// 该模型声明的思考档位，按 CLI 取值域排列；认不出的档（渠道里手填的别的词）丢掉。
+    ///
+    /// 空数组的意思是「这个模型没说支持哪些档」，调用方据此**不传** `--effort`——这样既不
+    /// 会在官方会话上塞一个用户没要求的参数，也不会让菜单显示一组模型其实不接受的档位。
+    func effortLevels(for kind: AgentKind, current: String) -> [ThinkingEffort] {
+        guard let declared = declaredLevels(for: kind, current: current) else { return [] }
+        let known = Set(declared.map { $0.lowercased() })
+        return ThinkingEffort.allCases.filter { known.contains($0.rawValue) }
+    }
+
+    private func declaredLevels(for kind: AgentKind, current: String) -> [String]? {
+        switch kind {
+        case .claude: return claudeEffectiveModel(current: current)?.reasoningLevels
+        case .grok: return grokEffectiveModel()?.reasoningLevels
+        case .codex: return nil
+        }
+    }
+
     private func grokAPIBackend(_ channel: ModelChannel) -> String {
         grokAPIFormat(channel).grokAPIBackend
     }
 
-    private func codexPlan() throws -> CodexChannelPlan {        let channel = try requiredChannel(agents.codex.channelID)
+    private func codexPlan(effort: ThinkingEffort?) throws -> CodexChannelPlan {
+        let channel = try requiredChannel(agents.codex.channelID)
         guard let wireAPI = channel.apiFormat.codexWireAPI else {
             throw ChannelPlanError.incompatible(agent: "Codex", format: channel.apiFormat.displayName)
         }
@@ -248,12 +283,17 @@ final class ModelSettingsStore: ObservableObject {
         guard !exposed.isEmpty else { throw ChannelPlanError.noMapping(agent: "Codex") }
         let defaultID = channel.model(id: agents.codex.defaultModelID)?.modelID
         let defaultModel = defaultID.flatMap { id in exposed.first { $0.modelID == id } } ?? exposed[0]
+        // 选中的档位要在这个模型声明的档位里才写；否则留空，让 CLI 用它自己的默认。
+        let usable = effort.flatMap { e in
+            effLevelsMatch(defaultModel.reasoningLevels, e) ? e.rawValue : nil
+        }
         return CodexChannelPlan(
             channelName: channel.name,
             baseURL: ChannelEndpoint.openAIBaseURL(channel.baseURL),
             apiKey: channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
             wireAPI: wireAPI,
             defaultModelID: defaultModel.modelID,
+            defaultEffort: usable,
             models: exposed.map {
                 CodexChannelPlan.CatalogModel(
                     modelID: $0.modelID,
@@ -263,5 +303,9 @@ final class ModelSettingsStore: ObservableObject {
                 )
             }
         )
+    }
+
+    private func effLevelsMatch(_ declared: [String], _ effort: ThinkingEffort) -> Bool {
+        declared.contains { $0.lowercased() == effort.rawValue }
     }
 }

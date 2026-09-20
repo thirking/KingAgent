@@ -848,6 +848,12 @@ final class SessionController: ObservableObject {
         do {
             switch agentKind {
             case .claude:
+                // --effort 也是启动参数：只是「该传什么」变了不够，旧进程还拿着旧值。
+                // 与 grok 代理同一套做法——重拉进程，靠 --resume 接回上下文。
+                if await bridge.effortMismatched(effortArgument) {
+                    await bridge.stop()
+                    bridgeIsStarted = false
+                }
                 let alive = await bridge.processAlive
                 if !bridgeIsStarted || !alive {
                     await startPersistentClaude()
@@ -869,9 +875,11 @@ final class SessionController: ObservableObject {
                     isAgentBusy = false
                 }
             case .grok:
-                // 代理写进 spawn 命令。改了之后旧进程还拿着旧值，必须重拉一回。
+                // 代理与思考档位都写进 spawn 命令。改了之后旧进程还拿着旧值，必须重拉一回。
                 await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
-                if await bridge.grokProxyMismatched {
+                let grokProxyStale = await bridge.grokProxyMismatched
+                let grokEffortStale = await bridge.effortMismatched(effortArgument)
+                if grokProxyStale || grokEffortStale {
                     await bridge.stop()
                     bridgeIsStarted = false
                 }
@@ -929,13 +937,34 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// 该传给 claude / grok 的 `--effort` 值，nil 表示不传。
+    ///
+    /// 只在当前模型的 `reasoningLevels` 里确实列出了这个档时才传：档位域由 CLI 定
+    /// （low/medium/high/xhigh/max），模型没声明支持哪些档就一律不传——官方会话因此
+    /// 不会被塞进一个用户没要求的参数。判定口径与菜单（`effortChoices`）同源。
+    var effortArgument: String? {
+        guard let modelSettings else { return nil }
+        let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
+        let levels = modelSettings.effortLevels(for: selectedAgentKind, current: key)
+        guard levels.contains(thinkingEffort) else { return nil }
+        return thinkingEffort.rawValue
+    }
+
+    /// 聊天区档位菜单的候选：模型声明了什么就列什么，一个都没有时菜单为空。
+    var effortChoices: [ThinkingEffort] {
+        guard let modelSettings else { return [] }
+        let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
+        return modelSettings.effortLevels(for: selectedAgentKind, current: key)
+    }
+
     func startPersistentClaude() async {
         guard agentKind == .claude, let bridge else { return }
         let convID = selectedConversationID
         let workdir = remotePath
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
+        let effort = effortArgument
         do {
-            try await bridge.start(workdir: workdir, resumeSessionID: resumeID) { [weak self] event in
+            try await bridge.start(workdir: workdir, resumeSessionID: resumeID, effort: effort) { [weak self] event in
                 Task { @MainActor in
                     self?.handle(event, conversationID: convID)
                 }
@@ -948,7 +977,7 @@ final class SessionController: ObservableObject {
                 conv.claudeSessionID = nil
                 store.updateConversation(conv)
                 do {
-                    try await bridge.start(workdir: workdir, resumeSessionID: nil) { [weak self] event in
+                    try await bridge.start(workdir: workdir, resumeSessionID: nil, effort: effort) { [weak self] event in
                         Task { @MainActor in
                             self?.handle(event, conversationID: convID)
                         }
@@ -975,7 +1004,7 @@ final class SessionController: ObservableObject {
         let convID = selectedConversationID
         await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
         do {
-            try await bridge.start(workdir: remotePath) { [weak self] event in
+            try await bridge.start(workdir: remotePath, effort: effortArgument) { [weak self] event in
                 Task { @MainActor in
                     self?.handle(event, conversationID: convID)
                 }

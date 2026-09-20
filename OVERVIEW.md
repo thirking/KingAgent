@@ -341,7 +341,7 @@ Sources/KingAgent/
 
 - **`Views/FilesView.swift` 没有入口**。在 `5078426`（终端改 SwiftTerm 那次）之前它是 `activeTab == .files` 的内容；改成「聊天常驻 + 终端抽屉 + 模型 sheet」后被摘掉，`session.activeTab` 也已删除。文件浏览与远程编辑器目前**从界面够不到**。`SessionController` 侧的 `remotePath` / `files` / `selectedFilePath` / `editorText` / `refreshFiles()` / `openFile()` / `saveFile()` / `enterDirectory()` / `goParent()` 都还在，接线成本不高。
 - **`AppRoot.showProjectEditor` / `editingProject` / `isAddingProject` 现在是项目弹窗的唯一入口**：`SidebarView` 的「添加项目」置 `isAddingProject = true`、「⋯ → 编辑项目」置 `false`，`ContentView` 的 `.sheet` 打开 `ProjectEditSheet`。编辑只调 `HostStore.renameProject`，**路径只显示不写回**（`ProjectItem.remotePath` 不在编辑路径上）。`NewConversationSheet` 的「新项目目录」分支仍用于「新建对话」入口。
-- **`thinkingEffort` 是纯 UI 状态**：存进工作区、能在菜单里选，但 `buildLaunchCommand` 和 `buildOneShotCommand` 都没引用它，选择不会传到任何 CLI。
+- **`thinkingEffort` 已接上 CLI（2026-09 起）**：claude 走 spawn 参数 `claude --effort <level>`（取值域 low/medium/high/xhigh/max，**没有 off**），grok 走 `grok agent --effort <level>`（别名 `--reasoning-effort`），codex 走 `~/.codex/config.toml` 顶层的 `model_reasoning_effort`。档位集合来自该模型在渠道里填的 `reasoningLevels`，**没填就不传**——官方会话因此不会被塞进用户没要求的参数。claude / grok 的 `--effort` 是启动参数，改档会重拉进程（靠 `--resume` 接回 claude 上下文），判据是 `AgentBridge.effortMismatched(_:)`。
 - **`remoteSlashCommandNames` 不在工作区里**，且只由 `system/init` 填充，而 `system/init` 只在 bridge 启动时来一次。切走再切回同一对话时 bridge 没重启，列表就是空的，斜杠菜单退回本地 `SlashCommands.all`（功能不坏，只是少了远端真实命令）。
 - **若干死代码**：`AgentBridge.parseAgentLine(_:kind:)`（无调用者，`parseAgentEvents` 才是唯一在用入口）、`RemoteAgentEvent.textDelta`（`AppModel` 两个 switch 都处理了，但没有解析器会发出它）、`SlashCommands.matches(for:)`（ChatView 自己内联了同样的过滤）、`AgentKind.remoteBinary`（无人引用）。
 

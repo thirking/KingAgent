@@ -657,7 +657,8 @@ struct ModelPanelView: View {
 
     private func apply() {
         do {
-            let plan = try settings.plan(for: kind)
+            // codex 的档位写进 config.toml 的 model_reasoning_effort，所以要把当前选择带进 plan。
+            let plan = try settings.plan(for: kind, effort: session.thinkingEffort)
             Task { await session.applyChannelSettings(plan) }
         } catch {
             session.modelError = error.localizedDescription

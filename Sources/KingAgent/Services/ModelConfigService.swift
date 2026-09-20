@@ -434,6 +434,7 @@ struct ModelConfigService {
             "apiKey": plan.apiKey,
             "wireAPI": plan.wireAPI,
             "defaultModel": plan.defaultModelID,
+            "defaultEffort": plan.defaultEffort ?? "",
             "models": plan.models.map {
                 [
                     "modelID": $0.modelID,
@@ -456,6 +457,12 @@ struct ModelConfigService {
         text = set_top(text, 'model_provider', toml_str(provider))
         text = set_top(text, 'model', toml_str(payload['defaultModel']))
         text = set_top(text, 'model_catalog_json', toml_str(payload['catalogFile']))
+        # 思考强度：catalog 里的 default_reasoning_level 是「模型是什么」，这里写的是
+        # 「本次选择」；没选（空串）就把键删掉，回到 catalog 的默认。
+        if payload.get('defaultEffort'):
+            text = set_top(text, 'model_reasoning_effort', toml_str(payload['defaultEffort']))
+        else:
+            text = del_top_key(text, 'model_reasoning_effort')
         text = set_table(text, table, [
             ('name', toml_str(payload['channelName'])),
             ('wire_api', toml_str(payload['wireAPI'])),

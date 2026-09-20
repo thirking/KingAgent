@@ -19,6 +19,11 @@ actor AgentBridge {
     /// Proxy baked into the current `grok agent stdio` process. A mismatch with
     /// `grokProxyURL` means the next send has to relaunch so the new proxy takes effect.
     private var grokLaunchedProxy: String?
+    /// `--effort` value the running process was launched with. Like the grok proxy it is a
+    /// startup argument, so a change only takes effect on the next launch.
+    private var launchedEffort: String?
+    /// Set by `start`, consumed by `buildLaunchCommand`, cleared once the process is up.
+    private var pendingEffort: String?
     /// JSON-RPC ids we mint for ACP requests. Start at 1: Grok's reverse-requests use `0`.
     private var grokRPCID = 1
     private var grokPendingRPC: [String: CheckedContinuation<[String: Any], Error>] = [:]
@@ -69,13 +74,22 @@ actor AgentBridge {
         agentKind == .grok && isPersistent && processAlive && grokLaunchedProxy != grokProxyURL
     }
 
+    /// Persistent process is running with a different `--effort` than the one now selected.
+    /// Same idea as the grok proxy: the flag is a startup argument, so the next send relaunches.
+    /// claude and grok both take `--effort`; codex reads its level from config.toml instead.
+    func effortMismatched(_ effort: String?) -> Bool {
+        agentKind != .codex && isPersistent && processAlive && launchedEffort != effort
+    }
+
     func start(
         workdir: String? = nil,
         resumeSessionID: String? = nil,
+        effort: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
     ) async throws {
         if isRunning { return }
         self.onEvent = onEvent
+        self.pendingEffort = effort
         if let resumeSessionID, !resumeSessionID.isEmpty {
             sessionId = resumeSessionID
         }
@@ -105,6 +119,7 @@ actor AgentBridge {
         stderrSplitter.reset()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
+        launchedEffort = pendingEffort
 
         if agentKind == .grok {
             do {
@@ -242,6 +257,7 @@ actor AgentBridge {
         failGrokPending(SSHError.processFailed("远程 Agent 进程已停止"))
         grokPromptRPCID = nil
         grokLaunchedProxy = nil
+        launchedEffort = nil
         if let stdinHandle {
             try? stdinHandle.close()
         }
@@ -306,6 +322,12 @@ actor AgentBridge {
             if let resumeSessionID, !resumeSessionID.isEmpty {
                 base += " --resume \(resumeSessionID)"
             }
+            // 只有模型声明了支持哪些档、且选中的档在其中时才传：取值域由 CLI 定
+            // （low/medium/high/xhigh/max），模型不声明就一律不传，免得给官方会话塞一个
+            // 用户没要求的参数。
+            if let effort = pendingEffort, !effort.isEmpty {
+                base += " --effort \(effort)"
+            }
             // `exec` is a POSIX shell builtin — PowerShell will reject it.
             return kind == .powershell ? base : "exec " + base
         case .grok:
@@ -313,8 +335,14 @@ actor AgentBridge {
             // immediately. ACP stdio is the bidirectional path (questions, permissions).
             // `--no-leader` keeps this conversation off a TUI leader that may already
             // be running on the same host.
-            let base = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind)
-                + "grok --no-auto-update agent --always-approve --no-leader stdio"
+            // 思考档位是 spawn 参数（`grok agent --effort`，别名 --reasoning-effort），
+            // 与 claude 的 --effort 同源同口径：模型没声明哪些档就不传。
+            var grok = "grok --no-auto-update agent --always-approve --no-leader"
+            if let effort = pendingEffort, !effort.isEmpty {
+                grok += " --effort \(effort)"
+            }
+            grok += " stdio"
+            let base = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind) + grok
             return kind == .powershell ? base : "exec " + base
         case .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
@@ -331,6 +359,8 @@ actor AgentBridge {
             // runOnce 与 oneShotText 都从这里走，代理注入一处覆盖两条路。
             return ShellQuoting.proxyPrefix(grokProxyURL, kind: kind) + "grok --single \(q) --output-format streaming-json"
         case .codex:
+            // codex 的档位来自 config.toml 的 model_reasoning_effort（由渠道「应用」写入），
+            // 不是命令行参数，所以这里不带 effort。
             return "codex exec --skip-git-repo-check \(q)"
         }
     }
@@ -529,6 +559,8 @@ actor AgentBridge {
                 timeout: .seconds(12)
             )
         }
+        // 思考档位不走 `_meta`：Grok 把它做成了 `grok agent --effort <level>`
+        // （别名 `--reasoning-effort`，见 `grok agent --help`），在 spawn 时拼进命令行。
         let created = try await grokRPC("session/new", params: [
             "cwd": cwd,
             "mcpServers": [] as [Any],
@@ -799,6 +831,7 @@ actor AgentBridge {
         isRunning = false
         isPersistent = false
         grokLaunchedProxy = nil
+        launchedEffort = nil
         grokPromptRPCID = nil
         failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
         onEvent?(.done)

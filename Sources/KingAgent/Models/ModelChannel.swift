@@ -275,6 +275,9 @@ struct CodexChannelPlan: Sendable {
     let apiKey: String
     let wireAPI: String
     let defaultModelID: String
+    /// 选中的思考档位，写进 config.toml 顶层的 `model_reasoning_effort`；nil = 不指定，
+    /// 回到 catalog 里该模型的 `default_reasoning_level`。
+    let defaultEffort: String?
     let models: [CatalogModel]
 }
 

@@ -760,20 +760,27 @@ struct ChatView: View {
     }
 
     private var thinkingMenu: some View {
-        Menu {
-            ForEach(ThinkingEffort.allCases) { effort in
-                Button {
-                    session.thinkingEffort = effort
-                } label: {
-                    if effort == session.thinkingEffort {
-                        Label(effort.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(effort.displayName)
+        // 档位来自当前模型声明的 reasoningLevels，不是枚举里那几个词。
+        // 模型没声明支持哪些档时菜单为空，chip 显示「思考强度」并禁用——点了也没有可选项。
+        let choices = session.effortChoices
+        return Menu {
+            if choices.isEmpty {
+                Text("当前模型未声明思考档位")
+            } else {
+                ForEach(choices) { effort in
+                    Button {
+                        session.thinkingEffort = effort
+                    } label: {
+                        if effort == session.thinkingEffort {
+                            Label(effort.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(effort.displayName)
+                        }
                     }
                 }
             }
         } label: {
-            Text(session.thinkingEffort.displayName)
+            Text(choices.isEmpty ? "思考强度" : session.thinkingEffort.displayName)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
@@ -784,8 +791,16 @@ struct ChatView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
+        .disabled(choices.isEmpty)
         .composerHoverChip()
-        .help("思考强度")
+        .help(helpTextForEffort(choices))
+    }
+
+    private func helpTextForEffort(_ choices: [ThinkingEffort]) -> String {
+        guard !choices.isEmpty else {
+            return "当前模型没有声明思考档位，启动时不传 --effort（CLI 用自己的默认）"
+        }
+        return "思考强度：改档会重启 Agent 进程以生效（靠 --resume 接回上下文）"
     }
 
     private var sendButton: some View {
