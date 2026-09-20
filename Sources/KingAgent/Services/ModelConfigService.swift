@@ -831,17 +831,38 @@ struct ModelConfigService {
         let argStr = args.map { kind == .powershell ? ShellQuoting.psQuote($0) : ShellQuoting.quote($0) }.joined(separator: " ")
         let pyArg = kind == .powershell ? ShellQuoting.psQuote(source) : ShellQuoting.quote(source)
         if kind == .powershell {
-            // Windows OpenSSH → PowerShell; try python then py
+            // Windows OpenSSH → PowerShell。
+            //
+            // 不能用 `Get-Command python` 判断解释器可用：Windows 自带的
+            // `WindowsApps\python.exe` 是应用商店别名的 0 字节占位程序，`Get-Command`
+            // 找得到、执行也返回 0，但**什么都不做也不输出**。若照旧优先选它，读配置会
+            // 得到空串、写配置会静默不落盘，而调用方只看退出码根本发现不了。
+            // 所以先真的跑一次并核对哨兵输出，选出第一个能用真解释器。
+            //
+            // 语句之间用换行分隔，不要用 `\`：那是 POSIX 的续行符，PowerShell 会把行尾的
+            // `\` 当成一条待执行的命令而直接报错。正确的续行符是反引号，但没必要——
+            // 换行本身就是语句分隔符。
             let script = """
-            $ErrorActionPreference='Stop'; \
-            if (Get-Command python -ErrorAction SilentlyContinue) { python -c \(pyArg) \(argStr) } \
-            elseif (Get-Command py -ErrorAction SilentlyContinue) { py -3 -c \(pyArg) \(argStr) } \
-            else { Write-Error 'python not found on remote' }
+            $ErrorActionPreference='Continue'
+            $kgPython = $null
+            foreach ($kgCand in @(@('python'), @('python3'), @('py','-3'))) {
+              $kgExe = $kgCand[0]
+              if (-not (Get-Command $kgExe -ErrorAction SilentlyContinue)) { continue }
+              $kgRest = @()
+              if ($kgCand.Length -gt 1) { $kgRest = $kgCand[1..($kgCand.Length-1)] }
+              $kgOut = & $kgExe @kgRest -c "print('\(Self.pythonProbeSentinel)')" 2>$null
+              if ($kgOut -contains '\(Self.pythonProbeSentinel)') { $kgPython = @($kgExe) + $kgRest; break }
+            }
+            if ($null -eq $kgPython) { Write-Error 'remote host has no working python interpreter'; exit 1 }
+            & $kgPython[0] $kgPython[1..($kgPython.Length-1)] -c \(pyArg) \(argStr)
             """
             return try await ssh.run(script)
         }
         return try await ssh.run("python3 -c \(pyArg) \(argStr)")
     }
+
+    /// 探测远端 python 是否真的执行的哨兵，见 `runPython` 的 PowerShell 分支。
+    private static let pythonProbeSentinel = "__KINGAGENT_PY_PROBE__"
 
     /// 多行字面量在源码里是缩进的。`python3 -c` 接受整体缩进的脚本，于是 `def` 之后的
     /// 语句会被算进函数体、静默不执行——送出去之前先按最小缩进对齐到第 0 列。

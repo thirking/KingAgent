@@ -41,18 +41,19 @@ struct RemoteFS {
 
     private static func psListScript(_ path: String) -> String {
         let p = ShellQuoting.psQuote(path)
+        // 行尾不要写 `\`：PowerShell 的续行符是反引号，`\` 会被当成一条待执行的命令。
         return """
-        $ErrorActionPreference='Stop'; \
-        $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(\(p)); \
-        $items = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { -not ($_.Name.StartsWith('.') -and $_.Name -ne '.env') } | ForEach-Object { \
-          [PSCustomObject]@{ \
-            name=$_.Name; \
-            path=$_.FullName; \
-            isDirectory=[bool]$_.PSIsContainer; \
-            size=[int64]$(if($_.PSIsContainer){0}else{$_.Length}); \
-            modifiedAt=[double][DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeSeconds() \
-          } \
-        }); \
+        $ErrorActionPreference='Stop'
+        $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(\(p))
+        $items = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { -not ($_.Name.StartsWith('.') -and $_.Name -ne '.env') } | ForEach-Object {
+          [PSCustomObject]@{
+            name=$_.Name
+            path=$_.FullName
+            isDirectory=[bool]$_.PSIsContainer
+            size=[int64]$(if($_.PSIsContainer){0}else{$_.Length})
+            modifiedAt=[double][DateTimeOffset]::new($_.LastWriteTimeUtc).ToUnixTimeSeconds()
+          }
+        })
         [PSCustomObject]@{items=$items} | ConvertTo-Json -Compress -Depth 4
         """
     }
@@ -137,9 +138,9 @@ struct RemoteFS {
         switch kind {
         case .powershell:
             let script = """
-            $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(\(ShellQuoting.psQuote(path))); \
-            $dir = Split-Path -Parent $p; \
-            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }; \
+            $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(\(ShellQuoting.psQuote(path)))
+            $dir = Split-Path -Parent $p
+            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
             [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String(\(ShellQuoting.psQuote(b64))))
             """
             try await ssh.run(script, timeout: 120)

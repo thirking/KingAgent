@@ -442,9 +442,7 @@ private struct EnvDetail: View {
             .foregroundStyle(.secondary)
             .lineLimit(2)
             .truncationMode(.middle)
-            .padding(.leading, 30)
-            .padding(.trailing, 6)
-            .padding(.bottom, 3)
+            .padding(.all, 6)
     }
 }
 
