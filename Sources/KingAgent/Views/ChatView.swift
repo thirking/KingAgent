@@ -242,6 +242,21 @@ private extension View {
     }
 }
 
+/// 正文底部的淡出层：从透明过渡到窗口底色，压在滚动区下缘，让最后一行溶进输入框上方的
+/// 状态区。渐变必须贴在滚动容器**内缘**——滚动区是状态行的兄弟节点，正文在滚动区底边被直接
+/// 裁断，只在滚动区外面垫空白改不了这条硬边。
+struct ChatBottomFade: View {
+    var body: some View {
+        LinearGradient(
+            colors: [.clear, Color(nsColor: .windowBackgroundColor)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: ChatView.statusFadeHeight)
+        .allowsHitTesting(false)
+    }
+}
+
 /// Hover feedback for the composer's "+" button: fills with the same tint as the
 /// model and thinking chips on hover. Wrapping the control from outside is
 /// required for Menu, whose label never receives hover on its own; the size and
@@ -277,6 +292,10 @@ struct ChatView: View {
     /// 提问面板盖在消息区上的高度上限。滚动区底部要留同样的空，最新消息才不会垫在面板下面。
     private static let askPanelMaxHeight: CGFloat = 360
     private static let askPanelBottomPadding: CGFloat = 8
+    /// 正文底部溶进输入框上方状态区的淡出带高度。
+    static let statusFadeHeight: CGFloat = 28
+    /// 时间线内容末尾留白：滚到底时最后一条消息不会贴着输入框。
+    static let transcriptBottomInset: CGFloat = 96
 
     private var slashCatalog: [SlashCommand] {
         SlashCommands.resolved(remoteNames: session.remoteSlashCommandNames)
@@ -314,6 +333,13 @@ struct ChatView: View {
                         emptyState
                     } else {
                         transcript
+                    }
+                }
+                // 正文滚到输入框前被滚动区底边硬裁，这里在滚动区下缘铺一层「透明 → 窗口底色」，
+                // 让内容溶进状态行。空态没有内容可裁，不需要。
+                .overlay(alignment: .bottom) {
+                    if !(chatRows.isEmpty && session.liveThinking.isEmpty) {
+                        ChatBottomFade()
                     }
                 }
                 // 提问面板盖在消息区底部。它的理想高度是问题全文加全部选项，塞进主 VStack
@@ -429,9 +455,11 @@ struct ChatView: View {
                     .padding(16)
                     // Follow target at the true content bottom: anchoring to the last row's
                     // bottom stops 16pt short of the padded edge, so the knob never reached max.
-                    // 提问面板盖在可视区底部时多留一块，滚到底才能把最新消息送到面板上方。
+                    // 底部留白让最后一条消息滚离输入框，别贴着底边；提问面板盖在可视区底部时
+                    // 再多留一块，滚到底才能把最新消息送到面板上方。
                     Color.clear
-                        .frame(height: session.pendingAsk == nil ? 1 : Self.askPanelMaxHeight + Self.askPanelBottomPadding)
+                        .frame(height: Self.transcriptBottomInset
+                               + (session.pendingAsk == nil ? 0 : Self.askPanelMaxHeight + Self.askPanelBottomPadding))
                         .id("chat-bottom")
                 }
                 .reservedChatColumn(trailing: trailingReserve)
