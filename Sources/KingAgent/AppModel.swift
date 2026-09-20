@@ -74,6 +74,15 @@ final class SessionController: ObservableObject {
     @Published var selectedProjectID: UUID?
     @Published var selectedConversationID: UUID?
     @Published var status: ConnectionStatus = .idle
+    /// 打开对话后建立连接的这段时间。`ensureConnected` 里包含 SSH `ControlMaster` 握手、
+    /// 探测远端 shell、读模型配置、`claude`/`grok` 进程启动（claude 还要再等 800ms 确认没退出），
+    /// 冷启动十几秒很正常。此前界面只把输入框灰掉，看起来和「连接失败」没区别，用户会以为
+    /// 已经可以输入而反复点发送。这一位横跨整段，「就绪」才落回 false。
+    ///
+    /// 不能改用 `status == .connecting` 推断：从别的对话切回本机已有连接的对话时状态是
+    /// `.connected`，但模型配置、文件列表、持久会话仍要重新拉一遍。
+    @Published private(set) var isPreparingConversation = false
+
     /// Sidebar host row hover (status dot ↔ menu swap)
     @Published var hoveredHostID: UUID?
     /// Sidebar project row hover (+ and menu)
@@ -211,6 +220,23 @@ final class SessionController: ObservableObject {
     @Published private(set) var busyConversationIDs: Set<UUID> = []
     private var activeConversationID: UUID?
     private weak var store: HostStore?
+    /// 「准备好」的唯一发放口。`ensureConnected` 可能被从别处重复调用（切回对话、发送前），
+    /// 只有最近一次 `beginPreparing` 拿到的那张票才算数——旧任务收尾时不能把新一轮的
+    /// loading 抹掉。
+    private var prepareToken = 0
+
+    /// 打开对话的瞬间就把 loading 打上，不等 `ensureConnected` 开始跑；后者要等到跨越
+    /// actor 边界才执行，中间那几帧足够让输入框先「亮」一下。
+    private func beginPreparing() -> Int {
+        prepareToken += 1
+        isPreparingConversation = true
+        return prepareToken
+    }
+
+    private func finishPreparing(token: Int) {
+        guard token == prepareToken else { return }
+        isPreparingConversation = false
+    }
 
     // MARK: - Conversation selection
 
@@ -244,6 +270,9 @@ final class SessionController: ObservableObject {
         if activeConversationID == id {
             return
         }
+        // 这一段全在主线程同步跑完，下一帧之前就会落定，所以走开的那次 loading 不会闪。
+        // 挑中一段新对话时由 beginPreparing() 重新点亮；选到无处可去（对话被删）时保持熄灭。
+        finishPreparing(token: prepareToken)
         if let oldID = activeConversationID {
             persistChatIfNeeded(conversationID: oldID, store: store)
             workspaces[oldID] = captureWorkspace()
@@ -274,7 +303,8 @@ final class SessionController: ObservableObject {
                 snap.remotePath = project.remotePath
             }
             applyWorkspace(snap)
-            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
+            let token = beginPreparing()
+            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store, prepareToken: token) }
             scheduleRecapIfStale(conversationID: id, store: store)
         } else {
             var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
@@ -292,7 +322,8 @@ final class SessionController: ObservableObject {
                 fresh.recapUpdatedAt = conv.recapUpdatedAt
             }
             applyWorkspace(fresh)
-            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
+            let token = beginPreparing()
+            Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store, prepareToken: token) }
             scheduleRecapIfStale(conversationID: id, store: store)
         }
     }
@@ -607,7 +638,13 @@ final class SessionController: ObservableObject {
         store?.upsert(updated)
     }
 
-    private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore) async {
+    /// 让一段对话可以开始聊天：连主机、拉起 bridge、把远端配置读齐（模型、文件、git）。
+    ///
+    /// 只要还有一个 async 点没回来，界面就一直盖着 loading（`isPreparingConversation`）——
+    /// 这中间的输入框是能打字但发不出去的，不给提示就会被当成「点了没反应」。票走
+    /// `prepareToken`，切走再切回时旧任务不能替新一轮收尾。
+    private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore, prepareToken token: Int) async {
+        defer { finishPreparing(token: token) }
         if let client = hostSSH[host.id] {
             ssh = client
             if remoteFS == nil {
@@ -641,6 +678,7 @@ final class SessionController: ObservableObject {
             return
         }
 
+        // 这台主机正在别处连接中：界面继续等那一次的结果，这里不另开一条。
         if connectingHostIDs.contains(host.id) { return }
         connectingHostIDs.insert(host.id)
         status = .connecting
@@ -683,6 +721,8 @@ final class SessionController: ObservableObject {
 
     func disconnectCurrentHost() async {
         guard let hid = selectedHostID else { return }
+        // 断开就是明确放弃这一轮准备，loading 必须跟着收，否则会一直盖着不放。
+        finishPreparing(token: prepareToken)
         // Stop agent bridges on this host's workspaces
         for (cid, var snap) in workspaces where snap.hostID == hid {
             await snap.bridge?.stop()

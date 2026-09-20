@@ -308,33 +308,53 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Group {
-                if chatRows.isEmpty && session.liveThinking.isEmpty {
-                    emptyState
-                } else {
-                    transcript
+            ZStack(alignment: .bottom) {
+                Group {
+                    if chatRows.isEmpty && session.liveThinking.isEmpty {
+                        emptyState
+                    } else {
+                        transcript
+                    }
+                }
+                // 提问面板盖在消息区底部。它的理想高度是问题全文加全部选项，塞进主 VStack
+                // 会把窗口撑出屏幕，输入框跟着被顶没。overlay 不参与父视图的理想尺寸。
+                .overlay(alignment: .bottom) {
+                    if let ask = session.pendingAsk {
+                        AskQuestionPanel(
+                            ask: ask,
+                            onAnswer: { session.answerAsk($0) },
+                            onSkip: { session.skipAsk() }
+                        )
+                        .frame(maxWidth: columnMaxWidth)
+                        .frame(maxHeight: Self.askPanelMaxHeight)
+                        .padding(.horizontal, 16)
+                        .padding(.trailing, scrollerInset)
+                        .padding(.bottom, Self.askPanelBottomPadding)
+                        // overlay 不能撑满宽，否则会挡住底下消息的点击；只把面板挪到剩余轨道中心。
+                        .offset(x: -trailingReserve / 2)
+                    }
+                }
+
+                // 连接与配置读齐之前盖住消息区。提问面板也在这层底下——等待期间根本没有
+                // 会话能接收回答，上面那个 overlay 不该在这时露出可点的选项。
+                if session.isPreparingConversation {
+                    PreparingConversationOverlay()
+                        .transition(.opacity)
                 }
             }
-            // 提问面板盖在消息区底部。它的理想高度是问题全文加全部选项，塞进主 VStack
-            // 会把窗口撑出屏幕，输入框跟着被顶没。overlay 不参与父视图的理想尺寸。
-            .overlay(alignment: .bottom) {
-                if let ask = session.pendingAsk {
-                    AskQuestionPanel(
-                        ask: ask,
-                        onAnswer: { session.answerAsk($0) },
-                        onSkip: { session.skipAsk() }
-                    )
-                    .frame(maxWidth: columnMaxWidth)
-                    .frame(maxHeight: Self.askPanelMaxHeight)
+            .animation(.easeInOut(duration: 0.15), value: session.isPreparingConversation)
+
+            // 等待优先于「Agent 运行中」：切回一段正在跑后台回合的对话时，连接和持久会话
+            // 都还没恢复，这时候报「正在跑」是假的。它与消息区上方那层遮罩共用同一个组件，
+            // 所以输入框上方的提示和正文里的提示不会说两套话。
+            if session.isPreparingConversation {
+                PreparingConversationRow()
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
-                    .padding(.bottom, Self.askPanelBottomPadding)
-                    // overlay 不能撑满宽，否则会挡住底下消息的点击；只把面板挪到剩余轨道中心。
-                    .offset(x: -trailingReserve / 2)
-                }
-            }
-
-            if session.isAgentBusy {
+                    .reservedChatColumn(trailing: trailingReserve)
+            } else if session.isAgentBusy {
                 // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：
                 // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，
                 // 用户才一眼知道还在跑。
@@ -592,6 +612,7 @@ struct ChatView: View {
         let hasText = !session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return (hasText || !session.composerImages.isEmpty)
             && !session.isAgentBusy
+            && !session.isPreparingConversation
             && session.status == .connected
     }
 
@@ -869,6 +890,57 @@ struct ChatView: View {
                 .help("发送（Enter）")
             }
         }
+    }
+}
+
+/// 打开对话后「正在连接 / 读取配置」的两副面孔：正文上方的整块遮罩，和输入框上方那一行。
+/// 都靠 `session.isPreparingConversation` 驱动，文案同源，不会一边说在连一边又能发消息。
+private struct PreparingConversationRow: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            ThinkingRobotView(size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("正在准备会话")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text("连接主机、读取模型配置与启动 Agent，完成后即可发送")
+                    // 整句 20 个字，窄窗口下必须截断；不 lineLimit 会让它在输入框上方换行。
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+/// 盖住消息区的那层。窗口底色本来就是近白，大面积的 `material`（尤以 `.ultraThinMaterial`
+/// 为甚）会糊出一层偏灰的乳白，看着像渲染坏了而不是有意的遮蔽。这里改用「不透明底色直接
+/// 压过去」：同一层里跟整个窗口共用 `windowBackgroundColor`，连接完成后揭开就是下面原本
+/// 的背景；想确认对话没点错的话，顶栏的标题和侧栏的高亮行都还在。
+///
+/// `columnMaxWidth` 之类由调用方决定，这里只管铺满可用范围。
+private struct PreparingConversationOverlay: View {
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color(nsColor: .windowBackgroundColor))
+            VStack(spacing: 12) {
+                ThinkingRobotView(size: 64)
+                Text("正在准备会话")
+                    .font(.headline)
+                Text("连接主机、读取模型配置与启动 Agent，完成后即可发送")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 遮罩要挡住点击：不加的话底下的消息仍能选中、提问面板仍能点到。
+        .contentShape(Rectangle())
+        .onTapGesture {}
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("正在准备会话")
     }
 }
 
