@@ -152,6 +152,10 @@ claude 分支处理的 top-level type：
 
 grok 两条路都认：ACP 的 `method: session/update`，和 headless `streaming-json` 逐行事件（`text` / `tool_call` / `tool_call_update`）。codex 走 `parseGeneric`（只认 `text` / `message`）。
 
+**grok 会话摘要（recap）**：主动发 `_x.ai/recap`（`AgentBridge.requestGrokRecap`）——它是**通知**（无 `id`），实测远端不回任何应答，所以是「发出去就不等」；正文**异步**从**另一种通知** `_x.ai/session_notification` 回来（`params.update = {sessionUpdate:"session_recap", summary, auto}`），**同一个 `_meta.eventId` 会被重放**（重新生成时 CLI 会重发上一份摘要，`AgentBridge.consumedGrokNotificationID` 去重）。注意它**不以 `session/update` 结尾**，而 `parseGrokEvents` 原来的分派只看后缀，会把这条通知当协议噪声丢掉；现在多了一道 `GrokACP.parseSessionNotification`（`Services/GrokACP.swift`）。空会话回 `session_recap_unavailable`。
+
+**每次生成的摘要都是一条消息**，追加在 `chatMessages` 末尾（`ChatMessage.isRecap` + `recapUpdatedAt`），所以它按生成顺序排在时间线上：最新一份默认展开，被它顶下来的旧摘要默认收缩、留在当时的位置（`ConversationItem.recap` 仍存最新快照，供 `scheduleRecapIfStale` 判断该不该重算、以及「正在生成摘要」）。**摘要行的角色故意取 `.tool` 而不是 `.assistant`**：正文折叠、工具卡归属、子代理文本拼接那几处都按「最后一条 `.assistant` 就是当前 Agent 气泡」定位，标成 `.assistant` 会让紧随其后的思考 / 工具调用写进摘要行；界面按 `isRecap` 分派（`ChatView.chatRows` 先判 `isRecap`，再按角色分派）。只在 grok 对话出现。
+
 **兜底**（`handleStdoutLine`）：`isProtocol` 直接丢；grok 的非 JSON 行当 `.assistantText`；非 claude/grok 且带 `{`/`[` 的行当 `.system(...)`（截 240 字）；其余当 `.assistantText`。
 
 ### 4.3 session_id 续传

@@ -213,6 +213,11 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var isNotice: Bool?
     /// Set on `role == .subagent` rows only.
     var subagent: SubagentCard? = nil
+    /// Grok 会话摘要行。可选，理由同 `isNotice`。
+    var isRecap: Bool?
+    /// 摘要生成的那一刻。渲染「3 分钟前」用它而不是 `createdAt`——两者通常相同，但摘要
+    /// 行可能是从盘上读回来的，落盘字段只有一个就够。
+    var recapUpdatedAt: Date?
     var createdAt = Date()
 }
 
@@ -326,4 +331,8 @@ enum RemoteAgentEvent: Sendable {
     case todoList([TodoItem])
     /// Agent 向用户提问（Claude `AskUserQuestion` / Grok `_x.ai/ask_user_question`），CLI 正停在这个请求上等答复。
     case ask(PendingAsk)
+    /// Grok `session_recap`：整段会话摘要，供用户切回对话时回忆上下文。
+    case recap(summary: String)
+    /// 请求过 recap，但 CLI 判定当前会话给不出摘要（太短 / 功能被关）。
+    case recapUnavailable
 }

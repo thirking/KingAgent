@@ -27,6 +27,10 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     /// non-optional field would fail the whole `tree.json` decode for every file written
     /// before subagents existed.
     var subagents: [StoredSubagentRun]? = nil
+    /// Grok 最近一次会话摘要。落盘是有意的：它存在的意义就是「隔一段时间回来还能想起
+    /// 上下文」，不跨会话保存就失去了一半价值。可选，理由同 `subagents`。
+    var recap: String? = nil
+    var recapUpdatedAt: Date? = nil
 }
 
 struct StoredToolCall: Codable, Hashable, Sendable {
@@ -64,6 +68,9 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
     /// `init(from:)` ignores defaults, so a non-optional field would break every
     /// `tree.json` written before notices existed.
     var isNotice: Bool? = nil
+    /// Grok 会话摘要行；`recapUpdatedAt` 是它随身带的生成时刻。
+    var isRecap: Bool? = nil
+    var recapUpdatedAt: Date? = nil
     /// Legacy single-tool fields; kept so old tree.json still decodes.
     var toolName: String = ""
     var toolInput: String = ""
@@ -82,6 +89,8 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         self.isError = message.isError
         self.isTip = message.isTip
         self.isNotice = message.isNotice
+        self.isRecap = message.isRecap
+        self.recapUpdatedAt = message.recapUpdatedAt
         self.imageCount = message.images.count + message.imagePlaceholderCount
         self.subagent = message.subagent.map(StoredSubagentCard.init(from:))
         self.toolCalls = message.toolCalls.map {
@@ -103,6 +112,8 @@ struct StoredChatMessage: Codable, Hashable, Sendable {
         var msg = ChatMessage(role: role, text: text, thinking: thinking, isError: isError)
         msg.isTip = isTip
         msg.isNotice = isNotice
+        msg.isRecap = isRecap
+        msg.recapUpdatedAt = recapUpdatedAt
         // 归一化早于本字段写下的记录：当时这类提示被当成了 error。
         if AgentNotice.looksLikeNotice(text) {
             msg.isNotice = true

@@ -58,6 +58,12 @@ struct ConversationWorkspace {
     /// 只对提出它的那个进程有效，App 重启后远端会话已经换了。一轮里可以并行挂起多个（模型
     /// 可能同时发两个 `AskUserQuestion`），所以是队列而不是单个。
     var pendingAsks: [PendingAsk] = []
+    /// Grok 会话摘要：**最新那一份**的快照。它同时也是 `chatMessages` 末尾的一条消息
+    /// （`ChatMessage.isRecap`），这里保留字段是为了两件消息本身说不清的事——
+    /// `scheduleRecapIfStale` 判断摘要是否落后于对话，以及界面上的「正在生成摘要」。
+    /// 用户切回对话时看它快速回忆上下文，所以跨会话要留着。
+    var recap: String? = nil
+    var recapUpdatedAt: Date? = nil
 }
 
 @MainActor
@@ -120,6 +126,16 @@ final class SessionController: ObservableObject {
     @Published var todos: [TodoItem] = []
     /// Agent 提的问题（Claude `AskUserQuestion` / Grok `ask_user_question`）。CLI 停在那些请求上，全部答完这一轮才会继续。
     @Published var pendingAsks: [PendingAsk] = []
+    /// Grok 会话摘要**最新那一份**的快照。正文本身同时是 `chatMessages` 里的一条消息
+    /// （`ChatMessage.isRecap`）；这里留一份是为了消息说不清的判断：该不该重新生成
+    /// （`scheduleRecapIfStale`）和界面上的「正在生成摘要」。
+    @Published var recap: String? = nil
+    @Published var recapUpdatedAt: Date? = nil
+    /// 已发起请求、等远端把摘要发回来。
+    @Published var recapIsPending = false
+    /// 每次请求自增。超时任务据此判断「我等的还是不是最新那次」——用户手动重发后，
+    /// 上一次的超时不该把新一次的等待状态清掉。
+    private var recapRequestGeneration = 0
 
     /// 面板上正在问的那一个。
     var pendingAsk: PendingAsk? { pendingAsks.first }
@@ -254,14 +270,25 @@ final class SessionController: ObservableObject {
             }
             applyWorkspace(snap)
             Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
+            scheduleRecapIfStale(conversationID: id, store: store)
         } else {
             var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
             fresh.agentKind = conv.agentKind
             fresh.remotePath = project.remotePath
             fresh.chatMessages = conv.messages.map { $0.asChatMessage() }
             fresh.subagents = (conv.subagents ?? []).map { $0.asSubagentRun() }
+            // 摘要以消息形式和时间线一起读回来，落盘的 `ConversationItem.recap` 只作为
+            // 老数据的兜底（摘要行的字段是后加的，早先的摘要不在消息里）。
+            if let last = fresh.chatMessages.last(where: { $0.isRecap == true }) {
+                fresh.recap = last.text
+                fresh.recapUpdatedAt = last.recapUpdatedAt ?? last.createdAt
+            } else {
+                fresh.recap = conv.recap
+                fresh.recapUpdatedAt = conv.recapUpdatedAt
+            }
             applyWorkspace(fresh)
             Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store) }
+            scheduleRecapIfStale(conversationID: id, store: store)
         }
     }
 
@@ -423,7 +450,9 @@ final class SessionController: ObservableObject {
             showSubagentPanel: showSubagentPanel,
             gitState: gitState,
             todos: todos,
-            pendingAsks: pendingAsks
+            pendingAsks: pendingAsks,
+            recap: recap,
+            recapUpdatedAt: recapUpdatedAt
         )
     }
 
@@ -480,6 +509,12 @@ final class SessionController: ObservableObject {
         gitState = s.gitState
         todos = s.todos
         pendingAsks = s.pendingAsks
+        recap = s.recap
+        recapUpdatedAt = s.recapUpdatedAt
+        // 切走再切回时上一次请求的结果已经丢了，新对话从头开始等。
+        recapIsPending = false
+        // 连同作废上一次的超时任务：它守在别处，到点会把这个新对话的等待状态清掉。
+        recapRequestGeneration += 1
         liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
@@ -499,7 +534,7 @@ final class SessionController: ObservableObject {
         }
         guard var conv = store.conversation(id: conversationID) else { return }
         // Only store non-empty user/assistant/system/tool content. A subagent row has no
-        // text of its own — its card is the whole payload.
+        // text of its own — its card is the whole payload. 摘要行同样带正文，不需要特例。
         conv.messages = messages
             .filter {
                 !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty
@@ -510,6 +545,14 @@ final class SessionController: ObservableObject {
             ? subagents
             : (workspaces[conversationID]?.subagents ?? [])
         conv.subagents = runs.map { StoredSubagentRun(from: $0) }
+        // 摘要的最新快照也单存一份（消息里已有一条），老版本写下的 tree.json 只靠它。
+        if conversationID == activeConversationID {
+            conv.recap = recap
+            conv.recapUpdatedAt = recapUpdatedAt
+        } else if let snap = workspaces[conversationID] {
+            conv.recap = snap.recap
+            conv.recapUpdatedAt = snap.recapUpdatedAt
+        }
         if let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
             let title = String(firstUser.text.prefix(24))
             if conv.title == "新对话" || conv.title.isEmpty {
@@ -1017,6 +1060,101 @@ final class SessionController: ObservableObject {
         saveWorkspaceIfNeeded()
     }
 
+    /// 用户手动点刷新。失败要说出来——是他主动要求的动作，静默失败会让人以为按钮坏了。
+    ///
+    /// 刻意不看 `recapIsPending`：自动触发那次的通知可能永远等不到（见 `recapWaitTimeout`），
+    /// 而此时界面上的刷新按钮正被转圈顶掉了。手动点击是用户最后的退路，必须能重发。
+    func requestGrokRecap() async {
+        guard selectedAgentKind == .grok else { return }
+        guard let bridge, await bridge.persistentStarted else {
+            appendSystem("Grok 会话未运行，先发一条消息再试", isError: true)
+            return
+        }
+        await sendRecapRequest(on: bridge, reportErrors: true, force: true)
+    }
+
+    /// 切回对话时按需触发的那个。失败不报错——用户没要求这件事，一条「会话没跑」的红字
+    /// 只会让人困惑（尤其是他刚从别的对话切回来，还没来得及发消息）。
+    private func autoRequestGrokRecap(on bridge: AgentBridge) async {
+        await sendRecapRequest(on: bridge, reportErrors: false, force: false)
+    }
+
+    /// 等 `session_recap` 通知的上限。
+    ///
+    /// `_x.ai/recap` 只是发出请求，正文靠另一条通知回来。若那条通知迟迟不来
+    /// （远端会话中途结束、通知形状变了、进程被重拉），`recapIsPending` 会一直挂着，
+    /// 界面就永远停在「正在生成摘要…」——刷新按钮同时被转圈取代，用户没有任何退路。
+    /// 所以到点必须自己把等待状态收掉。
+    private static let recapWaitTimeout = Duration.seconds(30)
+
+    private func sendRecapRequest(on bridge: AgentBridge, reportErrors: Bool, force: Bool) async {
+        if !force, recapIsPending { return }
+        recapIsPending = true
+        recapRequestGeneration += 1
+        let generation = recapRequestGeneration
+        do {
+            try await bridge.requestGrokRecap()
+        } catch {
+            recapIsPending = false
+            if reportErrors {
+                appendSystem("生成摘要失败: \(error.localizedDescription)", isError: true)
+            }
+            return
+        }
+        // 这次请求只负责把等待状态挂上；通知到了会自己清掉（`.recap` / `.recapUnavailable`）。
+        // 超过上限还没等到就放弃等待，让面板恢复成可重试的样子。
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.recapWaitTimeout)
+            guard let self, self.recapRequestGeneration == generation else { return }
+            self.recapIsPending = false
+            if reportErrors {
+                self.appendSystem("生成摘要超时，远端没有返回结果", isError: true)
+            }
+        }
+    }
+
+    /// 切回对话时按需生成摘要。
+    ///
+    /// 为什么必须由我们触发：`auto:true` 的那份摘要属于 grok 的交互式 TUI（`xai-grok-pager`），
+    /// 它的触发条件里带「窗口失焦」和 pager 自己的空闲计时器——headless ACP（我们用的
+    /// `grok agent stdio`）根本没有 pager。实测聊 3 轮后干等 90 秒，一条 `session_recap` 都
+    /// 不会来。所以「什么时候生成」只能由 KingAgent 判断，CLI 只提供按需生成那半个能力。
+    ///
+    /// 三条前提缺一不可：**会话就该在跑**（不为了一份摘要隐式拉起远端进程）、
+    /// **摘要已过期**（落后于最后一条消息）、**当前确实切到了这个对话**。
+    private func scheduleRecapIfStale(conversationID: UUID, store: HostStore) {
+        guard let conv = store.conversation(id: conversationID),
+              conv.agentKind == .grok else { return }
+        // 摘要比最后一条消息旧，说明它反映的是切走之前的状态，该重新生成；从没生成过
+        // （updatedAt == nil）也算过期。
+        //
+        // 用 < 而不是 <=：`updateConversation` 在切走时落盘，而它只在 messages / title 真变了
+        // 时才重盖 updatedAt。于是「切走 → 切回」这一来一回里两个时间戳可能精确相等，<= 会把
+        // 没动过的对话判成过期，每次切回都白请求一次。
+        guard let updatedAt = conv.recapUpdatedAt else {
+            requestRecapWhenReady(conversationID: conversationID)
+            return
+        }
+        guard updatedAt < conv.updatedAt else { return }
+        requestRecapWhenReady(conversationID: conversationID)
+    }
+
+    /// 等持久会话起来再请求。切对话时 SSH 还在连，`bridge` 往往还没就绪；直接请求会失败。
+    /// 只轮询很短一段时间，超时就放弃——摘要不值得为它挂一个长任务。
+    private func requestRecapWhenReady(conversationID: UUID) {
+        Task { [weak self] in
+            for _ in 0..<20 {
+                guard let self else { return }
+                guard self.selectedConversationID == conversationID else { return }
+                if let bridge = self.bridge, await bridge.persistentStarted {
+                    await self.autoRequestGrokRecap(on: bridge)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+    }
+
     /// Write the live Claude session id onto the conversation so a later restart can `--resume`.
     private func persistClaudeSessionID(conversationID: UUID, bridge: AgentBridge?) async {
         guard let store, let bridge else { return }
@@ -1164,6 +1302,14 @@ final class SessionController: ObservableObject {
             snap.todos = items
         case .ask(let ask):
             snap.pendingAsks.append(ask)
+        case .recap(let summary):
+            let now = Date()
+            snap.recap = summary
+            snap.recapUpdatedAt = now
+            snap.chatMessages.append(Self.makeRecapMessage(summary, at: now))
+        case .recapUnavailable:
+            // 后台对话没有「等待中」这个界面状态，摘要本身也还是旧的，什么都不用做。
+            break
         }
         workspaces[conversationID] = snap
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
@@ -1271,7 +1417,32 @@ final class SessionController: ObservableObject {
             todos = items
         case .ask(let ask):
             pendingAsks.append(ask)
+        case .recap(let summary):
+            let now = Date()
+            recap = summary
+            recapUpdatedAt = now
+            recapIsPending = false
+            // 追加为时间线上的一条消息：最新一条据此排在末尾，上一份就成了历史摘要。
+            chatMessages.append(Self.makeRecapMessage(summary, at: now))
+        case .recapUnavailable:
+            recapIsPending = false
         }
+    }
+
+    /// 一条摘要消息。
+    ///
+    /// 角色取 `.tool` 而不是 `.assistant` 是有意的：正文折叠、工具卡归属、子代理文本拼接
+    /// 那几处都按「最后一条 `.assistant` 消息就是当前 Agent 气泡」来定位，摘要要是也标
+    /// `.assistant`，紧跟其后的思考、工具调用就会被写进摘要行里。`.tool` 没有任何解析器
+    /// 会产生，界面靠 `isRecap` 而不是角色分派（`ChatView.chatRows` 先判 `isRecap`）。
+    private static func makeRecapMessage(_ summary: String, at date: Date) -> ChatMessage {
+        ChatMessage(
+            role: .tool,
+            text: summary,
+            isRecap: true,
+            recapUpdatedAt: date,
+            createdAt: date
+        )
     }
 
     private func flushStreamBuffer() {

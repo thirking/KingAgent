@@ -99,6 +99,37 @@ enum GrokACP {
         return best > 0 ? best : nil
     }
 
+    /// `_x.ai/session_notification` 上的会话摘要（recap）。
+    ///
+    /// 与 `session/update` 是**并列的另一种通知**，不是它的子类型——用 `method` 字段区分，
+    /// 没有 `id`。正文形如
+    /// `params.update = {"sessionUpdate":"session_recap","summary":"…","auto":false}`，
+    /// 或者 `"session_recap_unavailable"`（会话太短 / 功能被关，没有 `summary`）。
+    /// 返回 nil 表示这条通知不是 recap，调用方应按普通协议行处理。
+    static func parseSessionNotification(_ obj: [String: Any]) -> ParsedAgentLine? {
+        let params = obj["params"] as? [String: Any]
+        guard let update = params?["update"] as? [String: Any] else { return nil }
+        let kind = update["sessionUpdate"] as? String ?? update["type"] as? String ?? ""
+        guard kind == "session_recap" || kind == "session_recap_unavailable" else { return nil }
+        guard kind == "session_recap" else {
+            // 没有正文可显示，但要告诉界面「这次请求落空了」，否则按钮会一直转。
+            return ParsedAgentLine(events: [.recapUnavailable], isProtocol: true)
+        }
+        let summary = (update["summary"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !summary.isEmpty else { return nil }
+        return ParsedAgentLine(events: [.recap(summary: summary)], isProtocol: true)
+    }
+
+    /// 通知的 `params._meta.eventId`。实测「主动请求 recap」会把上一次生成的摘要按同一个
+    /// eventId 重放一遍，调用方据此去重，否则旧摘要会盖掉新摘要。
+    static func notificationEventID(_ obj: [String: Any]) -> String? {
+        let params = obj["params"] as? [String: Any]
+        let meta = params?["_meta"] as? [String: Any]
+        guard let id = meta?["eventId"] as? String, !id.isEmpty else { return nil }
+        return id
+    }
+
     static func parseSessionUpdate(_ obj: [String: Any]) -> ParsedAgentLine {
         let params = obj["params"] as? [String: Any]
         let update = params?["update"] as? [String: Any] ?? [:]

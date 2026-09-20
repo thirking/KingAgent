@@ -344,6 +344,21 @@ struct ChatView: View {
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
                     .reservedChatColumn(trailing: trailingReserve)
+            } else if session.recapIsPending {
+                // 摘要是主动要来的，正文回来前没有任何东西长在时间线上；不给个提示，用户
+                // 点了刷新会以为按钮坏了。摘要只在 grok 对话出现，所以这里不需要再判 Agent。
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在生成摘要…")
+                        .font(.callout)
+                }
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, 8)
+                .frame(maxWidth: columnMaxWidth, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.trailing, scrollerInset)
+                .reservedChatColumn(trailing: trailingReserve)
             }
 
             composer
@@ -447,6 +462,11 @@ struct ChatView: View {
             .onChange(of: session.pendingAsk != nil) { _, _ in
                 scrollToLatest(proxy)
             }
+            // 摘要是一条新消息，上面的行 id / 正文变更已经覆盖了滚动；只补上「生成中」
+            // 转圈出现时的那一次。
+            .onChange(of: session.recapIsPending) { _, _ in
+                scrollToLatest(proxy)
+            }
         }
     }
 
@@ -496,11 +516,14 @@ struct ChatView: View {
     private enum ChatRow: Identifiable {
         case message(ChatMessage)
         case agentTurn(id: UUID, messages: [ChatMessage])
+        /// 一份会话摘要。独立一类，不和 Agent 回合合并——正文不同、展开状态也各归各的。
+        case recap(ChatMessage)
 
         var id: UUID {
             switch self {
             case .message(let m): return m.id
             case .agentTurn(let id, _): return id
+            case .recap(let m): return m.id
             }
         }
     }
@@ -519,6 +542,11 @@ struct ChatView: View {
         }
 
         for message in visibleMessages {
+            if message.isRecap == true {
+                flushTurn()
+                rows.append(.recap(message))
+                continue
+            }
             // A subagent card belongs to the turn that spawned it: splitting there would
             // repeat the "Agent" header around every card.
             if message.role == .assistant || message.role == .tool || message.subagent != nil {
@@ -543,7 +571,21 @@ struct ChatView: View {
                 onPreviewImage: { previewImage = $0 },
                 onOpenSubagent: { session.openSubagent(id: $0) }
             )
+        case .recap(let message):
+            RecapPanel(
+                recap: message.text,
+                updatedAt: message.recapUpdatedAt,
+                // 最新那一份展开，被它顶下来的默认收缩。右侧刷新按钮只属于最新的一份。
+                isLatest: message.id == latestRecapRowID,
+                onRefresh: { Task { await session.requestGrokRecap() } }
+            )
         }
+    }
+
+    /// 时间线上最后一条摘要。`session.recap` 的快照可能来自老 `tree.json`、并不在消息里，
+    /// 所以判据取消息本身，而不是「和 `session.recap` 的正文相等」。
+    private var latestRecapRowID: UUID? {
+        session.chatMessages.last(where: { $0.isRecap == true })?.id
     }
 
     private var canSend: Bool {

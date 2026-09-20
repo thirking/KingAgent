@@ -45,6 +45,12 @@ actor AgentBridge {
     /// Task `tool_use` ids being tracked as subagents, so the `tool_result` that carries one
     /// back closes that subagent instead of opening a plain tool row.
     private var subagentToolUseIDs: Set<String> = []
+    /// 每条 `_x.ai/session_notification` 通知的 `_meta.eventId`，见过的记这里。
+    /// 请求 recap 时 CLI 会把上一次生成的摘要重放一遍（同一个 eventId），不按 id 去重就会
+    /// 拿一份旧摘要覆盖新的。只保留最近若干个——通知很稀疏，不需要无界集合。
+    /// 放在主线程是因为去重发生在 `parseGrokEvents`（`parseAgentEvents` 是 `@MainActor`）；
+    /// 会话换了 eventId 会从头来过，所以这里只按「最近 32 个」做窗口，不跨会话清理。
+    @MainActor private static var seenRecapNotificationIDs = [String]()
 
     /// Rough English/code ratio, for the projection only.
     private static let charsPerToken = 4
@@ -243,7 +249,7 @@ actor AgentBridge {
     func oneShotText(prompt: String, workdir: String?) async throws -> String {
         let cmd = await buildOneShotCommand(prompt: prompt)
         let raw = try await ssh.run(cmd, cwd: resolveWorkdir(workdir), timeout: 180)
-        return Self.assistantText(fromOneShotOutput: raw, kind: agentKind)
+        return await Self.assistantText(fromOneShotOutput: raw, kind: agentKind)
     }
 
     func stop() {
@@ -372,7 +378,7 @@ actor AgentBridge {
             await handleGrokLine(line)
             return
         }
-        let parsed = Self.parseAgentEvents(line, kind: agentKind)
+        let parsed = await Self.parseAgentEvents(line, kind: agentKind)
         // A parked `can_use_tool` request blocks the turn until it is answered, so it is dealt
         // with before anything else on the line.
         if let request = parsed.permissionRequest {
@@ -636,6 +642,43 @@ actor AgentBridge {
         ])
     }
 
+    /// 主动要一份会话摘要。
+    ///
+    /// `_x.ai/recap` 是 JSON-RPC**通知**（没有 `id`），实测远端不回任何应答；正文稍后从
+    /// 另一条通知 `_x.ai/session_notification` 回来（见 `GrokACP.parseSessionNotification`）。
+    /// 所以这里只负责发出，不等待结果——用 `grokRPC` 会白等一个永远不会到的应答。
+    func requestGrokRecap() throws {
+        guard agentKind == .grok, isPersistent, processAlive else {
+            throw SSHError.notConnected("Grok 会话未运行")
+        }
+        guard let sid = sessionId, !sid.isEmpty else {
+            throw SSHError.notConnected("Grok ACP 会话未就绪")
+        }
+        try writeJSONRPC([
+            "jsonrpc": "2.0",
+            "method": "_x.ai/recap",
+            "params": ["sessionId": sid],
+        ])
+    }
+
+    /// 记下这条通知的 eventId；返回 true 表示之前见过，应当丢弃。
+    /// 主线程上跑：`parseGrokEvents` 是纯函数，去重需要可变状态，只能挂在主线程。
+    @MainActor
+    private static func consumeGrokNotificationID(_ id: String) -> Bool {
+        var seen = Self.seenRecapNotificationIDs
+        let isReplay = Self.consumeGrokNotificationID(id, seen: &seen)
+        Self.seenRecapNotificationIDs = seen
+        return isReplay
+    }
+
+    /// 去重的本体，纯函数，便于单独验证。
+    static func consumeGrokNotificationID(_ id: String, seen: inout [String]) -> Bool {
+        if seen.contains(id) { return true }
+        seen.append(id)
+        if seen.count > 32 { seen.removeFirst(seen.count - 32) }
+        return false
+    }
+
     private func handleGrokLine(_ line: String) async {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -675,7 +718,7 @@ actor AgentBridge {
             return
         }
 
-        let parsed = Self.parseGrokEvents(obj, raw: line)
+        let parsed = await Self.parseGrokEvents(obj, raw: line)
         publishContextUsage(from: parsed)
         if parsed.events.isEmpty { return }
         for event in parsed.events {
@@ -837,6 +880,7 @@ actor AgentBridge {
         onEvent?(.done)
     }
 
+    @MainActor
     static func parseAgentEvents(_ line: String, kind: AgentKind) -> ParsedAgentLine {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -853,6 +897,7 @@ actor AgentBridge {
         }
     }
 
+    @MainActor
     static func parseAgentLine(_ line: String, kind: AgentKind) -> RemoteAgentEvent? {
         parseAgentEvents(line, kind: kind).events.first
     }
@@ -866,6 +911,7 @@ actor AgentBridge {
     /// 拼接方式按协议分两种，不能一刀切：claude 的一条 `assistant` 行就是一条完整消息，
     /// 一旦这次调用用过工具（我们本来就要求它去跑 git），前面那些消息是「我先看看改动」之类
     /// 的过渡话术，**只有最后一条是答复**；grok / codex 是按块或逐行下发的，必须全部拼起来。
+    @MainActor
     static func assistantText(fromOneShotOutput raw: String, kind: AgentKind) -> String {
         var segments: [String] = []
         var plainText = ""
@@ -1196,10 +1242,20 @@ actor AgentBridge {
         return total > 0 ? total : nil
     }
 
+    @MainActor
     private static func parseGrokEvents(_ obj: [String: Any], raw: String) -> ParsedAgentLine {
         if let method = obj["method"] as? String {
             if method == "session/update" || method.hasSuffix("session/update") {
                 return GrokACP.parseSessionUpdate(obj)
+            }
+            // recap 走的是 `_x.ai/session_notification`，**不以 session/update 结尾**，
+            // 只靠上面那个后缀判断会把它当协议噪声丢掉。
+            if let recap = GrokACP.parseSessionNotification(obj) {
+                let id = GrokACP.notificationEventID(obj)
+                if let id, Self.consumeGrokNotificationID(id) {
+                    return ParsedAgentLine(isProtocol: true)
+                }
+                return recap
             }
             return ParsedAgentLine(isProtocol: true)
         }
