@@ -290,6 +290,9 @@ struct HeaderView: View {
     /// 侧边栏按钮（100–148pt，macOS 26 实测）会压住顶栏文字；留到 156pt 让开它们。
     private static let collapsedLeadingInset: CGFloat = 156
 
+    /// 顶栏高度。顶栏自己 `.frame(height: 56)`；判定点击落点用同一个常量。
+    static let titleBarHeight: CGFloat = 56
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -422,7 +425,8 @@ struct HeaderView: View {
         removeClickMonitor()
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
             MainActor.assumeIsolated {
-                if !clickLandsOnTextEditor(event) { commitTitle() }
+                guard isEditingTitle else { return }
+                if !clickIsInsideTitleField(event) { commitTitle() }
             }
             return event
         }
@@ -433,9 +437,37 @@ struct HeaderView: View {
         clickMonitor = nil
     }
 
-    /// 命中测试落在文本编辑器上就是框内（判断不出来时一律当作框内，宁可漏提交也不误提交）。
-    private func clickLandsOnTextEditor(_ event: NSEvent) -> Bool {
-        guard let content = event.window?.contentView else { return true }
-        return content.hitTest(content.convert(event.locationInWindow, from: nil)) is NSTextView
+    /// 编辑框自己的屏幕范围。不能拿文本视图来认：`.focused` 的输入框在 macOS 上是由
+    /// `NSTextField`（字段编辑器借用它的窗口）承载的，`hitTest` 会返回 `NSTextField`，
+    /// 所以才被误判成框外——点框内任意位置都会提交并退出编辑。顶栏右侧什么都不做的那片
+    /// 背景是窗口底色、同样不是文本视图，一处 `NSTextView` 判定漏掉两种框内区域。
+    /// 拿不到输入框时返回空矩形，退化成「点哪都算框外」，与改动前一致。
+    private func titleFieldFrameInScreen() -> NSRect {
+        guard let window = NSApp.keyWindow,
+              let content = window.contentView,
+              let field = mouseTargetsTitleField(in: content) else { return .zero }
+        return window.convertToScreen(field.convert(field.bounds, to: nil))
+    }
+
+    private func mouseTargetsTitleField(in view: NSView) -> NSView? {
+        if view is NSTextField { return view }
+        for subview in view.subviews {
+            if let found = mouseTargetsTitleField(in: subview) { return found }
+        }
+        return nil
+    }
+
+    /// 落点算框内的只有两处：编辑框本身，以及顶栏右侧那片什么都不做的背景
+    /// （窗口底色，点它保留编辑态、不提交）。
+    private func clickIsInsideTitleField(_ event: NSEvent) -> Bool {
+        guard let window = event.window else { return true }
+        let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
+        if titleFieldFrameInScreen().insetBy(dx: -2, dy: -2).contains(screenPoint) { return true }
+        // 顶栏用 window.frame 自己算：`contentView` 是铺满窗口的 `NSHostingView`，它上面
+        // 的 SwiftUI 内层视图 frame 是两个坐标系之间的换算，不能用。屏幕坐标原点在左下，
+        // 所以顶栏是窗口顶边往下 56pt；x 从窗口左缘起算，别从屏幕左缘（窗口不贴左时算错）。
+        let bar = NSRect(x: window.frame.minX, y: window.frame.maxY - Self.titleBarHeight,
+                         width: window.frame.width, height: Self.titleBarHeight)
+        return bar.contains(screenPoint)
     }
 }
