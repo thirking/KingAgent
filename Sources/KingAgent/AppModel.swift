@@ -2220,6 +2220,7 @@ final class SessionController: ObservableObject {
                 text = String(text[text.startIndex..<closing.lowerBound])
             }
         }
+        text = Self.dropSummaryLine(in: text)
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for pair in [("\"", "\""), ("“", "”"), ("「", "」")] where text.count > 2 {
             if text.hasPrefix(pair.0), text.hasSuffix(pair.1) {
@@ -2228,8 +2229,60 @@ final class SessionController: ObservableObject {
                 break
             }
         }
+        if let stripped = Self.dropTrailingMetaLine(in: text) {
+            text = stripped
+        }
         guard !text.isEmpty else { return nil }
         return String(text.prefix(2000))
+    }
+
+    /// `assistantText(fromOneShotOutput:)` 取的是最后一条 `assistant` 事件，而带工具调用
+    /// 的回合里模型会把「接下来要读什么」也当成一条独立回答——只取最后一段并不能把过程
+    /// 独白丢掉，所以真正生效的清理是这些：先在正文里认出最后一条提交信息。
+    ///
+    /// 认不出来原样返回：一次性调用确实没有独白时，这里什么都不该动。
+    private static func dropSummaryLine(in text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        guard let start = lines.lastIndex(where: Self.looksLikeSummaryLine) else { return text }
+        // 摘要行独占一行时它就是整条信息（模型没写要点），此时原样返回：`fix: stray dedup`
+        // 这种正文本身以英文动词开头的写法，在这里截一把会把正文当成独白扔掉。
+        if start == 0, lines.count == 1 { return text }
+        let tail = lines[start...].drop { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return tail.joined(separator: "\n")
+    }
+
+    /// Commit 尾部被混入的独白不剥：要区分「多写的解释」和「多写的要点」靠的是关键词，
+    /// 而要点里出现「现在」这类词的句子是正常的——误剥比留着更糟。只处理那些一眼可辨的
+    /// 收尾语（「希望这…」「如果你想…」），它们永远不会是提交信息的一部分。
+    private static func dropTrailingMetaLine(in text: String) -> String? {
+        guard let last = text.components(separatedBy: "\n").last else { return nil }
+        let line = last.trimmingCharacters(in: .whitespacesAndNewlines)
+        let markers = ["希望这", "希望能", "如果你", "如果需", "需要我", "要不要我", "让我知道", "随时告诉"]
+        guard markers.contains(where: { line.hasPrefix($0) }) else { return nil }
+        var lines = text.components(separatedBy: "\n")
+        lines.removeLast()
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 一行正文是否是提交信息首行：`type:` 或 `type(scope):`
+    ///
+    /// 尾随 `：` 是中文输入法的全角冒号；工具调用参数串里带出来的 `"title": "..."` 行也是
+    /// 这个形状，所以又要求 type 必须是已知前缀、且整行不以逗号收尾。
+    private static func looksLikeSummaryLine(_ line: String) -> Bool {
+        let prefixes = ["feat", "fix", "refactor", "docs", "test", "chore",
+                        "perf", "ci", "style", "build", "revert"]
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard let match = trimmed.firstMatch(
+            of: /^([A-Za-z]+)(?:\([^)]*\))?[:：]\s*\S/
+        ) else { return false }
+        let type = String(match.output.1)
+        guard type == type.lowercased(), !type.isEmpty else { return false }
+        // `"title: xxx",`: 工具参数串的行，不是提交信息。
+        if trimmed.hasSuffix(",") { return false }
+        return prefixes.contains(type)
     }
 
     func pushProject() async {
