@@ -122,6 +122,7 @@ actor AgentBridge {
         workdir: String? = nil,
         resumeSessionID: String? = nil,
         effort: String? = nil,
+        resumeAnchor: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         if isRunning { return }
@@ -131,7 +132,7 @@ actor AgentBridge {
             sessionId = resumeSessionID
         }
 
-        let remoteCommand = await buildLaunchCommand(resumeSessionID: resumeSessionID)
+        let remoteCommand = await buildLaunchCommand(resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor)
         let cwd = resolveWorkdir(workdir)
         let proc = try await ssh.makeExecProcess(remoteCommand, cwd: cwd, forceTTY: false)
         let stdin = Pipe()
@@ -186,7 +187,11 @@ actor AgentBridge {
         return nil
     }
 
-    func send(_ text: String, images: [AttachedImage] = []) async throws {
+    /// Sends one user turn. Returns the uuid the CLI will key this message by, so the caller
+    /// can address it later (`--rewind-files <uuid>` restores files to the state before it).
+    /// Only claude takes a `uuid` on the user message; the other kinds return nil.
+    @discardableResult
+    func send(_ text: String, images: [AttachedImage] = []) async throws -> String? {
         guard isRunning, processAlive, let stdinHandle else {
             throw SSHError.notConnected("agent 流式会话未运行")
         }
@@ -211,23 +216,29 @@ actor AgentBridge {
             if content.isEmpty {
                 throw SSHError.processFailed("空消息")
             }
+            // Minted here rather than by the CLI: the caller needs the id the moment the
+            // message is appended, and `--replay-user-messages` only echoes it back later.
+            let userMessageID = UUID().uuidString
             let payload: [String: Any] = [
                 "type": "user",
                 "message": [
                     "role": "user",
                     "content": content,
                 ],
+                "uuid": userMessageID,
             ]
             guard var line = jsonString(payload) else {
                 throw SSHError.processFailed("无法编码用户消息")
             }
             line += "\n"
             try stdinHandle.write(contentsOf: Data(line.utf8))
+            return userMessageID
         } else if agentKind == .grok {
             try sendGrokPrompt(text)
         } else {
             try stdinHandle.write(contentsOf: Data((text + "\n").utf8))
         }
+        return nil
     }
 
     /// Run a single-shot agent prompt (grok/codex / claude one-shot).
@@ -283,6 +294,38 @@ actor AgentBridge {
         let cmd = await buildOneShotCommand(prompt: prompt)
         let raw = try await ssh.run(cmd, cwd: resolveWorkdir(workdir), timeout: 180)
         return await Self.assistantText(fromOneShotOutput: raw, kind: agentKind)
+    }
+
+    /// 把远端文件回退到某条用户消息之前的状态。
+    ///
+    /// `--rewind-files` 是 CLI 的一个独立动作，不能和 prompt 混用，而且它自己会 `--resume`
+    /// 同一个 session——所以调用方必须先把常驻进程停掉，否则两个进程会同时操作一份会话。
+    /// 这里只负责执行并把输出带回去，进程生命周期由 `SessionController` 管。
+    ///
+    /// **必须在会话的项目目录里跑**：快照记的是相对路径，工作目录不对就会解析到别处，
+    /// CLI 不报错、只把该文件列为 skipped，看起来像成功但文件没变。调用方传项目目录进来。
+    ///
+    /// session id 与消息 uuid 都是 UUID，直接插值即可，不需要再套一层引号。
+    func rewindFiles(userMessageID: String, workdir: String) async throws -> String {
+        guard agentKind == .claude else {
+            throw SSHError.processFailed("只有 Claude 支持文件回退")
+        }
+        guard let sid = sessionId, !sid.isEmpty else {
+            throw SSHError.processFailed("会话尚未建立，无法回退")
+        }
+        let cmd = await buildRewindCommand(sessionID: sid, userMessageID: userMessageID)
+        return try await ssh.run(cmd, cwd: resolveWorkdir(workdir), timeout: 120)
+    }
+
+    /// 与常驻进程同源：`--rewind-files` 依赖 `--resume`，而它读的是**自己进程的环境**，
+    /// 不是产生快照那个会话的。少了这个变量 CLI 直接回 `File rewinding is not enabled.`
+    /// 并保持文件不动。
+    private func buildRewindCommand(sessionID: String, userMessageID: String) async -> String {
+        let kind = await ssh.shellKind
+        let checkpoints = ShellQuoting.environmentPrefix(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true", kind: kind)
+        let base = "claude --resume \(sessionID) --rewind-files \(userMessageID)"
+        return kind == .powershell ? checkpoints + base : checkpoints + "exec " + base
     }
 
     func stop() {
@@ -346,7 +389,7 @@ actor AgentBridge {
 
     // MARK: - Command builders
 
-    private func buildLaunchCommand(resumeSessionID: String? = nil) async -> String {
+    private func buildLaunchCommand(resumeSessionID: String? = nil, resumeAnchor: String? = nil) async -> String {
         let kind = await ssh.shellKind
         switch agentKind {
         case .claude:
@@ -356,10 +399,22 @@ actor AgentBridge {
             // `--permission-prompt-tool stdio` is the only way to get `AskUserQuestion` in
             // print mode: without a host-side prompt surface the CLI does not register the
             // tool at all, and the model is told the environment does not provide it.
+            //
+            // File checkpointing 不是命令行开关，只能靠环境变量打开。打开后 CLI 在改文件前
+            // 把原内容存进远端 `~/.claude/file-history/<session-id>/`，「回退到某条消息」就是
+            // 拿那条消息的 uuid 去查这份快照。关掉它整条 rewind 通路就不存在。
+            let checkpoints = ShellQuoting.environmentPrefix(
+                "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true", kind: kind)
             var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             if let resumeSessionID, !resumeSessionID.isEmpty {
                 base += " --resume \(resumeSessionID)"
+            }
+            // 对话回退：只加载到该 entry 为止，之后的消息（含模型记忆）不再进入上下文。
+            // 依赖 `--resume`，没有它 CLI 直接报错。锚点取「目标用户消息之前最后一条 entry」，
+            // 所以在目标消息处回退会连那一轮的助手回复一起丢掉。
+            if let resumeAnchor, !resumeAnchor.isEmpty, resumeSessionID?.isEmpty == false {
+                base += " --resume-session-at \(resumeAnchor)"
             }
             // 只有模型声明了支持哪些档、且选中的档在其中时才传：取值域由 CLI 定
             // （low/medium/high/xhigh/max），模型不声明就一律不传，免得给官方会话塞一个
@@ -367,8 +422,10 @@ actor AgentBridge {
             if let effort = pendingEffort, !effort.isEmpty {
                 base += " --effort \(effort)"
             }
-            // `exec` is a POSIX shell builtin — PowerShell will reject it.
-            return kind == .powershell ? base : "exec " + base
+            // `exec` is a POSIX shell builtin — PowerShell will reject it. It must sit
+            // immediately before `claude`: `exec export …` would replace the shell with
+            // the builtin and the CLI would never start, so the env prefix goes outside.
+            return kind == .powershell ? checkpoints + base : checkpoints + "exec " + base
         case .grok:
             // Headless `grok --single` is non-interactive: `ask_user_question` fails
             // immediately. ACP stdio is the bidirectional path (questions, permissions).
@@ -381,8 +438,11 @@ actor AgentBridge {
                 grok += " --effort \(effort)"
             }
             grok += " stdio"
-            let base = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind) + grok
-            return kind == .powershell ? base : "exec " + base
+            // 代理前缀是 `export …; `，与 claude 分支同一个道理：`exec` 必须紧贴 `grok`，
+            // 拼成 `exec export …; grok …` 会让 remote shell 被 `export` 这个内建命令顶掉，
+            // grok 根本不会启动。
+            let proxy = ShellQuoting.proxyPrefix(grokProxyURL, kind: kind)
+            return kind == .powershell ? proxy + grok : proxy + "exec " + grok
         case .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
         }
@@ -427,6 +487,11 @@ actor AgentBridge {
             handlePermissionRequest(request)
         }
         publishContextUsage(from: parsed)
+        // The entry uuid is independent of what the line has to show, so it goes out before
+        // the empty-events early return below can drop it.
+        if let entryUUID = parsed.entryUUID, !entryUUID.isEmpty {
+            emit(.entryUUID(entryUUID))
+        }
         let events = parsed.events
         if events.isEmpty {
             // Partial-message chatter: recognized, deliberately silent.
@@ -1114,6 +1179,11 @@ actor AgentBridge {
             default:
                 return ParsedAgentLine(events: [.system("system:\(subtype)")])
             }
+        case "file-history-snapshot":
+            // 文件快照登记行，与 `file-history-delta` 一起构成本条消息的文件回退依据。
+            // 实测它们只写进磁盘上的 transcript，不进这条 stdout 流，所以这个分支目前不会
+            // 命中；留着是防御——真漏进来时它是协议行，不该当成正文显示。
+            return ParsedAgentLine(isProtocol: true)
         case "control_request":
             // The host-side prompt surface that `--permission-prompt-tool stdio` turns on:
             // it asks before a tool runs and parks the turn. Only `can_use_tool` concerns us.
@@ -1195,7 +1265,9 @@ actor AgentBridge {
                     out.append(.assistantText(text))
                 }
             }
-            return ParsedAgentLine(events: out)
+            // This entry's uuid is what a truncating `--resume-session-at` anchors on. Only
+            // main-loop entries qualify: subagent lines sit on a different chain.
+            return ParsedAgentLine(events: out, entryUUID: parent == nil ? obj["uuid"] as? String : nil)
         case "stream_event":
             // Streaming events are the only place the live prompt size appears. Text still
             // arrives whole via `assistant`, so nothing here reaches the UI.
@@ -1515,6 +1587,9 @@ struct ParsedAgentLine {
     var events: [RemoteAgentEvent] = []
     /// A `can_use_tool` request the CLI is parked on, when this line carries one.
     var permissionRequest: ParsedPermissionRequest?
+    /// The transcript entry uuid this line represents, when the line carries one. Only claude
+    /// sends these, and only they can serve as a `--resume-session-at` anchor.
+    var entryUUID: String?
     /// Prompt size from `message_start` — partial, held until the call closes.
     var provisionalPromptTokens: Int?
     /// Prompt size from `message_delta`, the figure that closes an API call.

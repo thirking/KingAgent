@@ -223,6 +223,13 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var turnStartedAt: Date?
     /// 这一轮结束（`.done` / 出错 / 停止）的时刻。nil 表示还在跑，界面按当前时间实时计时。
     var turnFinishedAt: Date?
+    /// Claude 用户消息的 uuid。`--rewind-files` 以它为锚点把远端文件回退到这条消息之前，
+    /// 所以只有 claude 的、由本应用发出的用户消息会带上它。可选。
+    var claudeUserMessageID: String?
+    /// 对话回退锚点：这条消息**之前**最后一条 transcript entry 的 uuid。用它配
+    /// `--resume-session-at` 能让模型忘掉这条消息及之后的一切。nil 表示这条消息是最早的一轮，
+    /// 前面没有可锚定的 entry——此时只能回退文件，不能回退对话。
+    var claudeRewindAnchor: String?
     var createdAt = Date()
 }
 
@@ -326,6 +333,10 @@ enum RemoteAgentEvent: Sendable {
     case system(String)
     case error(String)
     case done
+    /// Claude transcript entry uuid that just landed. The conversation can later be
+    /// truncated to any of these with `--resume-session-at <uuid>`, which is why the last
+    /// one before a user message is remembered as that message's rewind anchor.
+    case entryUUID(String)
     /// Names from Claude `system/init` `slash_commands`.
     case slashCommands([String])
     /// Context-window fill: the last API call's prompt size against the model's window.

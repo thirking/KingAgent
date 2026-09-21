@@ -304,6 +304,10 @@ struct ChatView: View {
     /// 只把正文列、输入框在剩余轨道里居中（左右留白等宽）。
     var trailingReserve: CGFloat = 0
     @State private var previewImage: AttachedImage?
+    /// 点了「回退文件到此处」的那条用户消息，确认后才真正执行——它会改远端文件并重启会话。
+    @State private var rewindFilesTarget: ChatMessage.ID?
+    /// 点了「回到此处（含对话）」的那条用户消息。与文件回退分开：它不可逆。
+    @State private var rewindConversationTarget: ChatMessage.ID?
     /// 聊天区视口宽度。中等档要用它算出剩余轨道里正文列的实际宽度。
     @State private var viewportWidth: CGFloat = 0
     @State private var slashIndex = 0
@@ -436,6 +440,40 @@ struct ChatView: View {
         } action: { viewportWidth = $0 }
         .sheet(item: $previewImage) { img in
             ImagePreviewSheet(image: img)
+        }
+        .confirmationDialog(
+            "回退文件到这条消息之前？",
+            isPresented: Binding(
+                get: { rewindFilesTarget != nil },
+                set: { if !$0 { rewindFilesTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("回退文件", role: .destructive) {
+                guard let target = rewindFilesTarget else { return }
+                rewindFilesTarget = nil
+                Task { await session.rewindFiles(to: target) }
+            }
+            Button("取消", role: .cancel) { rewindFilesTarget = nil }
+        } message: {
+            Text("Agent 在这条消息之后改过的文件会被还原成原内容。聊天记录和模型记忆都不变，会话会自动重连。")
+        }
+        .confirmationDialog(
+            "回到这条消息之前（含对话）？",
+            isPresented: Binding(
+                get: { rewindConversationTarget != nil },
+                set: { if !$0 { rewindConversationTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("回到此处", role: .destructive) {
+                guard let target = rewindConversationTarget else { return }
+                rewindConversationTarget = nil
+                Task { await session.rewindConversation(to: target) }
+            }
+            Button("取消", role: .cancel) { rewindConversationTarget = nil }
+        } message: {
+            Text("这条消息之后的对话会从聊天记录中删除，模型也会忘掉它们。此操作不可撤销。文件不会改动——如需还原文件，请另用「回退文件到此处」。")
         }
         .onChange(of: session.composerText) { _, _ in
             if slashIndex >= slashMatches.count {
@@ -636,7 +674,15 @@ struct ChatView: View {
         case .message(let message):
             MessageBubble(
                 message: message,
-                onPreviewImage: { previewImage = $0 }
+                onPreviewImage: { previewImage = $0 },
+                // uuid 本身就只在本应用对 claude 发出的用户消息上才有，所以它是唯一的判据。
+                onRewindFiles: message.claudeUserMessageID != nil
+                    ? { rewindFilesTarget = message.id }
+                    : nil,
+                // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
+                onRewindConversation: message.claudeRewindAnchor != nil
+                    ? { rewindConversationTarget = message.id }
+                    : nil
             )
         case .agentTurn(_, let messages):
             AgentTurnBubble(
@@ -1130,15 +1176,47 @@ struct MessageActionRow: View {
     let date: Date?
     /// 时间画在图标之前（用户消息）还是之后（结案陈词）。
     var timeFirst: Bool = true
+    /// 两种回退各自能用与否：文件靠快照 uuid，对话靠截断锚点。能用的才列进菜单。
+    var onRewindFiles: (() -> Void)? = nil
+    var onRewindConversation: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 4) {
             if timeFirst { timeLabel }
             copyButton
+            rewindMenu
             if !timeFirst { timeLabel }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+    }
+
+    /// 一个入口、两条去向。两种回退后果差别很大（文件可重来、对话不可逆），所以不合并成一个
+    /// 动作，而是让用户点进来选——选完各自再走一遍自己的确认框。
+    @ViewBuilder
+    private var rewindMenu: some View {
+        if onRewindFiles != nil || onRewindConversation != nil {
+            Menu {
+                if let onRewindFiles {
+                    Button("回退文件到此处", action: onRewindFiles)
+                }
+                if let onRewindConversation {
+                    Button("回到此处（含对话）", action: onRewindConversation)
+                }
+            } label: {
+                // Menu 的 label 不继承外层 `foregroundStyle`，而 `.borderlessButton` 又会把
+                // 图标强制成标签黑，和旁边靠行样式变灰的拷贝按钮深浅不一。`.button` +
+                // `.plain` 才认 label 上的着色，两个图标并排才是同一个灰。
+                Image(systemName: "arrow.uturn.backward")
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .messageIconHover()
+            .help("回退到这条消息之前")
+        }
     }
 
     @ViewBuilder
@@ -1183,6 +1261,10 @@ struct MessageBubble: View {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
+    /// 非 nil 时才提供「回退文件到此处」——只有 claude 且本应用发出的用户消息能被回退。
+    var onRewindFiles: (() -> Void)? = nil
+    /// 非 nil 时才提供「回到此处（含对话）」。与文件回退分开，因为它不可逆。
+    var onRewindConversation: (() -> Void)? = nil
     /// 鼠标是否悬停在这条用户消息上。悬停才显示时间与按钮（见 `userFooter`）。
     @State private var isHovered = false
 
@@ -1259,7 +1341,9 @@ struct MessageBubble: View {
     private var userFooter: some View {
         MessageActionRow(
             text: message.text,
-            date: message.createdAt
+            date: message.createdAt,
+            onRewindFiles: onRewindFiles,
+            onRewindConversation: onRewindConversation
         )
         .padding(.trailing, 2)
         .opacity(isHovered ? 1 : 0)

@@ -209,6 +209,11 @@ final class SessionController: ObservableObject {
     private var persistFlushTask: Task<Void, Never>?
     private var pendingPersistConversationID: UUID?
     private var lastPersistAt: ContinuousClock.Instant?
+    /// 最近一条 Claude transcript entry 的 uuid。发下一条用户消息时把它记成那条消息的
+    /// 对话回退锚点——「回到这条消息之前」就是截断到这里。会话换进程后重新累积。
+    private var lastClaudeEntryUUID: String?
+    /// 「回到此处（含对话）」下一次拉起进程时要带的截断锚点，一次性。
+    private var pendingResumeAnchor: String?
     private static let persistMinInterval: Duration = .milliseconds(500)
     private var workspaces: [UUID: ConversationWorkspace] = [:]
     private var hostSSH: [UUID: SSHClient] = [:]
@@ -857,6 +862,126 @@ final class SessionController: ObservableObject {
         chatMessages.append(Self.makeSystemMessage(text, isError: isError))
     }
 
+    /// Bind the CLI-side uuid to the user message just appended. Only claude mints one, and
+    /// only this app's outbound messages carry it — the id is what `--rewind-files` keys on.
+    ///
+    /// 同一处顺手记下对话回退锚点：此刻的 `lastClaudeEntryUUID` 正是「这条消息之前最后一条
+    /// entry」。它必须在这一刻快照，之后被后续轮次覆盖就再也还原不出这条消息的边界了。
+    private func attachClaudeUserMessageID(_ userMessageID: String?) {
+        guard let userMessageID, !userMessageID.isEmpty else { return }
+        guard let index = chatMessages.lastIndex(where: { $0.role == .user }) else { return }
+        chatMessages[index].claudeUserMessageID = userMessageID
+        chatMessages[index].claudeRewindAnchor = lastClaudeEntryUUID
+        saveWorkspaceIfNeeded()
+    }
+
+    /// 把远端文件回退到这条用户消息之前的状态。
+    ///
+    /// `--rewind-files` 会自己 `--resume` 同一个 session，和常驻进程抢同一份会话，所以先停、
+    /// 跑完再拉回来。界面历史不动：远端 session 内部并不会因为回退文件而丢掉后面几轮，
+    /// 截断本地记录只会造出一个两边都对不上的状态。
+    func rewindFiles(to messageID: ChatMessage.ID) async {
+        guard agentKind == .claude, let bridge else {
+            appendSystem("只有 Claude 支持文件回退", isError: true)
+            return
+        }
+        guard !isAgentBusy else {
+            appendSystem("当前正在处理，结束后再试", isError: true)
+            return
+        }
+        guard let message = chatMessages.first(where: { $0.id == messageID }),
+              let userMessageID = message.claudeUserMessageID, !userMessageID.isEmpty else {
+            appendSystem("这条消息没有可回退的文件快照（可能是旧记录或非本应用发出）", isError: true)
+            return
+        }
+        guard let convID = selectedConversationID,
+              let sessionID = store?.conversation(id: convID)?.claudeSessionID,
+              !sessionID.isEmpty else {
+            appendSystem("会话尚未建立，无法回退", isError: true)
+            return
+        }
+
+        isAgentBusy = true
+        await bridge.stop()
+        bridgeIsStarted = false
+        do {
+            let output = try await bridge.rewindFiles(userMessageID: userMessageID, workdir: remotePath)
+            let detail = Self.compactError(output)
+            // CLI 报成功但把文件列为 skipped 时，文件其实没被还原。这时不能顺着它说「已回退」，
+            // 否则用户以为好了、实际没变——照实说明并保留它给的原因。
+            if detail.contains("skipped") {
+                appendSystem("回退未完全生效，部分文件被跳过：\(detail)", isError: true)
+            } else {
+                appendSystem(detail.isEmpty ? "已回退到这条消息之前的文件状态"
+                                            : "已回退到这条消息之前的文件状态：\(detail)")
+            }
+        } catch {
+            appendSystem("文件回退失败：\(Self.compactError(error.localizedDescription))", isError: true)
+        }
+        // 无论成败都拉回来：失败也必须有会话可用，否则用户就卡在「已停止」上。
+        guard convID == selectedConversationID else { return }
+        await startPersistentClaude()
+        isAgentBusy = false
+    }
+
+    /// 回到这条用户消息之前，**连带对话一起**。
+    ///
+    /// 与 `rewindFiles(to:)` 分开，是因为这一步**不可逆**：`--resume-session-at` 一提交，
+    /// 之后的轮次在模型上下文里就永久消失了（实测普通 `--resume` 也回不来）。文件回退可以
+    /// 重来，对话回退不行，所以界面上是两个动作、两段文案。
+    ///
+    /// 做法：本地记录截到这条消息之前 + 下一次拉起进程时带截断锚点。锚点是这条消息之前
+    /// 最后一条 entry，所以那一轮的助手回复也会一起丢掉——与「回到我提问之前」的直觉一致。
+    func rewindConversation(to messageID: ChatMessage.ID) async {
+        guard agentKind == .claude, let bridge else {
+            appendSystem("只有 Claude 支持对话回退", isError: true)
+            return
+        }
+        guard !isAgentBusy else {
+            appendSystem("当前正在处理，结束后再试", isError: true)
+            return
+        }
+        guard let index = chatMessages.firstIndex(where: { $0.id == messageID }) else { return }
+        guard let anchor = chatMessages[index].claudeRewindAnchor, !anchor.isEmpty else {
+            appendSystem("这条消息是最早的一轮，没有更早的对话可以回到", isError: true)
+            return
+        }
+        guard let convID = selectedConversationID,
+              let sessionID = store?.conversation(id: convID)?.claudeSessionID,
+              !sessionID.isEmpty else {
+            appendSystem("会话尚未建立，无法回退", isError: true)
+            return
+        }
+
+        isAgentBusy = true
+        // 先落盘再截断：截的是内存里的数组，库里的记录同步写成同一个结果，否则切走再切回
+        // 会把被丢掉的那几轮又读回来。
+        chatMessages.removeSubrange(index...)
+        lastClaudeEntryUUID = anchor
+        saveWorkspaceIfNeeded()
+        if let store {
+            persistChatIfNeeded(conversationID: convID, store: store)
+        }
+
+        await bridge.stop()
+        bridgeIsStarted = false
+        pendingResumeAnchor = anchor
+        guard convID == selectedConversationID else {
+            pendingResumeAnchor = nil
+            isAgentBusy = false
+            return
+        }
+        await startPersistentClaude()
+        // 截断锚点只有活着到达 CLI 才算数。拉起失败时 `startPersistentClaude` 会退回一个全新
+        // 会话——那时模型同样不记得之后的事，但走的是另一条路，不能报成「已按锚点截断」。
+        if bridgeIsStarted {
+            appendSystem("已回到这条消息之前：聊天记录与模型上下文都已截断，之后的轮次不再参与推理")
+        } else {
+            appendSystem("聊天记录已回到这条消息之前，但会话重连失败，请检查连接后重试", isError: true)
+        }
+        isAgentBusy = false
+    }
+
     private static func makeSystemMessage(_ text: String, isError: Bool) -> ChatMessage {
         var msg = ChatMessage(role: .system, text: text, isError: isError)
         msg.isTip = text.contains("压缩")
@@ -1015,7 +1140,8 @@ final class SessionController: ObservableObject {
                 if bridgeIsStarted, alive2 {
                     do {
                         // Prefer native vision blocks; paths remain in text as Read fallback.
-                        try await bridge.send(outboundText, images: images)
+                        let userMessageID = try await bridge.send(outboundText, images: images)
+                        attachClaudeUserMessageID(userMessageID)
                     } catch {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
@@ -1119,8 +1245,12 @@ final class SessionController: ObservableObject {
         let workdir = remotePath
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
         let effort = effortArgument
+        // 对话回退用：一次性消费，只作用在这次拉起上。「回到某处」之后正常重启就回到
+        // 普通 resume，否则每次重连都会把之后累积的对话再截掉一遍。
+        let anchor = pendingResumeAnchor
+        pendingResumeAnchor = nil
         do {
-            try await bridge.start(workdir: workdir, resumeSessionID: resumeID, effort: effort) { [weak self] event in
+            try await bridge.start(workdir: workdir, resumeSessionID: resumeID, effort: effort, resumeAnchor: anchor) { [weak self] event in
                 await MainActor.run {
                     self?.handle(event, conversationID: convID)
                 }
@@ -1133,7 +1263,7 @@ final class SessionController: ObservableObject {
                 conv.claudeSessionID = nil
                 store.updateConversation(conv)
                 do {
-                    try await bridge.start(workdir: workdir, resumeSessionID: nil, effort: effort) { [weak self] event in
+                    try await bridge.start(workdir: workdir, resumeSessionID: nil, effort: effort, resumeAnchor: anchor) { [weak self] event in
                         await MainActor.run {
                             self?.handle(event, conversationID: convID)
                         }
@@ -1307,6 +1437,12 @@ final class SessionController: ObservableObject {
 
     private func handle(_ event: RemoteAgentEvent, conversationID: UUID?) {
         guard let conversationID else { return }
+        // 只对当前活跃对话记账：锚点是「这条对话下一条用户消息的起点」，别的对话的 entry
+        // 混进来就成了另一条链上的 uuid，截断会直接失败。
+        if case .entryUUID(let uuid) = event, conversationID == activeConversationID {
+            lastClaudeEntryUUID = uuid
+            return
+        }
         // `system/init` carries session_id — sync it once rather than per stream delta.
         if case .system = event {
             let targetBridge = conversationID == activeConversationID
@@ -1379,6 +1515,9 @@ final class SessionController: ObservableObject {
     private func applyEventToWorkspace(_ event: RemoteAgentEvent, conversationID: UUID) {
         var snap = workspaces[conversationID] ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
         switch event {
+        case .entryUUID:
+            // 锚点只对当前活跃对话成立（见 `handle`），后台对话的事件到这里直接丢弃。
+            return
         case .assistantText(let text):
             if snap.streamBuffer == nil {
                 snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages))
@@ -1490,6 +1629,9 @@ final class SessionController: ObservableObject {
 
     private func applyEventToLive(_ event: RemoteAgentEvent) {
         switch event {
+        case .entryUUID:
+            // `handle` 已经消费掉活跃对话的锚点，走到这里说明没有需要展示的内容。
+            return
         case .assistantText(let text):
             if let expected = suppressNextAssistantContaining {
                 suppressNextAssistantContaining = nil
