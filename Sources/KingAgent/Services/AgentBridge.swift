@@ -8,7 +8,7 @@ actor AgentBridge {
     private let agentKind: AgentKind
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var onEvent: (@Sendable (RemoteAgentEvent) -> Void)?
+    private var onEvent: (@Sendable (RemoteAgentEvent) async -> Void)?
     private var sessionId: String?
     private var isRunning = false
     private var isPersistent = false
@@ -60,6 +60,37 @@ actor AgentBridge {
     private let ioQueue = DispatchQueue(label: "kingagent.agent.io")
     private let stdoutSplitter = LineSplitter()
     private let stderrSplitter = LineSplitter()
+    /// Events waiting to be delivered in order; see `emit(_:)`.
+    private var pendingEvents: [RemoteAgentEvent] = []
+    private var eventPump: Task<Void, Never>?
+    /// Highest undecodable-line count already surfaced, so the notice fires once per increase.
+    private var reportedUndecodableLines = 0
+    /// Tail of the serialised stdout-processing chain. `readabilityHandler` fires on a pipe
+    /// thread, and each `Task` it used to spawn was scheduled independently — so two reads
+    /// could be processed in the wrong order and splice the reply. Chaining each batch onto
+    /// the previous one's completion removes the scheduler from the picture.
+    ///
+    /// `nonisolated` so the pipe thread can append without hopping onto the actor first:
+    /// awaiting that hop would itself be reorderable, which is the bug being fixed.
+    private nonisolated let stdoutChain = LineChain()
+    private nonisolated let stderrChain = LineChain()
+
+    private nonisolated func enqueueStdout(_ lines: [String]) {
+        stdoutChain.append(lines) { [weak self] batch in
+            await self?.handleStdoutLines(batch)
+        }
+    }
+
+    private nonisolated func enqueueStderr(_ lines: [String]) {
+        stderrChain.append(lines) { [weak self] batch in
+            await self?.handleStderrLines(batch)
+        }
+    }
+
+    private nonisolated func resetChains() {
+        stdoutChain.reset()
+        stderrChain.reset()
+    }
 
     init(ssh: SSHClient, profile: HostProfile, agentKind: AgentKind) {
         self.ssh = ssh
@@ -91,7 +122,7 @@ actor AgentBridge {
         workdir: String? = nil,
         resumeSessionID: String? = nil,
         effort: String? = nil,
-        onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
+        onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         if isRunning { return }
         self.onEvent = onEvent
@@ -123,6 +154,7 @@ actor AgentBridge {
         subagentToolUseIDs.removeAll()
         stdoutSplitter.reset()
         stderrSplitter.reset()
+        resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
         launchedEffort = pendingEffort
@@ -202,7 +234,7 @@ actor AgentBridge {
     func runOnce(
         prompt: String,
         workdir: String? = nil,
-        onEvent: @escaping @Sendable (RemoteAgentEvent) -> Void
+        onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         self.onEvent = onEvent
         lastCallTokens = nil
@@ -223,6 +255,7 @@ actor AgentBridge {
         subagentToolUseIDs.removeAll()
         stdoutSplitter.reset()
         stderrSplitter.reset()
+        resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
 
@@ -287,9 +320,9 @@ actor AgentBridge {
                 fh.readabilityHandler = nil
                 return
             }
-            for line in bridge.stdoutSplitter.append(data) {
-                Task { await bridge.handleStdoutLine(line) }
-            }
+            let lines = bridge.stdoutSplitter.append(data)
+            guard !lines.isEmpty else { return }
+            bridge.enqueueStdout(lines)
         }
         stderr.readabilityHandler = { fh in
             let data = fh.availableData
@@ -297,9 +330,9 @@ actor AgentBridge {
                 fh.readabilityHandler = nil
                 return
             }
-            for line in bridge.stderrSplitter.append(data) {
-                Task { await bridge.handleStderrLine(line) }
-            }
+            let lines = bridge.stderrSplitter.append(data)
+            guard !lines.isEmpty else { return }
+            bridge.enqueueStderr(lines)
         }
 
         proc.terminationHandler = { p in
@@ -373,6 +406,15 @@ actor AgentBridge {
 
     // MARK: - Output handling
 
+    /// Lines from one pipe read, handled in the order they arrived. Text chunks are
+    /// position-dependent — reordering them splices the reply — so the batch is drained
+    /// sequentially rather than as independent tasks.
+    private func handleStdoutLines(_ lines: [String]) async {
+        for line in lines {
+            await handleStdoutLine(line)
+        }
+    }
+
     private func handleStdoutLine(_ line: String) async {
         if agentKind == .grok {
             await handleGrokLine(line)
@@ -392,14 +434,14 @@ actor AgentBridge {
             // grok streaming-json uses typed events; unparsed JSON is protocol noise, not UI text.
             if agentKind == .grok {
                 if !line.hasPrefix("{") && !line.hasPrefix("[") {
-                    onEvent?(.assistantText(line))
+                    emit(.assistantText(line))
                 }
                 return
             }
             if line.hasPrefix("{") || line.hasPrefix("[") {
-                onEvent?(.system(String(line.prefix(240))))
+                emit(.system(String(line.prefix(240))))
             } else {
-                onEvent?(.assistantText(line))
+                emit(.assistantText(line))
             }
             return
         }
@@ -410,17 +452,17 @@ actor AgentBridge {
             switch event {
             case .subagent(.started(let toolUseID, _, _, _)):
                 if !toolUseID.isEmpty { subagentToolUseIDs.insert(toolUseID) }
-                onEvent?(event)
+                emit(event)
             case .toolEnd(let id, _, _, _, let isError, _):
                 // The result handed back to a Task call ends that subagent; it never was a
                 // tool row in the parent turn to begin with.
                 if !id.isEmpty, subagentToolUseIDs.contains(id) {
-                    onEvent?(.subagent(.finished(toolUseID: id, isError: isError)))
+                    emit(.subagent(.finished(toolUseID: id, isError: isError)))
                 } else {
-                    onEvent?(event)
+                    emit(event)
                 }
             default:
-                onEvent?(event)
+                emit(event)
             }
         }
     }
@@ -438,7 +480,7 @@ actor AgentBridge {
             allow(requestID: request.requestID, inputJSON: request.inputJSON)
             return
         }
-        onEvent?(.ask(PendingAsk(
+        emit(.ask(PendingAsk(
             requestID: request.requestID,
             inputJSON: request.inputJSON,
             questions: questions
@@ -604,7 +646,7 @@ actor AgentBridge {
         if let window = GrokACP.contextWindow(fromSessionNew: created) {
             contextWindow = window
         }
-        onEvent?(.system("会话已就绪 · \(sid.prefix(8))"))
+        emit(.system("会话已就绪 · \(sid.prefix(8))"))
     }
 
     private func grokRPC(
@@ -708,7 +750,7 @@ actor AgentBridge {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             if !line.hasPrefix("{") && !line.hasPrefix("[") {
-                onEvent?(.assistantText(line))
+                emit(.assistantText(line))
             }
             return
         }
@@ -733,10 +775,10 @@ actor AgentBridge {
             if rpcID == grokPromptRPCID {
                 grokPromptRPCID = nil
                 if obj["error"] != nil {
-                    onEvent?(.error(GrokACP.errorMessage(from: obj)))
+                    emit(.error(GrokACP.errorMessage(from: obj)))
                 } else {
                     publishGrokOccupancy(GrokACP.occupancyTokens(from: obj))
-                    onEvent?(.done)
+                    emit(.done)
                 }
                 return
             }
@@ -747,8 +789,51 @@ actor AgentBridge {
         publishContextUsage(from: parsed)
         if parsed.events.isEmpty { return }
         for event in parsed.events {
-            onEvent?(event)
+            emit(event)
         }
+    }
+
+    /// Hand the event to the UI in call order.
+    ///
+    /// `onEvent` hops to the main actor with its own `Task`, so consecutive events would be
+    /// serviced in whatever order the executor picks. Assistant text is position-dependent —
+    /// reordering it splices the reply — so a pump inside this actor drains the queue in
+    /// order instead, keeping the delivery sequence the stream actually had.
+    private func emit(_ event: RemoteAgentEvent) {
+        pendingEvents.append(event)
+        startEventPumpIfIdle()
+    }
+
+    private func startEventPumpIfIdle() {
+        guard eventPump == nil else { return }
+        eventPump = Task { [weak self] in
+            // Loop until the queue stays empty: events appended while this task is
+            // suspended are picked up by the same pump, so ordering is never broken by a
+            // second pump starting.
+            while let self, !Task.isCancelled {
+                let next = await self.popPendingEvent()
+                guard let next else { break }
+                await self.deliver(next)
+            }
+            await self?.finishEventPump()
+        }
+    }
+
+    private func popPendingEvent() -> RemoteAgentEvent? {
+        pendingEvents.isEmpty ? nil : pendingEvents.removeFirst()
+    }
+
+    private func finishEventPump() {
+        eventPump = nil
+        // A producer may have appended after the final empty check.
+        if !pendingEvents.isEmpty { startEventPumpIfIdle() }
+    }
+
+    private func deliver(_ event: RemoteAgentEvent) async {
+        // Awaited, not fire-and-forget: the UI applies the event on the main actor before
+        // this returns, so the next event cannot overtake it. Text chunks are appended in
+        // arrival order, so an out-of-order apply is what splices the reply.
+        await onEvent?(event)
     }
 
     /// ACP sends its notifications as methods carrying no `id` — `session/update` is one of
@@ -766,7 +851,7 @@ actor AgentBridge {
         if GrokACP.isAskUserQuestionMethod(method) {
             let questions = Self.askQuestions(from: params)
             if let questions, !questions.isEmpty {
-                onEvent?(.ask(PendingAsk(
+                emit(.ask(PendingAsk(
                     requestID: id,
                     inputJSON: "{}",
                     questions: questions
@@ -819,7 +904,7 @@ actor AgentBridge {
         guard let used, let window = contextWindow, window > 0 else { return }
         lastCallTokens = used
         unmeasuredChars = 0
-        onEvent?(.contextUsage(used: used, total: window, isEstimate: false))
+        emit(.contextUsage(used: used, total: window, isEstimate: false))
     }
 
     /// The CLI's own counts are authoritative. Anything counted between two of its reports is a
@@ -854,7 +939,7 @@ actor AgentBridge {
         guard let window = contextWindow, let measured = lastCallTokens else { return }
         let reported = parsed.finalizesCall || parsed.contextWindow != nil
         guard reported || claimContextPublishSlot() else { return }
-        onEvent?(
+        emit(
             .contextUsage(
                 used: measured + unmeasuredChars / Self.charsPerToken,
                 total: window,
@@ -873,6 +958,23 @@ actor AgentBridge {
         return true
     }
 
+    /// Lines from one pipe read, drained in order (same reason as stdout).
+    ///
+    /// A line that arrived but never decoded is a lost frame — report the count once per
+    /// batch so a corrupt stream is visible instead of silently short.
+    private func handleStderrLines(_ lines: [String]) async {
+        for line in lines {
+            await handleStderrLine(line)
+        }
+        let lost = stderrSplitter.undecodableLines
+        if lost > reportedUndecodableLines {
+            reportedUndecodableLines = lost
+            // 文案要命中 `SessionController.shouldShowSystemMessage` 的关键词白名单（「失败」），
+            // 否则这条提示进不了界面。
+            emit(.system("远端输出解析失败 \(lost) 行，已丢弃"))
+        }
+    }
+
     /// Claude Code 把「这个模型名不在我的内置模型表里」这类说明性提示写到 stderr。
     /// 它是提示不是故障：按 error 处理会打断当前 turn（清 busy、把子代理标成失败），
     /// 界面上也会像报错——所以单独归到 system。
@@ -888,11 +990,11 @@ actor AgentBridge {
         // look like a turn failure — that would clear the ask panel and busy state.
         if agentKind == .grok {
             if AgentNotice.looksLikeNotice(cleaned) {
-                onEvent?(.system(cleaned))
+                emit(.system(cleaned))
             }
             return
         }
-        onEvent?(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
+        emit(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
     }
 
     private func handleExit(_ status: Int32) async {
@@ -902,7 +1004,7 @@ actor AgentBridge {
         launchedEffort = nil
         grokPromptRPCID = nil
         failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
-        onEvent?(.done)
+        emit(.done)
     }
 
     @MainActor
@@ -1440,14 +1542,51 @@ struct ParsedPermissionRequest: Sendable {
     var questions: [AgentAskQuestion]?
 }
 
+/// Serialises batches of lines in the order they were produced.
+///
+/// A pipe's `readabilityHandler` runs on its own thread, and spawning a `Task` per read
+/// lets the executor order them arbitrarily. Each batch is instead chained onto the
+/// previous batch's completion, so sequence is structural rather than scheduled.
+private final class LineChain: @unchecked Sendable {
+    typealias Handler = @Sendable ([String]) async -> Void
+
+    private let lock = NSLock()
+    private var tail: Task<Void, Never>?
+
+    func append(_ lines: [String], handler: @escaping Handler) {
+        lock.lock()
+        let previous = tail
+        let next = Task {
+            await previous?.value
+            await handler(lines)
+        }
+        tail = next
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        tail = nil
+        lock.unlock()
+    }
+}
+
 /// Thread-safe line accumulator for process pipes.
+///
+/// Splits on newline only, so a multi-byte character straddling two pipe reads stays in
+/// the buffer and is decoded whole — it is never cut in the middle.
 private final class LineSplitter: @unchecked Sendable {
     private var buffer = Data()
     private let lock = NSLock()
+    /// Lines that arrived but could not be decoded as UTF-8. Counted rather than dropped
+    /// silently: a malformed line in an ACP stream is a lost protocol frame, and losing
+    /// one is invisible in the transcript otherwise.
+    private(set) var undecodableLines = 0
 
     func reset() {
         lock.lock()
         buffer.removeAll(keepingCapacity: true)
+        undecodableLines = 0
         lock.unlock()
     }
 
@@ -1459,7 +1598,10 @@ private final class LineSplitter: @unchecked Sendable {
         while let range = buffer.range(of: Data([0x0A])) {
             let lineData = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
             buffer.removeSubrange(buffer.startIndex..<range.upperBound)
-            guard let line = String(data: lineData, encoding: .utf8) else { continue }
+            guard let line = String(data: lineData, encoding: .utf8) else {
+                undecodableLines += 1
+                continue
+            }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if !trimmed.isEmpty {
                 lines.append(trimmed)

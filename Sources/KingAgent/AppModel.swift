@@ -990,8 +990,10 @@ final class SessionController: ObservableObject {
         streamBuffer = ChatMessage(role: .assistant, text: "", turnStartedAt: turnStart)
 
         let convID = selectedConversationID
-        let onEvent: @Sendable (RemoteAgentEvent) -> Void = { [weak self] event in
-            Task { @MainActor in
+        // Apply on the main actor before returning: assistant text is appended in arrival
+        // order, so the bridge must not hand over the next event until this one has landed.
+        let onEvent: @Sendable (RemoteAgentEvent) async -> Void = { [weak self] event in
+            await MainActor.run {
                 self?.handle(event, conversationID: convID)
             }
         }
@@ -1119,7 +1121,7 @@ final class SessionController: ObservableObject {
         let effort = effortArgument
         do {
             try await bridge.start(workdir: workdir, resumeSessionID: resumeID, effort: effort) { [weak self] event in
-                Task { @MainActor in
+                await MainActor.run {
                     self?.handle(event, conversationID: convID)
                 }
             }
@@ -1132,7 +1134,7 @@ final class SessionController: ObservableObject {
                 store.updateConversation(conv)
                 do {
                     try await bridge.start(workdir: workdir, resumeSessionID: nil, effort: effort) { [weak self] event in
-                        Task { @MainActor in
+                        await MainActor.run {
                             self?.handle(event, conversationID: convID)
                         }
                     }
@@ -1160,7 +1162,7 @@ final class SessionController: ObservableObject {
         await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
         do {
             try await bridge.start(workdir: remotePath, resumeSessionID: resumeID, effort: effortArgument) { [weak self] event in
-                Task { @MainActor in
+                await MainActor.run {
                     self?.handle(event, conversationID: convID)
                 }
             }
@@ -1666,9 +1668,14 @@ final class SessionController: ObservableObject {
             }
             return
         }
-        guard !buf.thinking.isEmpty,
-              let lastIdx = messages.indices.last,
-              messages[lastIdx].role == .assistant else { return }
+        guard !buf.thinking.isEmpty else { return }
+        // Fold into the preceding Agent message when there is one; otherwise the turn
+        // opened with thinking alone, so keep it on its own message rather than dropping
+        // it — a dropped buffer loses the reasoning with nothing left on screen.
+        guard let lastIdx = messages.indices.last, messages[lastIdx].role == .assistant else {
+            messages.append(buf)
+            return
+        }
         if messages[lastIdx].thinking.isEmpty {
             messages[lastIdx].thinking = buf.thinking
         } else {
