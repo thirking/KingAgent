@@ -44,7 +44,7 @@ final class PasteAwareTextView: NSTextView {
     }
 }
 
-/// Text editor that maps Return to send and Control-Return to newline.
+/// Text editor that maps Return to send and Shift-/Control-Return to a literal newline.
 /// When the slash picker is open, Return confirms a command and arrows move the selection.
 struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
@@ -176,6 +176,14 @@ struct ComposerEditor: NSViewRepresentable {
             }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
                 return false
+            }
+            // Shift-Return 与 Return 落到同一个 selector，只能靠当前事件的修饰键区分；
+            // CapsLock / Fn 会跟着带进来，所以按「除 Shift 外没有别的修饰键」放行。
+            let modifiers = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
+            if modifiers.contains(.shift),
+               modifiers.subtracting([.shift, .capsLock, .function]).isEmpty {
+                textView.insertText("\n", replacementRange: textView.selectedRange())
+                return true
             }
             if parent.canSubmit() {
                 parent.onSubmit()
