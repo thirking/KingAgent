@@ -231,6 +231,23 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     /// 前面没有可锚定的 entry——此时只能回退文件，不能回退对话。
     var claudeRewindAnchor: String?
     var createdAt = Date()
+
+    /// 盘上读回来后关掉缺完成时刻的回合。中断/猝死时没写上终点，历史若原样保留
+    /// `turnFinishedAt == nil`，界面会把那段永远画成「处理中」。终点取本回合最后一条
+    /// 消息的落盘时间，「已处理」才接近真实耗时。
+    static func closingInterruptedTurns(_ messages: [ChatMessage]) -> [ChatMessage] {
+        var messages = messages
+        for i in messages.indices where messages[i].turnStartedAt != nil && messages[i].turnFinishedAt == nil {
+            var end = messages[i].createdAt
+            var j = i + 1
+            while j < messages.count, messages[j].turnStartedAt == nil {
+                end = max(end, messages[j].createdAt)
+                j += 1
+            }
+            messages[i].turnFinishedAt = end
+        }
+        return messages
+    }
 }
 
 /// How full the model's context window is. Only built when both numbers are known,

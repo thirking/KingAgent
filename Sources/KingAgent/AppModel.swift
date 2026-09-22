@@ -357,7 +357,7 @@ final class SessionController: ObservableObject {
             var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
             fresh.agentKind = conv.agentKind
             fresh.remotePath = project.remotePath
-            fresh.chatMessages = conv.messages.map { $0.asChatMessage() }
+            fresh.chatMessages = ChatMessage.closingInterruptedTurns(conv.messages.map { $0.asChatMessage() })
             fresh.subagents = (conv.subagents ?? []).map { $0.asSubagentRun() }
             // 摘要以消息形式和时间线一起读回来，落盘的 `ConversationItem.recap` 只作为
             // 老数据的兜底（摘要行的字段是后加的，早先的摘要不在消息里）。
@@ -1255,6 +1255,9 @@ final class SessionController: ObservableObject {
         guard let bridge else {
             isAgentBusy = false
             liveThinking = ""
+            // 桥已不在也要定格计时：否则时间线残留「处理中」。
+            Self.finishTurn(messages: &chatMessages)
+            turnStartedAt = nil
             return
         }
         await bridge.stop()
@@ -1795,7 +1798,7 @@ final class SessionController: ObservableObject {
     /// 角色取 `.tool` 而不是 `.assistant` 是有意的：正文折叠、工具卡归属、子代理文本拼接
     /// 那几处都按「最后一条 `.assistant` 消息就是当前 Agent 气泡」来定位，摘要要是也标
     /// `.assistant`，紧跟其后的思考、工具调用就会被写进摘要行里。`.tool` 没有任何解析器
-    /// 会产生，界面靠 `isRecap` 而不是角色分派（`ChatView.chatRows` 先判 `isRecap`）。
+    /// 会产生，界面靠 `isRecap` 而不是角色分派（`TranscriptRows` 先判 `isRecap`）。
     private static func makeRecapMessage(_ summary: String, at date: Date) -> ChatMessage {
         ChatMessage(
             role: .tool,
@@ -1825,14 +1828,24 @@ final class SessionController: ObservableObject {
         messages.last(where: { $0.role == .user })?.createdAt ?? Date()
     }
 
-    /// 回合结束：把完成时刻写到本轮那条带起点的消息上，界面据此把「已处理 Ns」定格。
+    /// 回合结束：给所有还开着的回合写上完成时刻（正常只有一条），界面据此把「已处理 Ns」
+    /// 定格。顺手把还没等到 `tool_result` 的工具收尾——用户中断或远端猝死时 CLI 不会补
+    /// 结果，留着 `isRunning` 会在历史里永远挂「运行中」。
     ///
     /// 起点只由 `turnStartedAt` 记着；找不到就什么都不做——老会话读回来时本来就没有计时，
     /// 凭一个孤立的起点硬造一条空消息只会多出一个空气泡。
     private static func finishTurn(messages: inout [ChatMessage]) {
-        guard let idx = messages.indices.last(where: { messages[$0].turnStartedAt != nil }),
-              messages[idx].turnFinishedAt == nil else { return }
-        messages[idx].turnFinishedAt = Date()
+        for msgIdx in messages.indices {
+            for runIdx in messages[msgIdx].toolCalls.indices
+            where messages[msgIdx].toolCalls[runIdx].isRunning {
+                messages[msgIdx].toolCalls[runIdx].isRunning = false
+            }
+        }
+        let now = Date()
+        for idx in messages.indices
+        where messages[idx].turnStartedAt != nil && messages[idx].turnFinishedAt == nil {
+            messages[idx].turnFinishedAt = now
+        }
     }
 
     /// Attach a tool call to the current Agent message so tools stay inside the Agent turn.

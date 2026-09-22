@@ -231,7 +231,7 @@ struct StoredSubagentRun: Codable, Hashable, Sendable {
         run.startedAt = startedAt
         run.finishedAt = finishedAt
         // Subagent transcripts are always finished once restored; nothing is streaming.
-        run.messages = messages.map { $0.asChatMessage() }
+        run.messages = ChatMessage.closingInterruptedTurns(messages.map { $0.asChatMessage() })
         return run
     }
 }

@@ -356,7 +356,7 @@ struct ChatView: View {
         ZStack(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Group {
-                    if chatRows.isEmpty && session.liveThinking.isEmpty {
+                    if !TranscriptRows.containsVisible(session.chatMessages) && session.liveThinking.isEmpty {
                         emptyState
                     } else {
                         transcript
@@ -452,16 +452,20 @@ struct ChatView: View {
             ScrollView {
                 // Not LazyVStack: its estimated content size for the same rows swung between
                 // ~1x and ~5x the real height while scrolling, which resized the scrollbar
-                // knob and fed atBottom garbage. Transcripts are short enough to lay out eagerly.
+                // knob and fed atBottom garbage. Refresh skipping is TranscriptRows' job.
                 VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 24) {
-                        ForEach(chatRows) { row in
-                            rowView(row)
-                                .id(row.id)
-                        }
-                    }
-                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
-                    .padding(16)
+                    // 行树单独比较消息和列宽。本视图订了整个 SessionController，打字、悬停、
+                    // 用量、思考流都会让 body 重跑；不相等才重绘历史行。
+                    TranscriptRows(
+                        messages: session.chatMessages,
+                        columnMaxWidth: columnMaxWidth,
+                        onPreviewImage: { previewImage = $0 },
+                        onOpenSubagent: { session.openSubagent(id: $0) },
+                        onRewindFiles: { rewindFilesTarget = $0 },
+                        onRewindConversation: { rewindConversationTarget = $0 },
+                        onRefreshRecap: { Task { await session.requestGrokRecap() } }
+                    )
+                    .equatable()
                     // Follow target at the true content bottom: anchoring to the last row's
                     // bottom stops 16pt short of the padded edge, so the knob never reached max.
                     // 底部留白在滚动内容里：= dock 实测高 + 呼吸空隙。必须算进 contentSize，
@@ -570,112 +574,6 @@ struct ChatView: View {
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
         guard follow.stick else { return }
         proxy.scrollTo("chat-bottom", anchor: .bottom)
-    }
-
-    /// Hide routine system chrome; keep error/system diagnostics out of the model-facing transcript.
-    private var visibleMessages: [ChatMessage] {
-        session.chatMessages.filter { message in
-            message.role != .system || message.isError || message.isTip || message.isNotice == true
-        }
-    }
-
-    private enum ChatRow: Identifiable {
-        case message(ChatMessage)
-        case agentTurn(id: UUID, messages: [ChatMessage])
-        /// 一份会话摘要。独立一类，不和 Agent 回合合并——正文不同、展开状态也各归各的。
-        case recap(ChatMessage)
-
-        var id: UUID {
-            switch self {
-            case .message(let m): return m.id
-            case .agentTurn(let id, _): return id
-            case .recap(let m): return m.id
-            }
-        }
-    }
-
-    /// Merge consecutive Agent/tool messages into one turn bubble so tools stay in one process.
-    private var chatRows: [ChatRow] {
-        var rows: [ChatRow] = []
-        var turn: [ChatMessage] = []
-
-        func flushTurn() {
-            // The turn's id must stay put while messages are appended to it; using the last
-            // message re-identified the row on every append and rebuilt the whole bubble.
-            guard let first = turn.first else { return }
-            rows.append(.agentTurn(id: first.id, messages: turn))
-            turn = []
-        }
-
-        for message in visibleMessages {
-            if message.isRecap == true {
-                flushTurn()
-                rows.append(.recap(message))
-                continue
-            }
-            // A subagent card belongs to the turn that spawned it: splitting there would
-            // repeat the "Agent" header around every card.
-            //
-            // Tip/notice 只吸收进「还在跑」的回合（如 claude-code 的 unrecognized_model）：
-            // 拆开会把一轮切成两个都带「已处理」的气泡。跑完之后的状态胶囊（推送结果等）
-            // 仍然是独立行。
-            if message.isTip || message.isNotice == true {
-                if turn.contains(where: { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }) {
-                    turn.append(message)
-                } else {
-                    flushTurn()
-                    rows.append(.message(message))
-                }
-                continue
-            }
-            if message.role == .assistant || message.role == .tool || message.subagent != nil {
-                turn.append(message)
-            } else {
-                flushTurn()
-                rows.append(.message(message))
-            }
-        }
-        flushTurn()
-        return rows
-    }
-
-    @ViewBuilder
-    private func rowView(_ row: ChatRow) -> some View {
-        switch row {
-        case .message(let message):
-            MessageBubble(
-                message: message,
-                onPreviewImage: { previewImage = $0 },
-                // uuid 本身就只在本应用对 claude 发出的用户消息上才有，所以它是唯一的判据。
-                onRewindFiles: message.claudeUserMessageID != nil
-                    ? { rewindFilesTarget = message.id }
-                    : nil,
-                // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
-                onRewindConversation: message.claudeRewindAnchor != nil
-                    ? { rewindConversationTarget = message.id }
-                    : nil
-            )
-        case .agentTurn(_, let messages):
-            AgentTurnBubble(
-                messages: messages,
-                onPreviewImage: { previewImage = $0 },
-                onOpenSubagent: { session.openSubagent(id: $0) }
-            )
-        case .recap(let message):
-            RecapPanel(
-                recap: message.text,
-                updatedAt: message.recapUpdatedAt,
-                // 最新那一份展开，被它顶下来的默认收缩。右侧刷新按钮只属于最新的一份。
-                isLatest: message.id == latestRecapRowID,
-                onRefresh: { Task { await session.requestGrokRecap() } }
-            )
-        }
-    }
-
-    /// 时间线上最后一条摘要。`session.recap` 的快照可能来自老 `tree.json`、并不在消息里，
-    /// 所以判据取消息本身，而不是「和 `session.recap` 的正文相等」。
-    private var latestRecapRowID: UUID? {
-        session.chatMessages.last(where: { $0.isRecap == true })?.id
     }
 
     private var canSend: Bool {
@@ -1029,6 +927,147 @@ struct ChatView: View {
     }
 }
 
+/// 时间线上的行。只在消息内容或列宽变化时重绘，把打字、悬停、用量、思考流挡在外面。
+/// 闭包不参与相等判断：它们每次都是新的，但捕获的是同一个 session 和 State。
+private struct TranscriptRows: View, Equatable {
+    let messages: [ChatMessage]
+    let columnMaxWidth: CGFloat
+    let onPreviewImage: (AttachedImage) -> Void
+    let onOpenSubagent: (UUID) -> Void
+    let onRewindFiles: (UUID) -> Void
+    let onRewindConversation: (UUID) -> Void
+    let onRefreshRecap: () -> Void
+
+    nonisolated static func == (lhs: TranscriptRows, rhs: TranscriptRows) -> Bool {
+        lhs.columnMaxWidth == rhs.columnMaxWidth && lhs.messages == rhs.messages
+    }
+
+    static func containsVisible(_ messages: [ChatMessage]) -> Bool {
+        messages.contains { message in
+            message.role != .system || message.isError || message.isTip || message.isNotice == true
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            ForEach(chatRows) { row in
+                rowView(row)
+                    .id(row.id)
+            }
+        }
+        .frame(maxWidth: columnMaxWidth, alignment: .leading)
+        .padding(16)
+    }
+
+    private var visibleMessages: [ChatMessage] {
+        messages.filter { message in
+            message.role != .system || message.isError || message.isTip || message.isNotice == true
+        }
+    }
+
+    private enum ChatRow: Identifiable {
+        case message(ChatMessage)
+        case agentTurn(id: UUID, messages: [ChatMessage])
+        /// 一份会话摘要。独立一类，不和 Agent 回合合并——正文不同、展开状态也各归各的。
+        case recap(ChatMessage)
+
+        var id: UUID {
+            switch self {
+            case .message(let m): return m.id
+            case .agentTurn(let id, _): return id
+            case .recap(let m): return m.id
+            }
+        }
+    }
+
+    /// Merge consecutive Agent/tool messages into one turn bubble so tools stay in one process.
+    private var chatRows: [ChatRow] {
+        var rows: [ChatRow] = []
+        var turn: [ChatMessage] = []
+
+        func flushTurn() {
+            // The turn's id must stay put while messages are appended to it; using the last
+            // message re-identified the row on every append and rebuilt the whole bubble.
+            guard let first = turn.first else { return }
+            rows.append(.agentTurn(id: first.id, messages: turn))
+            turn = []
+        }
+
+        for message in visibleMessages {
+            if message.isRecap == true {
+                flushTurn()
+                rows.append(.recap(message))
+                continue
+            }
+            // A subagent card belongs to the turn that spawned it: splitting there would
+            // repeat the "Agent" header around every card.
+            //
+            // Tip/notice 只吸收进「还在跑」的回合（如 claude-code 的 unrecognized_model）：
+            // 拆开会把一轮切成两个都带「已处理」的气泡。跑完之后的状态胶囊（推送结果等）
+            // 仍然是独立行。
+            if message.isTip || message.isNotice == true {
+                if turn.contains(where: { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }) {
+                    turn.append(message)
+                } else {
+                    flushTurn()
+                    rows.append(.message(message))
+                }
+                continue
+            }
+            if message.role == .assistant || message.role == .tool || message.subagent != nil {
+                turn.append(message)
+            } else {
+                flushTurn()
+                rows.append(.message(message))
+            }
+        }
+        flushTurn()
+        return rows
+    }
+
+    /// 时间线上最后一条摘要。`session.recap` 的快照可能来自老 `tree.json`、并不在消息里，
+    /// 所以判据取消息本身，而不是「和 `session.recap` 的正文相等」。
+    private var latestRecapID: UUID? {
+        messages.last(where: { $0.isRecap == true })?.id
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: ChatRow) -> some View {
+        switch row {
+        case .message(let message):
+            MessageBubble(
+                message: message,
+                onPreviewImage: onPreviewImage,
+                // uuid 本身就只在本应用对 claude 发出的用户消息上才有，所以它是唯一的判据。
+                onRewindFiles: message.claudeUserMessageID != nil
+                    ? { onRewindFiles(message.id) }
+                    : nil,
+                // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
+                onRewindConversation: message.claudeRewindAnchor != nil
+                    ? { onRewindConversation(message.id) }
+                    : nil
+            )
+            .equatable()
+        case .agentTurn(_, let messages):
+            AgentTurnBubble(
+                messages: messages,
+                onPreviewImage: onPreviewImage,
+                onOpenSubagent: onOpenSubagent
+            )
+            .equatable()
+        case .recap(let message):
+            RecapPanel(
+                recap: message.text,
+                updatedAt: message.recapUpdatedAt,
+                // 最新那一份展开，被它顶下来的默认收缩。右侧刷新按钮只属于最新的一份。
+                isLatest: message.id == latestRecapID,
+                onRefresh: onRefreshRecap
+            )
+            .equatable()
+        }
+    }
+}
+
 /// 打开对话后「正在连接 / 读取配置」的提示：盖住消息区的整块遮罩。它由
 /// `session.isPreparingConversation` 驱动，也是这段时间里唯一的提示。
 ///
@@ -1294,7 +1333,7 @@ struct MessageActionRow: View {
     }
 }
 
-struct MessageBubble: View {
+struct MessageBubble: View, Equatable {
     let message: ChatMessage
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
@@ -1304,6 +1343,11 @@ struct MessageBubble: View {
     var onRewindConversation: (() -> Void)? = nil
     /// 鼠标是否悬停在这条用户消息上。悬停才显示时间与按钮（见 `userFooter`）。
     @State private var isHovered = false
+
+    /// 闭包每次都是新的，不参与比较，否则历史行会跟着整页刷新重绘。
+    nonisolated static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
+        lhs.message == rhs.message
+    }
 
     var body: some View {
         if let card = message.subagent {
@@ -1492,18 +1536,46 @@ private struct SpinningIcon: View {
 }
 
 /// One Agent turn: consecutive assistant/tool messages rendered in order inside a single bubble.
-struct AgentTurnBubble: View {
+struct AgentTurnBubble: View, Equatable {
     let messages: [ChatMessage]
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
 
     /// 折叠区（工具卡、思考、中途正文）展开与否。处理中默认展开——用户要看着它干活；
     /// 一轮结束后自动收起，只把结案陈词留在外面。
-    @State private var isProcessExpanded = true
+    @State private var isProcessExpanded: Bool
+    /// 收起动画期间过程区还挂着，动画结束后卸掉。`ClipReveal` 收成 0 高之后仍按完整高度
+    /// 测量子树，长对话里这些工具和中途正文会一直占着布局。
+    @State private var holdsProcess: Bool
     /// 用户有没有自己动过这个开关。动过之后，回合结束就不再替他收起。
     @State private var didToggleManually = false
     /// 鼠标是否悬停在这一轮上。结案陈词下方的「复制 + 时间」只在这时显形，平时留空占位。
     @State private var isHovered = false
+    /// 收起动画的代数。快速连点时，上一轮动画的结束回调不能把刚展开的内容卸掉。
+    @State private var collapseToken = 0
+
+    /// 闭包不参与比较。流式输出只改当前回合的消息，历史回合据此跳过重绘。
+    nonisolated static func == (lhs: AgentTurnBubble, rhs: AgentTurnBubble) -> Bool {
+        lhs.messages == rhs.messages
+    }
+
+    init(
+        messages: [ChatMessage],
+        onPreviewImage: ((AttachedImage) -> Void)? = nil,
+        onOpenSubagent: ((UUID) -> Void)? = nil
+    ) {
+        self.messages = messages
+        self.onPreviewImage = onPreviewImage
+        self.onOpenSubagent = onOpenSubagent
+        let running = Self.turnIsRunning(messages)
+        _isProcessExpanded = State(initialValue: running)
+        _holdsProcess = State(initialValue: running)
+    }
+
+    /// 有起点、还没有终点：这一轮正在跑，过程区要开着。
+    private static func turnIsRunning(_ messages: [ChatMessage]) -> Bool {
+        messages.contains { $0.turnStartedAt != nil } && !messages.contains { $0.turnFinishedAt != nil }
+    }
 
     /// Identity comes from position, not content. A streaming token rewrites the text on every
     /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
@@ -1633,38 +1705,64 @@ struct AgentTurnBubble: View {
         // 处理中始终画这一行：发送起就该看见「已处理 Ns」，不等首条输出。
         // 跑完仍按「有过程 / 没有结案陈词」决定留不留，纯正文回合不落一个空壳标题。
         if isRunning || !items.isEmpty || !hasConclusion {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
                 ElapsedHeader(
                     start: start,
                     end: end,
                     isExpanded: isProcessExpanded,
-                    onToggle: {
-                        didToggleManually = true
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            isProcessExpanded.toggle()
-                        }
-                    }
+                    onToggle: toggleProcess
                 )
                 .zIndex(1)
 
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(items.indices, id: \.self) { index in
-                        sectionView(items[index])
+                // 间距放进被裁切的内容里：卸掉之后标题行不会再矮 12pt。
+                if holdsProcess {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(items.indices, id: \.self) { index in
+                            sectionView(items[index])
+                        }
                     }
+                    .padding(.top, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipReveal(isExpanded: isProcessExpanded)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .clipReveal(isExpanded: isProcessExpanded)
             }
             // 处理中必须展开：这段就是「正在干什么」。跑完自动收起，除非用户自己动过开关。
             .onChange(of: isRunning) { _, running in
                 guard !running, !didToggleManually else { return }
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    isProcessExpanded = false
-                }
+                collapseProcess()
             }
-            .onAppear {
-                if !isRunning, !didToggleManually { isProcessExpanded = false }
+        }
+    }
+
+    private func toggleProcess() {
+        didToggleManually = true
+        if isProcessExpanded {
+            collapseProcess()
+        } else {
+            expandProcess()
+        }
+    }
+
+    private func collapseProcess() {
+        collapseToken += 1
+        let token = collapseToken
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isProcessExpanded = false
+        } completion: {
+            guard token == collapseToken, !isProcessExpanded else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                holdsProcess = false
             }
+        }
+    }
+
+    private func expandProcess() {
+        collapseToken += 1
+        holdsProcess = true
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isProcessExpanded = true
         }
     }
 

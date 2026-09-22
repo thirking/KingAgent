@@ -7,12 +7,17 @@ import SwiftUI
 ///
 /// 只有 grok 会发摘要（`ConversationItem.recap` 那一侧的快照仍是判断「是否需要重新生成」
 /// 和「正在生成」的依据）。
-struct RecapPanel: View {
+struct RecapPanel: View, Equatable {
     let recap: String
     let updatedAt: Date?
     /// 只有最新那一份展开；历史摘要点开才看。
     let isLatest: Bool
     let onRefresh: () -> Void
+
+    /// 刷新闭包不参与比较：它每次新建，但调用的是同一个 session。
+    nonisolated static func == (lhs: RecapPanel, rhs: RecapPanel) -> Bool {
+        lhs.recap == rhs.recap && lhs.updatedAt == rhs.updatedAt && lhs.isLatest == rhs.isLatest
+    }
 
     @State private var isExpanded: Bool
     /// 展开过一次后保持挂载，折叠时才是对真实内容做高度裁剪（同 `ToolListRow`）。
