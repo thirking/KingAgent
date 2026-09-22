@@ -274,21 +274,6 @@ private struct MessageIconHover: ViewModifier {
     }
 }
 
-/// 正文底部的淡出层：从透明过渡到窗口底色，压在滚动区下缘，让最后一行溶进输入框上方的
-/// 状态区。渐变必须贴在滚动容器**内缘**——滚动区是状态行的兄弟节点，正文在滚动区底边被直接
-/// 裁断，只在滚动区外面垫空白改不了这条硬边。
-struct ChatBottomFade: View {
-    var body: some View {
-        LinearGradient(
-            colors: [.clear, Color(nsColor: .windowBackgroundColor)],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .frame(height: ChatView.statusFadeHeight)
-        .allowsHitTesting(false)
-    }
-}
-
 /// Hover feedback for the composer's "+" button: fills with the same tint as the
 /// model and thinking chips on hover. Wrapping the control from outside is
 /// required for Menu, whose label never receives hover on its own; the size and
@@ -325,13 +310,14 @@ struct ChatView: View {
     /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
     /// invalidate the view, and the onChange closures read it at call time.
     @State private var follow = ChatScrollFollow()
+    /// 底部浮动输入区（状态行 + 提问面板 + 输入框）的实测高度。首帧量到之前先按最小
+    /// 输入框估一个，免得底部留白闪成 0、最后一条消息垫在输入框下面。
+    @State private var floatingDockHeight: CGFloat = 140
     /// 提问面板盖在消息区上的高度上限。滚动区底部要留同样的空，最新消息才不会垫在面板下面。
     private static let askPanelMaxHeight: CGFloat = 360
     private static let askPanelBottomPadding: CGFloat = 8
-    /// 正文底部溶进输入框上方状态区的淡出带高度。
-    static let statusFadeHeight: CGFloat = 28
-    /// 时间线内容末尾留白：滚到底时最后一条消息不会贴着输入框。
-    static let transcriptBottomInset: CGFloat = 96
+    /// 滚到底时最后一条消息与输入框顶边之间的呼吸空隙。留白总高 = dock 实测高 + 这个值。
+    private static let transcriptBottomGap: CGFloat = 28
 
     private var slashCatalog: [SlashCommand] {
         SlashCommands.resolved(remoteNames: session.remoteSlashCommandNames)
@@ -367,7 +353,7 @@ struct ChatView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Group {
                     if chatRows.isEmpty && session.liveThinking.isEmpty {
@@ -376,34 +362,8 @@ struct ChatView: View {
                         transcript
                     }
                 }
-                // 正文滚到输入框前被滚动区底边硬裁，这里在滚动区下缘铺一层「透明 → 窗口底色」，
-                // 让内容溶进状态行。空态没有内容可裁，不需要。
-                .overlay(alignment: .bottom) {
-                    if !(chatRows.isEmpty && session.liveThinking.isEmpty) {
-                        ChatBottomFade()
-                    }
-                }
-                // 提问面板盖在消息区底部。它的理想高度是问题全文加全部选项，塞进主 VStack
-                // 会把窗口撑出屏幕，输入框跟着被顶没。overlay 不参与父视图的理想尺寸。
-                .overlay(alignment: .bottom) {
-                    if let ask = session.pendingAsk {
-                        AskQuestionPanel(
-                            ask: ask,
-                            onAnswer: { session.answerAsk($0) },
-                            onSkip: { session.skipAsk() }
-                        )
-                        .frame(maxWidth: columnMaxWidth)
-                        .frame(maxHeight: Self.askPanelMaxHeight)
-                        .padding(.horizontal, 16)
-                        .padding(.trailing, scrollerInset)
-                        .padding(.bottom, Self.askPanelBottomPadding)
-                        // overlay 不能撑满宽，否则会挡住底下消息的点击；只把面板挪到剩余轨道中心。
-                        .offset(x: -trailingReserve / 2)
-                    }
-                }
-
-                // 连接与配置读齐之前盖住消息区。提问面板也在这层底下——等待期间根本没有
-                // 会话能接收回答，上面那个 overlay 不该在这时露出可点的选项。
+                // 连接与配置读齐之前盖住消息区。提问面板/输入框不在这层——它们浮在遮罩上，
+                // 等待期间只是不能发送，仍看得见。
                 if session.isPreparingConversation {
                     PreparingConversationOverlay()
                         .transition(.opacity)
@@ -411,37 +371,18 @@ struct ChatView: View {
             }
             .animation(.easeInOut(duration: 0.15), value: session.isPreparingConversation)
 
-            // 准备期间消息区整个被 PreparingConversationOverlay 盖住，输入框上方不再重复一行
-            // 同样的文案；等待优先于「Agent 运行中」——切回一段正在跑后台回合的对话时，连接和
-            // 持久会话都还没恢复，这时候报「正在跑」是假的。
-            if session.isAgentBusy {
-                // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：
-                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，
-                // 用户才一眼知道还在跑。
-                AgentRunningView(thinking: session.liveThinking)
-                    .padding(.bottom, 8)
-                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.trailing, scrollerInset)
-                    .reservedChatColumn(trailing: trailingReserve)
-            } else if session.recapIsPending {
-                // 摘要是主动要来的，正文回来前没有任何东西长在时间线上；不给个提示，用户
-                // 点了刷新会以为按钮坏了。摘要只在 grok 对话出现，所以这里不需要再判 Agent。
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("正在生成摘要…")
-                        .font(.callout)
+            // 整块浮在 chat 上：状态行 + 提问面板 + 输入框。时间线底部留白按实测高度补齐，
+            // 滚到底时最后一条才能完整停在 dock 顶边上方，不被输入框盖住。
+            // onGeometryChange 首帧可能报 0，不能拿它覆盖初值——留白会被算成只剩呼吸空隙，
+            // 最后一条消息就会钻到 dock 底下，看起来像超出了滚动条能滚到的范围。
+            floatingDock
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    if height > 1 {
+                        floatingDockHeight = height
+                    }
                 }
-                .foregroundStyle(.tertiary)
-                .padding(.bottom, 8)
-                .frame(maxWidth: columnMaxWidth, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.trailing, scrollerInset)
-                .reservedChatColumn(trailing: trailingReserve)
-            }
-
-            composer
         }
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
@@ -523,11 +464,11 @@ struct ChatView: View {
                     .padding(16)
                     // Follow target at the true content bottom: anchoring to the last row's
                     // bottom stops 16pt short of the padded edge, so the knob never reached max.
-                    // 底部留白让最后一条消息滚离输入框，别贴着底边；提问面板盖在可视区底部时
-                    // 再多留一块，滚到底才能把最新消息送到面板上方。
+                    // 底部留白在滚动内容里：= dock 实测高 + 呼吸空隙。必须算进 contentSize，
+                    // 滚动条量程才够把最后一条完整送到输入框上方。dock 是 overlay 不占布局，
+                    // 这块留白就是它在时间线下的影子。
                     Color.clear
-                        .frame(height: Self.transcriptBottomInset
-                               + (session.pendingAsk == nil ? 0 : Self.askPanelMaxHeight + Self.askPanelBottomPadding))
+                        .frame(height: max(floatingDockHeight, 140) + Self.transcriptBottomGap)
                         .id("chat-bottom")
                 }
                 .reservedChatColumn(trailing: trailingReserve)
@@ -583,6 +524,12 @@ struct ChatView: View {
             .onChange(of: session.recapIsPending) { _, _ in
                 scrollToLatest(proxy)
             }
+            // dock 长高（附件、多行、斜杠菜单、提问面板、状态行）会把内容总高顶上去，
+            // offset 不变就不再贴底。stick 为真时补一次跟随，否则最后一条会被新长出来的
+            // dock 压住一截。
+            .onChange(of: floatingDockHeight) { _, _ in
+                scrollToLatest(proxy)
+            }
         }
     }
 
@@ -602,6 +549,9 @@ struct ChatView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
+        // 空态问候语原本居中在整块消息区；输入框浮上来后要把中心再抬高 dock 的高度，
+        // 免得文案卡在输入框后面。padding 必须在 frame 内侧：放外面会把整块撑出父容器。
+        .padding(.bottom, max(floatingDockHeight, 140))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.trailing, trailingReserve)
     }
@@ -731,6 +681,62 @@ struct ChatView: View {
             : 0
     }
 
+    /// 浮在聊天底部的输入区：提问面板 + 状态行 + 输入框。整块 overlay 盖在时间线上、不占主布局
+    /// 高度（内容可以从底下滚过）；时间线底部留白按实测高度补齐，滚到底最后一条才完整可见。
+    private var floatingDock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 提问面板的 ideal height 是问题全文加全部选项，塞进主 VStack 会把窗口撑出屏幕。
+            // 跟输入框一起浮着即可：overlay 不参与父视图的理想尺寸。
+            if let ask = session.pendingAsk {
+                AskQuestionPanel(
+                    ask: ask,
+                    onAnswer: { session.answerAsk($0) },
+                    onSkip: { session.skipAsk() }
+                )
+                .frame(maxWidth: columnMaxWidth)
+                .frame(maxHeight: Self.askPanelMaxHeight)
+                .padding(.horizontal, 16)
+                .padding(.trailing, scrollerInset)
+                .padding(.bottom, Self.askPanelBottomPadding)
+                .reservedChatColumn(trailing: trailingReserve)
+            }
+
+            // 准备期间消息区整个被 PreparingConversationOverlay 盖住，输入框上方不再重复一行
+            // 同样的文案；等待优先于「Agent 运行中」——切回一段正在跑后台回合的对话时，连接和
+            // 持久会话都还没恢复，这时候报「正在跑」是假的。
+            if session.isAgentBusy {
+                // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：
+                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，
+                // 用户才一眼知道还在跑。
+                AgentRunningView(thinking: session.liveThinking)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: columnMaxWidth, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.trailing, scrollerInset)
+                    .reservedChatColumn(trailing: trailingReserve)
+            } else if session.recapIsPending {
+                // 摘要是主动要来的，正文回来前没有任何东西长在时间线上；不给个提示，用户
+                // 点了刷新会以为按钮坏了。摘要只在 grok 对话出现，所以这里不需要再判 Agent。
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在生成摘要…")
+                        .font(.callout)
+                }
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, 8)
+                .frame(maxWidth: columnMaxWidth, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.trailing, scrollerInset)
+                .reservedChatColumn(trailing: trailingReserve)
+            }
+
+            composer
+        }
+        // 不整行垫白：全宽不透明底会盖到右侧滚动条。遮罩只留在输入框列（见 composer 背景）。
+        .frame(maxWidth: .infinity, alignment: .bottom)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showSlashMenu {
@@ -831,6 +837,16 @@ struct ChatView: View {
         }
         // 与消息列同宽：正文列被 ScrollView 居中，这里也必须居中，否则两者左右错开。
         .frame(maxWidth: columnMaxWidth, alignment: .leading)
+        // 遮罩只铺输入框这一列：透明 → 窗口底色。全宽白底会盖住滚动条；这里让正文
+        // 在卡片上方溶进背景，列外（含滚动条轨道）仍露出时间线。
+        .background {
+            LinearGradient(
+                colors: [.clear, Color(nsColor: .windowBackgroundColor)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        }
         .padding(.horizontal, 16)
         .padding(.trailing, scrollerInset)
         .reservedChatColumn(trailing: trailingReserve)
