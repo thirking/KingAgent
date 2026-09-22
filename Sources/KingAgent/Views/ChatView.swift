@@ -615,6 +615,19 @@ struct ChatView: View {
             }
             // A subagent card belongs to the turn that spawned it: splitting there would
             // repeat the "Agent" header around every card.
+            //
+            // Tip/notice 只吸收进「还在跑」的回合（如 claude-code 的 unrecognized_model）：
+            // 拆开会把一轮切成两个都带「已处理」的气泡。跑完之后的状态胶囊（推送结果等）
+            // 仍然是独立行。
+            if message.isTip || message.isNotice == true {
+                if turn.contains(where: { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }) {
+                    turn.append(message)
+                } else {
+                    flushTurn()
+                    rows.append(.message(message))
+                }
+                continue
+            }
             if message.role == .assistant || message.role == .tool || message.subagent != nil {
                 turn.append(message)
             } else {
@@ -1500,6 +1513,7 @@ struct AgentTurnBubble: View {
         case tools([ToolCallRecord])
         case images([AttachedImage], placeholder: Int)
         case subagent(SubagentCard)
+        case tip(ChatMessage)
     }
 
     /// Merge tools across messages; past thinking is ignored so batches stay together.
@@ -1515,6 +1529,11 @@ struct AgentTurnBubble: View {
         }
 
         for message in messages {
+            if message.isTip || message.isNotice == true {
+                flushTools()
+                out.append(.tip(message))
+                continue
+            }
             if let card = message.subagent {
                 flushTools()
                 out.append(.subagent(card))
@@ -1611,8 +1630,9 @@ struct AgentTurnBubble: View {
         end: Date?
     ) -> some View {
         let isRunning = end == nil
-        // 没有可折叠的过程（整轮只有一段正文）时不画这一行，免得出现一个空壳标题。
-        if !items.isEmpty || !hasConclusion {
+        // 处理中始终画这一行：发送起就该看见「已处理 Ns」，不等首条输出。
+        // 跑完仍按「有过程 / 没有结案陈词」决定留不留，纯正文回合不落一个空壳标题。
+        if isRunning || !items.isEmpty || !hasConclusion {
             VStack(alignment: .leading, spacing: 12) {
                 ElapsedHeader(
                     start: start,
@@ -1670,6 +1690,8 @@ struct AgentTurnBubble: View {
             ToolBatchCard(tools: tools)
         case .subagent(let card):
             SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
+        case .tip(let message):
+            CenteredTipView(message: message)
         }
     }
 }

@@ -42,6 +42,22 @@ struct RemoteGit {
         _ = try await ssh.run(script, timeout: 180)
     }
 
+    /// 一次性把「写提交信息要用的素材」取回来：改动文件清单 + 前若干文件的 diff。
+    ///
+    /// 这是 `commitProject` 提速的关键——素材由远端 shell 一轮取齐，再交给一次纯补全调用，
+    /// 省掉让 Agent 自己跑 `git status`/`git diff` 的多轮工具往返。
+    ///
+    /// `includeUnstaged` 与提交时的口径一致：真＝相对 HEAD 的全部改动（含未跟踪），
+    /// 假＝已暂存的改动。返回 nil 表示远端不是仓库或没有可读改动。
+    func changesDigest(at path: String, includeUnstaged: Bool) async -> String? {
+        let kind = await ssh.shellKind
+        let script = kind == .powershell
+            ? Self.psDigestScript(path: path, includeUnstaged: includeUnstaged)
+            : Self.unixDigestScript(path: path, includeUnstaged: includeUnstaged)
+        guard let raw = try? await ssh.run(script, timeout: 60) else { return nil }
+        return Self.sanitizeDigest(raw)
+    }
+
     /// 列本地 + 远端分支。每次打开菜单现读，不缓存——分支可能被 Agent 或别的终端改掉。
     func branches(at path: String) async throws -> [RemoteBranch] {
         let kind = await ssh.shellKind
@@ -102,6 +118,26 @@ struct RemoteGit {
 
     private static func unixPushScript(_ path: String) -> String {
         "git -C \(ShellQuoting.quote(path)) push"
+    }
+
+    /// 改动清单 + diff 素材。`--stat` 给整体印象，逐文件 `diff` 限长避免一条巨型改动
+    /// 把素材撑爆（模型的补全请求只需要够判断意图的部分）。
+    ///
+    /// 文件清单取 `--name-status` 而不是 `--porcelain`：语义一眼可读（`M`/`A`/`D`），
+    /// 也不必在 Swift 侧再解析状态位。未跟踪文件在「含未暂存」时才算进来（`ls-files -o`）。
+    private static func unixDigestScript(path: String, includeUnstaged: Bool) -> String {
+        let p = ShellQuoting.quote(path)
+        let diffArgs = includeUnstaged ? "HEAD" : "--cached"
+        return """
+        if ! git -C \(p) rev-parse --is-inside-work-tree >/dev/null 2>&1; then exit 0; fi
+        git -C \(p) diff \(diffArgs) --stat 2>/dev/null | head -n 60
+        printf '\\n'
+        git -C \(p) diff \(diffArgs) --name-status 2>/dev/null | head -n 60
+        \(includeUnstaged ? "git -C \(p) ls-files --others --exclude-standard 2>/dev/null | head -n 60 | sed 's/^/?\\t/'\n        " : "")
+        printf '\\n'
+        git -C \(p) diff \(diffArgs) --no-color -U2 2>/dev/null | head -n 400
+        true
+        """
     }
 
     /// `for-each-ref` 而不是 `git branch -a`：后者在 HEAD 分离时把 `(HEAD detached at …)`
@@ -178,6 +214,27 @@ struct RemoteGit {
         return "git -C \(p) push; if ($LASTEXITCODE -ne 0) { exit 1 }"
     }
 
+    /// `unixDigestScript` 的 PowerShell 版，输出分段与取行上限保持一致。
+    private static func psDigestScript(path: String, includeUnstaged: Bool) -> String {
+        let p = ShellQuoting.psQuote(path)
+        let diffArgs = includeUnstaged ? "HEAD" : "--cached"
+        let others = includeUnstaged
+            ? "git -C $p ls-files --others --exclude-standard 2>$null | Select-Object -First 60 | ForEach-Object { \"?`t$_\" }\n"
+            : ""
+        return """
+        $p = \(p)
+        $ok = $false
+        try { git -C $p rev-parse --is-inside-work-tree *> $null; if ($LASTEXITCODE -eq 0) { $ok = $true } } catch { }
+        if (-not $ok) { exit 0 }
+        git -C $p diff \(diffArgs) --stat 2>$null | Select-Object -First 60
+        Write-Output ''
+        git -C $p diff \(diffArgs) --name-status 2>$null | Select-Object -First 60
+        \(others)Write-Output ''
+        git -C $p diff \(diffArgs) --no-color -U2 2>$null | Select-Object -First 400
+        exit 0
+        """
+    }
+
     private static func psBranchesScript(_ path: String) -> String {
         let p = ShellQuoting.psQuote(path)
         return """
@@ -203,6 +260,18 @@ struct RemoteGit {
     }
 
     // MARK: - 解析
+
+    /// 素材清洗：丢掉空行与 ANSI，整体限长。脚本那边已经限了行数，这里再兜一层字节上限——
+    /// 远端输出偶尔会带上登录 shell 的横幅，限长能让它进不了补全请求。
+    static func sanitizeDigest(_ raw: String) -> String? {
+        let cleaned = ANSI.strip(raw)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(12_000))
+    }
 
     static func parseStatus(_ raw: String, workingDirectory: String) -> RemoteGitState {
         let lines = raw

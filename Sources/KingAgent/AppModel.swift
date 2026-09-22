@@ -623,6 +623,8 @@ final class SessionController: ObservableObject {
             .filter {
                 !$0.text.isEmpty || !$0.thinking.isEmpty || !$0.toolCalls.isEmpty
                     || !$0.images.isEmpty || $0.subagent != nil
+                    // 空回合头只带计时起点，丢掉它重启后「已处理」会失去起点。
+                    || $0.turnStartedAt != nil
             }
             .map { StoredChatMessage(from: $0) }
         let runs = conversationID == activeConversationID
@@ -1126,7 +1128,10 @@ final class SessionController: ObservableObject {
         liveThinking = ""
         let turnStart = Date()
         turnStartedAt = turnStart
-        streamBuffer = ChatMessage(role: .assistant, text: "", turnStartedAt: turnStart)
+        // 处理状态一打开就挂上带起点的空回合：「已处理 Ns」从发送起跳，不等首条输出才进列表。
+        let buf = ChatMessage(role: .assistant, text: "", turnStartedAt: turnStart)
+        streamBuffer = buf
+        chatMessages.append(buf)
 
         let convID = selectedConversationID
         // Apply on the main actor before returning: assistant text is appended in arrival
@@ -1203,6 +1208,9 @@ final class SessionController: ObservableObject {
             appendSystem("发送失败: \(error.localizedDescription)", isError: true)
             isAgentBusy = false
             flushStreamBuffer()
+            // 空回合已经挂在时间线上，不写完成时刻的话「已处理」会一直跑。
+            Self.finishTurn(messages: &chatMessages)
+            turnStartedAt = nil
         }
         saveWorkspaceIfNeeded()
         if let cid = selectedConversationID, let store {
@@ -1534,7 +1542,7 @@ final class SessionController: ObservableObject {
             return
         case .assistantText(let text):
             if snap.streamBuffer == nil {
-                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages))
+                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages), in: snap.chatMessages)
             }
             snap.streamBuffer?.text += text
             if let buf = snap.streamBuffer {
@@ -1546,7 +1554,7 @@ final class SessionController: ObservableObject {
             }
         case .thinking(let think):
             if snap.streamBuffer == nil {
-                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages))
+                snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages), in: snap.chatMessages)
             }
             if !(snap.streamBuffer?.thinking.isEmpty ?? true) { snap.streamBuffer?.thinking += "\n\n" }
             snap.streamBuffer?.thinking += think
@@ -1654,7 +1662,7 @@ final class SessionController: ObservableObject {
                     return
                 }
             }
-            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt) }
+            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt, in: chatMessages) }
             streamBuffer?.text += text
             liveThinking = ""
             if let buf = streamBuffer {
@@ -1665,7 +1673,7 @@ final class SessionController: ObservableObject {
                 }
             }
         case .thinking(let think):
-            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt) }
+            if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt, in: chatMessages) }
             if !(streamBuffer?.thinking.isEmpty ?? true) { streamBuffer?.thinking += "\n\n" }
             streamBuffer?.thinking += think
             liveThinking = streamBuffer?.thinking ?? ""
@@ -1769,13 +1777,13 @@ final class SessionController: ObservableObject {
         Self.publishStreamBuffer(streamBuffer: &streamBuffer, messages: &chatMessages)
     }
 
-    /// 一个携带本轮计时起点的空 Agent 消息。回合中途重建缓冲区时用它，否则「已处理 Ns」
-    /// 会从重建那一刻重新计时，而不是从本轮真正开始的时候。
+    /// 一个空 Agent 消息；回合尚未打点时带上本轮计时起点。
     ///
-    /// 起点取当前缓冲区的起点；缓冲区在回合中可能被替换过（正文落地后开新的一块），
-    /// 那份起点由 `turnStartedAt` 兜底。
-    private static func makeTurnBuffer(_ startedAt: Date?) -> ChatMessage {
-        ChatMessage(role: .assistant, text: "", turnStartedAt: startedAt)
+    /// 起点只挂在回合第一条上：中途 tip/notice 之后重建缓冲区若再打一份，界面会把前后
+    /// 两段当成两个回合，画出两份「已处理」。
+    private static func makeTurnBuffer(_ startedAt: Date?, in messages: [ChatMessage]) -> ChatMessage {
+        let stamp = messages.contains(where: { $0.turnStartedAt != nil }) ? nil : startedAt
+        return ChatMessage(role: .assistant, text: "", turnStartedAt: stamp)
     }
 
     /// 后台对话的回合起点：它没有 workspace 级的 `turnStartedAt`，但一条回合总是紧跟在
@@ -1806,7 +1814,7 @@ final class SessionController: ObservableObject {
         if let last = messages.last, last.role == .assistant {
             messages[messages.count - 1].toolCalls.append(record)
         } else {
-            var msg = makeTurnBuffer(turnStartedAt)
+            var msg = makeTurnBuffer(turnStartedAt, in: messages)
             msg.toolCalls = [record]
             messages.append(msg)
         }
@@ -1925,6 +1933,8 @@ final class SessionController: ObservableObject {
         guard !trimmed.isEmpty else { return }
         ask.answers[current.question] = trimmed
         guard ask.isLastQuestion else {
+            // 必须推进到下一题：否则面板仍停在原题（.id(ask.index) 也不变），看起来像点选项没反应。
+            ask.index += 1
             pendingAsks[0] = ask
             saveWorkspaceIfNeeded()
             return
@@ -2341,13 +2351,13 @@ final class SessionController: ObservableObject {
         return lines.prefix(3).joined(separator: " ")
     }
 
-    /// 提交（可选一并推送）远端项目目录。提交信息留空时让 Agent 读一遍改动来写。
+    /// 提交（可选一并推送）远端项目目录。提交信息留空时自动生成一条。
     func commitProject(message: String, includeUnstaged: Bool, alsoPush: Bool) async {
         guard let target = await beginGitAction() else { return }
         var commitMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if commitMessage.isEmpty {
-            gitActionStatus = "正在让 Agent 总结改动…"
+            gitActionStatus = "正在总结改动…"
             let generated = await generateCommitMessage(includeUnstaged: includeUnstaged, path: target.path)
             gitActionStatus = nil
             // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
@@ -2378,117 +2388,76 @@ final class SessionController: ObservableObject {
         await endGitAction()
     }
 
-    /// 让当前会话所用的 Agent 自己读工作区，写一条提交信息。失败返回 nil。
+    /// 让模型写一条提交信息。
     ///
-    /// 用会话的 bridge 是安全的：`oneShotText` 不写事件管道和用量基线，所以不会打断正在
-    /// 进行的流式回合，也不会把这次总结记进对话上下文。
+    /// 素材（改动清单 + diff）由 `RemoteGit.changesDigest` 在远端一轮取齐，模型只做一次
+    /// 非流式补全出一行标题——没有工具调用、没有 Agent 回合，这是它比「让 Agent 自己读仓库」
+    /// 快的原因。生成用当前渠道的模型，与哪个 Agent 在跑无关。失败返回 nil。
     private func generateCommitMessage(includeUnstaged: Bool, path: String) async -> String? {
-        guard let bridge else { return nil }
-        if agentKind == .grok {
-            // 中间可能没发过消息，这里也要刷新，改完代理立即生效。
-            await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
-        }
-        do {
-            let raw = try await bridge.oneShotText(
-                prompt: Self.commitMessagePrompt(includeUnstaged: includeUnstaged),
-                workdir: path
-            )
-            return Self.sanitizeCommitMessage(raw)
-        } catch {
+        guard let ssh, let endpoint = commitMessageEndpoint() else { return nil }
+        let git = RemoteGit(ssh: ssh)
+        guard let digest = await git.changesDigest(at: path, includeUnstaged: includeUnstaged) else {
             return nil
         }
+        let kind = await ssh.shellKind
+        let generator = CommitMessageGenerator(ssh: ssh)
+        return await generator.generate(digest: digest, endpoint: endpoint, kind: kind)
     }
 
-    private static func commitMessagePrompt(includeUnstaged: Bool) -> String {
-        let scope = includeUnstaged
-            ? "当前工作区相对 HEAD 的全部改动，包括还没被跟踪的新文件（用 git status 看得到）"
-            : "已经暂存的改动（用 git diff --cached 看）"
-        return """
-        请查看这个仓库的\(scope)，然后为它写一条 git 提交信息。
-
-        先运行 git status 和相关 git diff 命令把改动读清楚，再运行 git log --oneline -20 \
-        看本仓库既有的提交风格，并与之保持一致。
-
-        只输出提交信息本身：
-        - 不要任何前言、解释或总结说明，不要用引号、也不要包在 markdown 代码块里。
-        - 首行是一句不超过 50 字的摘要，要说明改动的意图和原因，不要只是罗列改了哪些文件。
-        - 改动较多时，空一行再补 2-4 条以「- 」开头的要点，分别说明各部分改了什么。
-        """
-    }
-
-    /// 模型偶尔不理会「不要包代码块」。把外壳剥掉，剥完为空就当生成失败。
-    private static func sanitizeCommitMessage(_ raw: String) -> String? {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("```") {
-            let withoutLead = text.components(separatedBy: "\n").dropFirst().joined(separator: "\n")
-            text = withoutLead
-            if let closing = text.range(of: "```", options: .backwards) {
-                text = String(text[text.startIndex..<closing.lowerBound])
-            }
-        }
-        text = Self.dropSummaryLine(in: text)
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for pair in [("\"", "\""), ("“", "”"), ("「", "」")] where text.count > 2 {
-            if text.hasPrefix(pair.0), text.hasSuffix(pair.1) {
-                text = String(text.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                break
-            }
-        }
-        if let stripped = Self.dropTrailingMetaLine(in: text) {
-            text = stripped
-        }
-        guard !text.isEmpty else { return nil }
-        return String(text.prefix(2000))
-    }
-
-    /// `assistantText(fromOneShotOutput:)` 取的是最后一条 `assistant` 事件，而带工具调用
-    /// 的回合里模型会把「接下来要读什么」也当成一条独立回答——只取最后一段并不能把过程
-    /// 独白丢掉，所以真正生效的清理是这些：先在正文里认出最后一条提交信息。
+    /// 当前渠道里可用来发补全请求的接入参数。没有可用渠道时返回 nil（调用方回退手动填写）。
     ///
-    /// 认不出来原样返回：一次性调用确实没有独白时，这里什么都不该动。
-    private static func dropSummaryLine(in text: String) -> String {
-        let lines = text.components(separatedBy: "\n")
-        guard let start = lines.lastIndex(where: Self.looksLikeSummaryLine) else { return text }
-        // 摘要行独占一行时它就是整条信息（模型没写要点），此时原样返回：`fix: stray dedup`
-        // 这种正文本身以英文动词开头的写法，在这里截一把会把正文当成独白扔掉。
-        if start == 0, lines.count == 1 { return text }
-        let tail = lines[start...].drop { $0.trimmingCharacters(in: .whitespaces).isEmpty }
-        return tail.joined(separator: "\n")
-    }
-
-    /// Commit 尾部被混入的独白不剥：要区分「多写的解释」和「多写的要点」靠的是关键词，
-    /// 而要点里出现「现在」这类词的句子是正常的——误剥比留着更糟。只处理那些一眼可辨的
-    /// 收尾语（「希望这…」「如果你想…」），它们永远不会是提交信息的一部分。
-    private static func dropTrailingMetaLine(in text: String) -> String? {
-        guard let last = text.components(separatedBy: "\n").last else { return nil }
-        let line = last.trimmingCharacters(in: .whitespacesAndNewlines)
-        let markers = ["希望这", "希望能", "如果你", "如果需", "需要我", "要不要我", "让我知道", "随时告诉"]
-        guard markers.contains(where: { line.hasPrefix($0) }) else { return nil }
-        var lines = text.components(separatedBy: "\n")
-        lines.removeLast()
-        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-            lines.removeLast()
+    /// 与 Agent CLI 的渠道选择保持一致：claude 用会话模型菜单解析到的真实模型，grok/codex
+    /// 用各自渠道的主模型；都拿不到就跑兜底。
+    private func commitMessageEndpoint() -> CommitMessageGenerator.Endpoint? {
+        guard let modelSettings else { return nil }
+        let channel: ModelChannel?
+        let modelID: String
+        switch agentKind {
+        case .claude:
+            channel = modelSettings.channel(id: modelSettings.agents.claude.channelID)
+            let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
+            modelID = modelSettings.claudeEffectiveModel(current: key)?.modelID
+                ?? channel?.models.first(where: { !$0.modelID.isEmpty })?.modelID
+                ?? ""
+        case .grok:
+            channel = modelSettings.channel(id: modelSettings.agents.grok.channelID)
+            modelID = modelSettings.grokEffectiveModel()?.modelID ?? ""
+        case .codex:
+            channel = modelSettings.channel(id: modelSettings.agents.codex.channelID)
+            modelID = channel.flatMap { ch in
+                ch.model(id: modelSettings.agents.codex.defaultModelID)?.modelID
+                    ?? ch.models.first(where: { !$0.modelID.isEmpty })?.modelID
+            } ?? ""
         }
-        return lines.joined(separator: "\n")
-    }
+        guard let channel, !modelID.isEmpty else { return nil }
 
-    /// 一行正文是否是提交信息首行：`type:` 或 `type(scope):`
-    ///
-    /// 尾随 `：` 是中文输入法的全角冒号；工具调用参数串里带出来的 `"title": "..."` 行也是
-    /// 这个形状，所以又要求 type 必须是已知前缀、且整行不以逗号收尾。
-    private static func looksLikeSummaryLine(_ line: String) -> Bool {
-        let prefixes = ["feat", "fix", "refactor", "docs", "test", "chore",
-                        "perf", "ci", "style", "build", "revert"]
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard let match = trimmed.firstMatch(
-            of: /^([A-Za-z]+)(?:\([^)]*\))?[:：]\s*\S/
-        ) else { return false }
-        let type = String(match.output.1)
-        guard type == type.lowercased(), !type.isEmpty else { return false }
-        // `"title: xxx",`: 工具参数串的行，不是提交信息。
-        if trimmed.hasSuffix(",") { return false }
-        return prefixes.contains(type)
+        // Codex 只认 OpenAI 两种协议，Claude 只认 Anthropic；协议不可用时不再硬凑。
+        let format: ChannelAPIFormat
+        switch agentKind {
+        case .claude where channel.apiFormat.usableByClaude:
+            format = .anthropicMessages
+        case .codex where channel.apiFormat.codexWireAPI != nil:
+            format = channel.apiFormat
+        case .grok:
+            format = channel.apiFormat
+        default:
+            return nil
+        }
+        let base = format == .anthropicMessages
+            ? ChannelEndpoint.claudeBaseURL(channel.baseURL)
+            : ChannelEndpoint.openAIBaseURL(channel.baseURL)
+        let key = channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, !key.isEmpty else { return nil }
+
+        // 代理只对 grok 声明过（官方端点或渠道自带）；claude/codex 端点在多数网络可直连。
+        let proxy = agentKind == .grok ? modelSettings.grokEffectiveProxyURL : channel.proxyURL
+        return CommitMessageGenerator.Endpoint(
+            baseURL: base,
+            apiKey: key,
+            modelID: modelID,
+            apiFormat: format,
+            proxyURL: proxy
+        )
     }
 
     func pushProject() async {
