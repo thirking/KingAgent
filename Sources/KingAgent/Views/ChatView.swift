@@ -576,10 +576,25 @@ struct ChatView: View {
         proxy.scrollTo("chat-bottom", anchor: .bottom)
     }
 
+    /// 这一轮还没写上结束时刻。忙标志和回合计时必须一起看：只清了 `isAgentBusy`、
+    /// `.done` 还没落到消息上时，发送按钮会先灰掉，上面的「已处理」却还在转。
+    private var turnStillOpen: Bool {
+        guard let index = session.chatMessages.lastIndex(where: { $0.turnStartedAt != nil }) else { return false }
+        let message = session.chatMessages[index]
+        guard message.turnFinishedAt == nil else { return false }
+        // 这轮后面已经有用户消息，说明它是更早的历史，当时没写上结束时刻。
+        // 不能因此把发送按钮永远锁成停止。
+        return !session.chatMessages[index...].dropFirst().contains { $0.role == .user }
+    }
+
+    private var agentRunning: Bool {
+        session.isAgentBusy || turnStillOpen
+    }
+
     private var canSend: Bool {
         let hasText = !session.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return (hasText || !session.composerImages.isEmpty)
-            && !session.isAgentBusy
+            && !agentRunning
             && !session.isPreparingConversation
             && session.status == .connected
     }
@@ -615,9 +630,9 @@ struct ChatView: View {
             // 准备期间消息区整个被 PreparingConversationOverlay 盖住，输入框上方不再重复一行
             // 同样的文案；等待优先于「Agent 运行中」——切回一段正在跑后台回合的对话时，连接和
             // 持久会话都还没恢复，这时候报「正在跑」是假的。
-            if session.isAgentBusy {
-                // 钉在输入框上方，不随消息滚动。判据取 isAgentBusy 而不是思考流是否非空：
-                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按 busy 常驻，
+            if agentRunning {
+                // 钉在输入框上方，不随消息滚动。判据取「这一轮还没结束」而不是思考流是否非空：
+                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按回合常驻，
                 // 用户才一眼知道还在跑。
                 AgentRunningView(thinking: session.liveThinking)
                     .padding(.bottom, 8)
@@ -912,7 +927,7 @@ struct ChatView: View {
 
     private var sendButton: some View {
         Group {
-            if session.isAgentBusy {
+            if agentRunning {
                 Button {
                     Task { await session.stopAgent() }
                 } label: {

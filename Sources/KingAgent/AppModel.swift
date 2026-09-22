@@ -1198,12 +1198,10 @@ final class SessionController: ObservableObject {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
                         try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                        isAgentBusy = false
                     }
                 } else {
                     appendSystem("流式会话不可用，使用单次调用", isError: true)
                     try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                    isAgentBusy = false
                 }
             case .grok:
                 // 代理、思考档位、渠道模型都在进程启动时定下来。改了之后旧进程还拿着旧值，必须重拉。
@@ -1228,16 +1226,13 @@ final class SessionController: ObservableObject {
                         appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
                         bridgeIsStarted = false
                         try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                        isAgentBusy = false
                     }
                 } else {
                     appendSystem("流式会话不可用，使用单次调用", isError: true)
                     try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                    isAgentBusy = false
                 }
             case .codex:
                 try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                isAgentBusy = false
             }
         } catch {
             appendSystem("发送失败: \(error.localizedDescription)", isError: true)
