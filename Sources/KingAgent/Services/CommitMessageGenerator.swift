@@ -32,22 +32,22 @@ struct CommitMessageGenerator {
 
     /// 提示词照搬「只要一行标题」的思路：约束越硬，模型越不会写前言或解释。
     private static let systemPrompt = """
-    You are a git commit message generator. You output ONLY a commit message subject line. Nothing else.
+    你是一个 git 提交信息生成器。你只输出一条提交信息的标题行，不要输出任何其他内容。
 
-    Rules:
-    - A single line, no more than 72 characters, no explanations, no trailing period.
-    - Use conventional commit style when the change type is clear (feat:/fix:/docs:/chore:/refactor:), otherwise a plain imperative summary.
-    - Summarize WHAT changed at the highest meaningful level, not file-by-file.
-    - Keep exact: technical terms, filenames, identifiers.
-    - Use the dominant language of the code comments/paths if obvious, otherwise English.
-    - NEVER complain about the input. Always output something meaningful.
+    规则：
+    - 只输出一行，不超过 72 个字符，不要解释，结尾不要句号。
+    - 改动类型明确时用 conventional commit 风格（feat:/fix:/docs:/chore:/refactor:），否则用一句祈使句概括。
+    - 在最有意义的层面概括「改了什么」，不要逐个文件罗列。
+    - 技术术语、文件名、标识符保持原样，不要翻译。
+    - 始终用中文输出。
+    - 永远不要抱怨输入内容。无论输入是什么，都要输出一条有意义的信息。
     """
 
     static func userPrompt(digest: String) -> String {
         """
-        Generate a commit message for these changes.
+        为下面的改动生成一条提交信息。
 
-        Changes:
+        改动：
         \(digest)
         """
     }

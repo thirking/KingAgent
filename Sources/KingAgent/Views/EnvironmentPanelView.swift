@@ -79,6 +79,17 @@ struct EnvironmentPanelView: View {
             showCommit = false
             showRemoteDetail = false
             showBranchMenu = false
+
+            // 切回对话时数据来自旧快照，得重读一次。两种形态都要：常驻面板靠这里，
+            // popover 开着时在侧栏切对话也走这里（`.task` 那时不会再跑）。
+            // 和 `selectConversation` 里那次并发，由节流挡掉重复。
+            Task { await session.refreshGitThrottled() }
+        }
+        // popover 每次打开都是一个新视图，`.task` 落在「面板刚出现」这件事上——
+        // 打开的瞬间就该是最新的，而不是等你切一次对话。常驻形态一直挂在树上，
+        // 这个 `.task` 只在首次出现时跑，之后由上面的 onChange 负责。
+        .task {
+            await session.refreshGitThrottled()
         }
     }
 

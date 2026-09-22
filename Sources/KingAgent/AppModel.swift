@@ -163,6 +163,14 @@ final class SessionController: ObservableObject {
     @Published var gitActionInFlight = false
     /// 进行中的长耗时说明（例如正在让 Agent 写提交信息）。瞬态，同上。
     @Published var gitActionStatus: String?
+    /// 上一次界面事件触发的 git 刷新时刻，见 `refreshGitThrottled()`。
+    private var lastGitRefreshAt: ContinuousClock.Instant?
+    /// 正在读远端 git 状态。挡住同时到达的重复请求，避免同一帧里问两趟。
+    private var gitRefreshInFlight = false
+    /// 界面事件触发刷新的最小间隔。切对话、面板开合都很快，比这更密的读取只会白跑 SSH。
+    private static let gitRefreshMinInterval: Duration = .seconds(10)
+    /// app 回到前台的观察者，见 `startObservingAppActivation()`。
+    private var appActivationObserver: NSObjectProtocol?
 
     var openSubagent: SubagentRun? {
         guard let openSubagentID else { return nil }
@@ -264,6 +272,27 @@ final class SessionController: ObservableObject {
         modelSettings = settings
     }
 
+    /// 应用重新回到前台时重读一次远端 git 状态。用户在别的终端提交、切分支、跑脚本
+    /// 改完工作区，再切回来时面板必须跟上——这期间发生的事这个应用完全看不到。
+    ///
+    /// 用 app 级激活而不是窗口 key 通知：这里只有一个窗口（`CommandGroup` 去掉了新建窗口），
+    /// 窗口切换与 app 激活是同一件事，挂两个钩子只会重复触发。
+    ///
+    /// 走 `refreshGitThrottled()` 与切回对话共用一个节流窗口：切出去再切回来时，
+    /// 焦点通知和对话切换通知撞在一起也只问远端一次。
+    func startObservingAppActivation() {
+        guard appActivationObserver == nil else { return }
+        appActivationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshGitThrottled()
+            }
+        }
+    }
+
     /// `isAgentBusy` describes whichever conversation is active *now*, so every write to it is
     /// attributed to the active row. Background turns are cleared from the event handlers instead.
     private func mirrorBusyState() {
@@ -319,6 +348,10 @@ final class SessionController: ObservableObject {
             applyWorkspace(snap)
             let token = beginPreparing()
             Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store, prepareToken: token) }
+            // 快照里的 git 状态是离开这段对话那一刻读的，期间远端可能已经被 Agent 或别的
+            // 终端改过。`ensureConnected` 只在 `gitState == nil` 时补读，所以这里得自己刷。
+            // 没有活连接时 `refreshGit` 的 guard 会挡下，不会白跑。
+            Task { await refreshGitThrottled() }
             scheduleRecapIfStale(conversationID: id, store: store)
         } else {
             var fresh = ConversationWorkspace(hostID: host.id, projectID: project.id)
@@ -2293,12 +2326,37 @@ final class SessionController: ObservableObject {
 
     /// 读远端项目目录的 git 状态。git 命令本身不抛——「不是仓库」「没装 git」和命令
     /// 失败都要显示成面板上的一行说明，而不是一条错误气泡。
-    func refreshGit() async {
-        guard let ssh, let path = await expandedProjectDirectory() else { return }
+    ///
+    /// 返回是否真读到（拿到连接与项目目录）：`refreshGitThrottled` 要据此决定这次刷新
+    /// 算不算数。其余调用方不关心结果，忽略即可。
+    @discardableResult
+    func refreshGit() async -> Bool {
+        guard let ssh, let path = await expandedProjectDirectory() else { return false }
         // 已有结果时保留旧值，避免每轮结束时面板数字闪一下 0。
         if gitState == nil { gitState = .loading }
         gitState = await RemoteGit(ssh: ssh).status(at: path)
         saveWorkspaceIfNeeded()
+        return true
+    }
+
+    /// 界面事件触发的刷新（切回对话、面板重新出现）。远端工作区会被 Agent 和别的终端
+    /// 改动，缓存值不能一直信；但每次切对话都真去问一趟，快速点几下就是连着几轮 SSH 往返。
+    /// 所以这里按 `gitRefreshMinInterval` 压一道。
+    ///
+    /// 手动点面板上的 ↻ 走 `refreshGit()`：那一刻用户要的就是「现在是多少」，不该被节流。
+    func refreshGitThrottled() async {
+        // 同时到达的两次调用（切对话时 `selectConversation` 与面板的 onChange 各一次）
+        // 在打时间戳之前就被上面挡住，所以节流窗口只需管「先后两次」。
+        if gitRefreshInFlight { return }
+        if let last = lastGitRefreshAt, ContinuousClock.now - last < Self.gitRefreshMinInterval {
+            return
+        }
+        gitRefreshInFlight = true
+        defer { gitRefreshInFlight = false }
+        // 只有真读到东西才算数。没连上主机时 `refreshGit` 会直接返回，那时若也打上时间戳，
+        // 接下来 10 秒的自动刷新全被压掉——而这段窗口正是刚连上、最该读一次的时候。
+        guard await refreshGit() else { return }
+        lastGitRefreshAt = ContinuousClock.now
     }
 
     /// 读分支列表。失败不抛给用户：菜单里显示空态，`gitState` 那边已经有原因。

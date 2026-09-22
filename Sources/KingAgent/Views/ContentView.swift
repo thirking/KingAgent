@@ -161,6 +161,8 @@ struct ContentView: View {
         .onAppear {
             session.bind(store: store)
             session.attach(root.modelSettings)
+            // 从别的应用切回来时远端可能已经被改过，面板要跟上。
+            session.startObservingAppActivation()
         }
         // 窗口宽度（含侧栏、inspector）：>1800 走旧布局，缩到 1800 起走剩余轨道。
         .onGeometryChange(for: CGFloat.self) { proxy in
