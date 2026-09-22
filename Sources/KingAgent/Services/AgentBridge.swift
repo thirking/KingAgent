@@ -22,6 +22,14 @@ actor AgentBridge {
     /// `--effort` value the running process was launched with. Like the grok proxy it is a
     /// startup argument, so a change only takes effect on the next launch.
     private var launchedEffort: String?
+    /// 这次要钉住的模型段名（渠道是 `kingagent`，官方是模型 id）。`session/new` 只看
+    /// 进程启动时的 `[models].default`，恢复旧会话更会沿用会话里记下的模型，所以握手之后
+    /// 还要再调一次 `session/set_model`。
+    private var pendingGrokModelSlug: String?
+    /// 启动时的渠道指纹（渠道、模型 id、协议、base URL）。和代理一样，改了必须重拉进程，
+    /// 否则旧进程继续用启动时读到的那份 config.toml。
+    private var grokConfigToken: String?
+    private var grokLaunchedConfig: String?
     /// Set by `start`, consumed by `buildLaunchCommand`, cleared once the process is up.
     private var pendingEffort: String?
     /// JSON-RPC ids we mint for ACP requests. Start at 1: Grok's reverse-requests use `0`.
@@ -118,16 +126,27 @@ actor AgentBridge {
         agentKind != .codex && isPersistent && processAlive && launchedEffort != effort
     }
 
+    func setGrokConfigToken(_ token: String) {
+        grokConfigToken = token
+    }
+
+    /// 渠道或模型变了。进程只在启动时读 config.toml，指纹不一致就要重拉。
+    var grokConfigMismatched: Bool {
+        agentKind == .grok && isPersistent && processAlive && grokLaunchedConfig != grokConfigToken
+    }
+
     func start(
         workdir: String? = nil,
         resumeSessionID: String? = nil,
         effort: String? = nil,
         resumeAnchor: String? = nil,
+        grokModelSlug: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         if isRunning { return }
         self.onEvent = onEvent
         self.pendingEffort = effort
+        self.pendingGrokModelSlug = grokModelSlug
         if let resumeSessionID, !resumeSessionID.isEmpty {
             sessionId = resumeSessionID
         }
@@ -165,6 +184,7 @@ actor AgentBridge {
                 // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
                 try await grokHandshake(cwd: try await grokAbsoluteCwd(cwd), resumeSessionID: resumeSessionID)
                 grokLaunchedProxy = grokProxyURL
+                grokLaunchedConfig = grokConfigToken
             } catch {
                 stop()
                 throw error
@@ -679,6 +699,7 @@ actor AgentBridge {
                     if let window = GrokACP.contextWindow(fromSessionNew: result) {
                         contextWindow = window
                     }
+                    await pinGrokModelIfNeeded()
                     return
                 }
             }
@@ -698,7 +719,37 @@ actor AgentBridge {
         if let window = GrokACP.contextWindow(fromSessionNew: created) {
             contextWindow = window
         }
+        await pinGrokModelIfNeeded()
         emit(.system("会话已就绪 · \(sid.prefix(8))"))
+    }
+
+    /// 把当前会话钉到指定模型段上。
+    ///
+    /// `session/new` 用的是进程启动时的 `[models].default`，`session/resume` 则沿用会话自己
+    /// 记下的模型。只改 config.toml 不通知这次会话的话，界面已经选了渠道模型，请求仍走官方。
+    /// 老版本没有 `session/set_model` 时再试标准的 `session/set_config_option`。
+    private func pinGrokModelIfNeeded() async {
+        guard let slug = pendingGrokModelSlug, !slug.isEmpty,
+              let sid = sessionId, !sid.isEmpty else { return }
+        pendingGrokModelSlug = nil
+        let attempts: [(String, [String: Any])] = [
+            ("session/set_model", ["sessionId": sid, "modelId": slug]),
+            ("session/set_config_option", [
+                "sessionId": sid,
+                "configId": "model",
+                "value": slug,
+            ]),
+        ]
+        var lastError = ""
+        for (method, params) in attempts {
+            do {
+                _ = try await grokRPC(method, params: params, timeout: .seconds(12))
+                return
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        emit(.system("切换模型失败：\(lastError)"))
     }
 
     private func grokRPC(
@@ -886,6 +937,14 @@ actor AgentBridge {
         // this returns, so the next event cannot overtake it. Text chunks are appended in
         // arrival order, so an out-of-order apply is what splices the reply.
         await onEvent?(event)
+        // SwiftUI 在这一轮 run loop 结束时才画。一次 pipe read 常带好几条工具事件，
+        // 若紧接着把下一条也送进主线程，它们会并成同一帧，「卡一下然后一起冒出来」。
+        // 排到主队列的下一次周转再发下一条，每一条都有机会先画出来。
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                cont.resume()
+            }
+        }
     }
 
     /// ACP sends its notifications as methods carrying no `id` — `session/update` is one of

@@ -223,6 +223,24 @@ final class ModelSettingsStore: ObservableObject {
         return choices
     }
 
+    /// Grok 配了渠道时，聊天区只列这个渠道里的模型。
+    ///
+    /// 不能拿 `grok models` 的官方目录来填：`grok-4.7` 这类名字官方也有，
+    /// 选中后如果把 `[models].default` 写成这个名字，Grok 会命中内置模型、走官方渠道，
+    /// 渠道段 `[model.kingagent]` 就被晾在一边。
+    func grokComposerModels() -> [ComposerModel] {
+        guard let channel = channel(id: agents.grok.channelID) else { return [] }
+        return channel.models.compactMap { model in
+            guard !model.modelID.isEmpty else { return nil }
+            return ComposerModel(id: model.modelID, value: model.modelID, label: model.label, detail: channel.name)
+        }
+    }
+
+    /// 渠道生效时 chip 显示渠道里的模型名，而不是配置里的段名 `kingagent`。
+    func grokComposerLabel() -> String? {
+        grokEffectiveModel()?.label
+    }
+
     /// 聊天区 chip 上显示的名字：别名取渠道里配的模型名，未指定就是「默认」。
     func claudeComposerLabel(current: String) -> String {
         let key = current.trimmingCharacters(in: .whitespacesAndNewlines)

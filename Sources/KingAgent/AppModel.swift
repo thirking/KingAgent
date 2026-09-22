@@ -1206,11 +1206,13 @@ final class SessionController: ObservableObject {
                     isAgentBusy = false
                 }
             case .grok:
-                // 代理与思考档位都写进 spawn 命令。改了之后旧进程还拿着旧值，必须重拉一回。
+                // 代理、思考档位、渠道模型都在进程启动时定下来。改了之后旧进程还拿着旧值，必须重拉。
                 await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+                await bridge.setGrokConfigToken(grokConfigToken)
                 let grokProxyStale = await bridge.grokProxyMismatched
                 let grokEffortStale = await bridge.effortMismatched(effortArgument)
-                if grokProxyStale || grokEffortStale {
+                let grokConfigStale = await bridge.grokConfigMismatched
+                if grokProxyStale || grokEffortStale || grokConfigStale {
                     await bridge.stop()
                     bridgeIsStarted = false
                 }
@@ -1348,8 +1350,14 @@ final class SessionController: ObservableObject {
         let convID = selectedConversationID
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.grokSessionID }
         await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
+        await bridge.setGrokConfigToken(grokConfigToken)
         do {
-            try await bridge.start(workdir: remotePath, resumeSessionID: resumeID, effort: effortArgument) { [weak self] event in
+            try await bridge.start(
+                workdir: remotePath,
+                resumeSessionID: resumeID,
+                effort: effortArgument,
+                grokModelSlug: grokModelSlug
+            ) { [weak self] event in
                 await MainActor.run {
                     self?.handle(event, conversationID: convID)
                 }
@@ -2172,8 +2180,13 @@ final class SessionController: ObservableObject {
         do {
             let snap = try await service.loadSnapshot()
             modelSnapshot = snap
-            selectedModel = snap.currentModel
-            modelStatus = snap.currentModel.isEmpty ? "未检测到模型配置" : "当前: \(snap.currentModel)"
+            // 渠道生效时 `[models].default` 是段名 `kingagent`，界面要显示渠道里那个模型。
+            if agentKind == .grok, let id = modelSettings?.grokEffectiveModel()?.modelID, !id.isEmpty {
+                selectedModel = id
+            } else {
+                selectedModel = snap.currentModel
+            }
+            modelStatus = snap.currentModel.isEmpty ? "未检测到模型配置" : "当前: \(selectedModel)"
         } catch {
             modelError = error.localizedDescription
             modelStatus = "读取失败"
@@ -2251,6 +2264,11 @@ final class SessionController: ObservableObject {
         guard let ssh else { return }
         let model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return }
+        // 渠道模式下默认项必须继续指向 `kingagent`。写成模型名会命中官方同名模型。
+        if agentKind == .grok, modelSettings?.agents.grok.channelID != nil {
+            await applyGrokChannelSelection(model)
+            return
+        }
         modelError = nil
         modelStatus = "写入远程配置…"
         let service = ModelConfigService(ssh: ssh, profile: agentKind)
@@ -2262,6 +2280,48 @@ final class SessionController: ObservableObject {
             modelError = error.localizedDescription
             modelStatus = "应用失败"
         }
+    }
+
+    /// 在当前 Grok 渠道里换成另一个模型：只改 `[model.kingagent].model`，`default` 仍是段名。
+    private func applyGrokChannelSelection(_ modelName: String) async {
+        guard let settings = modelSettings,
+              let channel = settings.channel(id: settings.agents.grok.channelID) else { return }
+        guard let model = channel.models.first(where: { $0.modelID == modelName || $0.label == modelName }) else {
+            modelError = "当前渠道里没有模型 \(modelName)"
+            modelStatus = "未应用"
+            return
+        }
+        settings.agents.grok.modelID = model.id
+        settings.save()
+        do {
+            let plan = try settings.plan(for: .grok)
+            await applyChannelSettings(plan)
+        } catch {
+            modelError = error.localizedDescription
+            modelStatus = "未应用"
+        }
+    }
+
+    /// 进程启动时钉住的那份 Grok 配置。变了就要重拉，见 `AgentBridge.grokConfigMismatched`。
+    var grokConfigToken: String {
+        guard let settings = modelSettings else { return "none" }
+        if let channelID = settings.agents.grok.channelID {
+            let model = settings.grokEffectiveModel()?.modelID ?? ""
+            let channel = settings.channel(id: channelID)
+            let format = channel.map { settings.grokAPIFormat($0).rawValue } ?? ""
+            let base = channel.map { ChannelEndpoint.openAIBaseURL($0.baseURL) } ?? ""
+            return "channel\n\(channelID.uuidString)\n\(model)\n\(format)\n\(base)"
+        }
+        return "official\n\(selectedModel.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    /// `session/set_model` 要的段名。渠道固定是 `kingagent`，官方才是模型 id 本身。
+    var grokModelSlug: String? {
+        if modelSettings?.agents.grok.channelID != nil {
+            return ModelChannel.grokSectionKey
+        }
+        let model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.isEmpty ? nil : model
     }
 
     var selectedAgentKind: AgentKind { agentKind }
@@ -2429,15 +2489,17 @@ final class SessionController: ObservableObject {
 
         if commitMessage.isEmpty {
             gitActionStatus = "正在总结改动…"
-            let generated = await generateCommitMessage(includeUnstaged: includeUnstaged, path: target.path)
-            gitActionStatus = nil
-            // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
-            guard let generated else {
-                appendSystem("生成提交信息失败，请手动填写后重试", isError: true)
+            do {
+                commitMessage = try await generateCommitMessage(includeUnstaged: includeUnstaged, path: target.path)
+            } catch {
+                gitActionStatus = nil
+                // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
+                let reason = Self.compactError(error.localizedDescription)
+                appendSystem("生成提交信息失败，请手动填写后重试（\(reason)）", isError: true)
                 await endGitAction()
                 return
             }
-            commitMessage = generated
+            gitActionStatus = nil
         }
 
         do {
@@ -2463,16 +2525,19 @@ final class SessionController: ObservableObject {
     ///
     /// 素材（改动清单 + diff）由 `RemoteGit.changesDigest` 在远端一轮取齐，模型只做一次
     /// 非流式补全出一行标题——没有工具调用、没有 Agent 回合，这是它比「让 Agent 自己读仓库」
-    /// 快的原因。生成用当前渠道的模型，与哪个 Agent 在跑无关。失败返回 nil。
-    private func generateCommitMessage(includeUnstaged: Bool, path: String) async -> String? {
-        guard let ssh, let endpoint = commitMessageEndpoint() else { return nil }
+    /// 快的原因。生成用当前渠道的模型，与哪个 Agent 在跑无关。
+    private func generateCommitMessage(includeUnstaged: Bool, path: String) async throws -> String {
+        guard let ssh else { throw SSHError.processFailed("没有可用的远端连接") }
+        guard let endpoint = commitMessageEndpoint() else {
+            throw SSHError.processFailed("当前没有可用的模型渠道")
+        }
         let git = RemoteGit(ssh: ssh)
         guard let digest = await git.changesDigest(at: path, includeUnstaged: includeUnstaged) else {
-            return nil
+            throw SSHError.processFailed("没有读到可总结的改动")
         }
         let kind = await ssh.shellKind
         let generator = CommitMessageGenerator(ssh: ssh)
-        return await generator.generate(digest: digest, endpoint: endpoint, kind: kind)
+        return try await generator.generate(digest: digest, endpoint: endpoint, kind: kind)
     }
 
     /// 当前渠道里可用来发补全请求的接入参数。没有可用渠道时返回 nil（调用方回退手动填写）。
@@ -2510,7 +2575,9 @@ final class SessionController: ObservableObject {
         case .codex where channel.apiFormat.codexWireAPI != nil:
             format = channel.apiFormat
         case .grok:
-            format = channel.apiFormat
+            // 跟写入 config.toml 的 `api_backend` 同一口径。渠道声明的协议和 Grok
+            // 上的覆盖可以不同，提交信息必须用覆盖后的那一个。
+            format = modelSettings.grokAPIFormat(channel)
         default:
             return nil
         }

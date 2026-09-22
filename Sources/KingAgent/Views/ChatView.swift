@@ -779,10 +779,17 @@ struct ChatView: View {
         session.addComposerImages(images)
     }
 
-    /// 菜单候选：配置了渠道就用 Claude Code 那套「按别名列出」的模型名，否则回落到内置列表。
+    /// 菜单候选：配了渠道就列渠道里的模型，否则回落到 CLI 自己的目录。
+    ///
+    /// Grok 必须用渠道名单。官方目录里也有 `grok-4.7` 这种同名模型，选下去会把
+    /// `[models].default` 写成模型名，请求就走到官方渠道。
     private var menuChoices: [ComposerModel] {
         if session.selectedAgentKind == .claude {
             let configured = modelSettings.claudeComposerModels(current: currentModelKey)
+            if !configured.isEmpty { return configured }
+        }
+        if session.selectedAgentKind == .grok {
+            let configured = modelSettings.grokComposerModels()
             if !configured.isEmpty { return configured }
         }
         return (session.modelSnapshot?.availableModels ?? []).map {
@@ -803,10 +810,13 @@ struct ChatView: View {
     }
 
     private var modelLabel: String {
-        guard session.selectedAgentKind == .claude, !menuChoices.isEmpty else {
-            return currentModelKey.isEmpty ? "模型" : currentModelKey
+        if session.selectedAgentKind == .claude, !menuChoices.isEmpty {
+            return modelSettings.claudeComposerLabel(current: currentModelKey)
         }
-        return modelSettings.claudeComposerLabel(current: currentModelKey)
+        if session.selectedAgentKind == .grok, let label = modelSettings.grokComposerLabel() {
+            return label
+        }
+        return currentModelKey.isEmpty ? "模型" : currentModelKey
     }
 
     private func chooseModel(_ choice: ComposerModel) {
@@ -853,7 +863,7 @@ struct ChatView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .composerHoverChip()
-        .help("切换当前模型，写入远端配置的 model 字段。远端若有 ANTHROPIC_MODEL 之类环境变量，会盖过这里的选择——那属于渠道配置的问题")
+        .help("切换当前模型。Grok 配了渠道时只改渠道里的模型，默认项仍指向该渠道；官方同名模型不会把请求接走")
     }
 
     private var thinkingMenu: some View {
@@ -1880,10 +1890,18 @@ private extension ToolCallRecord {
 
 struct ToolBatchCard: View {
     let tools: [ToolCallRecord]
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
     @State private var expandedToolIDs: Set<UUID> = []
+    /// 这一轮还在跑时用户手动收起过。新的工具调用就不再替他展开。
+    @State private var userCollapsed = false
 
     private static let expandAnimation = Animation.easeInOut(duration: 0.22)
+
+    init(tools: [ToolCallRecord]) {
+        self.tools = tools
+        // 正在跑的调用默认展开，一条一条能看见。历史记录里已经结束的仍收起。
+        _isExpanded = State(initialValue: tools.contains(where: \.isRunning))
+    }
 
     private var runningCount: Int {
         tools.filter(\.isRunning).count
@@ -1941,6 +1959,9 @@ struct ToolBatchCard: View {
                 withAnimation(Self.expandAnimation) {
                     isExpanded.toggle()
                 }
+                if tools.contains(where: \.isRunning) {
+                    userCollapsed = !isExpanded
+                }
             }
             .zIndex(1)
 
@@ -1964,6 +1985,10 @@ struct ToolBatchCard: View {
             .padding(.top, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .clipReveal(isExpanded: isExpanded)
+        }
+        .onChange(of: runningCount) { _, count in
+            guard count > 0, !userCollapsed, !isExpanded else { return }
+            isExpanded = true
         }
     }
 }

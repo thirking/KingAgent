@@ -20,12 +20,15 @@ struct CommitMessageGenerator {
         let proxyURL: String?
     }
 
-    /// 生成失败 / 超时返回 nil，由调用方决定兜底文案。
-    func generate(digest: String, endpoint: Endpoint, kind: RemoteShellKind) async -> String? {
+    /// 生成失败或超时抛出，调用方把原因带进那条系统提示。
+    func generate(digest: String, endpoint: Endpoint, kind: RemoteShellKind) async throws -> String {
         let body = Self.requestBody(model: endpoint.modelID, digest: digest, format: endpoint.apiFormat)
         let script = Self.curlScript(endpoint: endpoint, body: body, kind: kind)
-        guard let raw = try? await ssh.run(script, timeout: 30) else { return nil }
-        return Self.extractMessage(from: raw, format: endpoint.apiFormat)
+        let raw = try await ssh.run(script, timeout: 30)
+        if let message = Self.extractMessage(from: raw, format: endpoint.apiFormat) {
+            return message
+        }
+        throw SSHError.processFailed(Self.failureReason(from: raw))
     }
 
     // MARK: - 请求体
@@ -165,10 +168,35 @@ struct CommitMessageGenerator {
             }
         case .openAIChat:
             let choices = object["choices"] as? [[String: Any]]
-            text = (choices?.first?["message"] as? [String: Any])?["content"] as? String
+            let message = choices?.first?["message"] as? [String: Any]
+            if let content = message?["content"] as? String {
+                text = content
+            } else if let parts = message?["content"] as? [[String: Any]] {
+                let joined = parts.compactMap { $0["text"] as? String }.joined()
+                text = joined.isEmpty ? nil : joined
+            } else {
+                text = nil
+            }
         }
         guard let text else { return nil }
         return sanitize(text)
+    }
+
+    /// 网关拒绝时正文不是补全结果，把 `error.message` 拿出来给界面，不要整段 JSON。
+    static func failureReason(from raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = object["error"] as? [String: Any],
+               let message = err["message"] as? String, !message.isEmpty {
+                return message
+            }
+            if let message = object["message"] as? String, !message.isEmpty {
+                return message
+            }
+        }
+        if trimmed.isEmpty { return "模型没有返回提交信息" }
+        return String(trimmed.prefix(180))
     }
 
     /// 剥掉思考块、代码块、引号，取第一行非空内容，限长。与 MiMo 的清洗同一思路。
