@@ -300,7 +300,7 @@ actor AgentBridge {
                 cont.resume()
             }
         }
-        await handleExit(proc.terminationStatus)
+        if isCurrent(proc) { await handleExit(proc.terminationStatus) }
     }
 
     /// 把远端文件回退到某条用户消息之前的状态。
@@ -389,6 +389,12 @@ actor AgentBridge {
             stdout.readabilityHandler = nil
             stderr.readabilityHandler = nil
             Task {
+                // `stop()` terminates the old process without waiting for it to die, so this
+                // handler fires *after* a replacement may already be running. The exit state
+                // it writes is process-wide, so an unguarded call would flip `isRunning` off
+                // under the new session — the next `send` then throws "会话未运行". Only the
+                // process we are still tracking may report an exit.
+                guard await bridge.isCurrent(p) else { return }
                 await bridge.handleExit(p.terminationStatus)
             }
         }
@@ -937,12 +943,16 @@ actor AgentBridge {
         // this returns, so the next event cannot overtake it. Text chunks are appended in
         // arrival order, so an out-of-order apply is what splices the reply.
         await onEvent?(event)
-        // SwiftUI 在这一轮 run loop 结束时才画。一次 pipe read 常带好几条工具事件，
-        // 若紧接着把下一条也送进主线程，它们会并成同一帧，「卡一下然后一起冒出来」。
-        // 排到主队列的下一次周转再发下一条，每一条都有机会先画出来。
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async {
-                cont.resume()
+    }
+
+    /// 等已经入队的事件送进界面。调用方必须 `await` 在 actor 上，好把 actor 让给泵；
+    /// 自己占着 actor 空等的话，泵永远进不来。
+    private func waitForEventPump() async {
+        while eventPump != nil || !pendingEvents.isEmpty {
+            if let pump = eventPump {
+                await pump.value
+            } else {
+                await Task.yield()
             }
         }
     }
@@ -1108,6 +1118,13 @@ actor AgentBridge {
         emit(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
     }
 
+    /// Whether `p` is still the process this bridge tracks. Exits are reported by the pipe
+    /// thread, which may arrive after `stop()` has cleared or replaced the reference; only a
+    /// still-tracked process may publish the shared exit state (see `handleExit`).
+    private func isCurrent(_ p: Process) -> Bool {
+        process === p
+    }
+
     private func handleExit(_ status: Int32) async {
         isRunning = false
         isPersistent = false
@@ -1116,6 +1133,9 @@ actor AgentBridge {
         grokPromptRPCID = nil
         failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
         emit(.done)
+        // 单次调用在进程退出后立刻返回。若不等泵把 .done 送到界面，调用方会先清掉
+        // isAgentBusy，回合计时却还停在「运行中」。
+        await waitForEventPump()
     }
 
     @MainActor
