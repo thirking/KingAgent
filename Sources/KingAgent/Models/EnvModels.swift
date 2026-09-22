@@ -41,6 +41,24 @@ enum RemoteGitState: Equatable, Sendable {
     case ready(RemoteGitStatus)
 }
 
+/// 分支菜单里的一条。本地分支与远端追踪分支共用一个类型，靠 `isRemote` 区分。
+struct RemoteBranch: Identifiable, Equatable, Sendable {
+    /// 本地分支是短名（`master`），远端分支带远端前缀（`origin/feature/x`）。
+    var name: String
+    var isRemote: Bool
+    /// 本地分支的上游短名（`origin/main`）；空表示没有上游。
+    var upstream: String = ""
+    var isCurrent: Bool = false
+
+    var id: String { name }
+
+    /// 远端分支去掉 `origin/` 之后的名字，也就是检出时会创建的本地分支名。
+    var shortName: String {
+        guard isRemote, let slash = name.firstIndex(of: "/") else { return name }
+        return String(name[name.index(after: slash)...])
+    }
+}
+
 enum TodoStatus: String, Sendable {
     case pending
     case inProgress = "in_progress"

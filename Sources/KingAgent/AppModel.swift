@@ -54,6 +54,8 @@ struct ConversationWorkspace {
     var showSubagentPanel = false
     /// 远端项目目录的 git 状态；nil 表示这次对话还没查过。
     var gitState: RemoteGitState? = nil
+    /// 分支菜单读到的分支列表。跟着 workspace 走，切回对话时不重拉。
+    var branches: [RemoteBranch] = []
     /// Agent 最近一次 `TodoWrite` 下发的清单；空表示这个 Agent 不报任务列表。
     var todos: [TodoItem] = []
     /// 进行中的 `AskUserQuestion`，先进先出；空表示没有。跟着 workspace 走，但不落盘——提问
@@ -133,6 +135,13 @@ final class SessionController: ObservableObject {
     @Published var showSubagentPanel = false
     /// 远端项目目录的 git 状态；nil 表示还没查过（面板据此决定显示「读取中」还是内容）。
     @Published var gitState: RemoteGitState?
+    /// 分支菜单的分支列表。读失败时为空数组，菜单里显示空态而不是错误——分支读不到
+    /// 通常意味着仓库异常，此时 `gitState` 已经给出了原因。
+    @Published var branches: [RemoteBranch] = []
+    /// 正在切换 / 新建分支。瞬态，不进 workspace。
+    @Published var branchActionInFlight = false
+    /// 分支切换失败的原因，显示在菜单里。
+    @Published var branchError: String?
     /// Agent 最近一次 `TodoWrite` 下发的清单。
     @Published var todos: [TodoItem] = []
     /// Agent 提的问题（Claude `AskUserQuestion` / Grok `ask_user_question`）。CLI 停在那些请求上，全部答完这一轮才会继续。
@@ -512,6 +521,7 @@ final class SessionController: ObservableObject {
             openSubagentID: openSubagentID,
             showSubagentPanel: showSubagentPanel,
             gitState: gitState,
+            branches: branches,
             todos: todos,
             pendingAsks: pendingAsks,
             recap: recap,
@@ -579,6 +589,8 @@ final class SessionController: ObservableObject {
         }
         showSubagentPanel = s.showSubagentPanel && openSubagentID != nil
         gitState = s.gitState
+        branches = s.branches
+        branchError = nil
         todos = s.todos
         pendingAsks = s.pendingAsks
         recap = s.recap
@@ -789,6 +801,7 @@ final class SessionController: ObservableObject {
             snap.status = .idle
             // 远端状态是连着主机读到的，连接没了它就不再成立。
             snap.gitState = nil
+            snap.branches = []
             workspaces[cid] = snap
         }
         await hostSSH[hid]?.disconnect()
@@ -803,6 +816,7 @@ final class SessionController: ObservableObject {
             bridgeIsStarted = false
             status = .idle
             gitState = nil
+            branches = []
             saveWorkspaceIfNeeded()
         }
     }
@@ -2275,6 +2289,56 @@ final class SessionController: ObservableObject {
         if gitState == nil { gitState = .loading }
         gitState = await RemoteGit(ssh: ssh).status(at: path)
         saveWorkspaceIfNeeded()
+    }
+
+    /// 读分支列表。失败不抛给用户：菜单里显示空态，`gitState` 那边已经有原因。
+    func loadBranches() async {
+        guard let ssh, let path = await expandedProjectDirectory() else { return }
+        branchError = nil
+        let loaded = (try? await RemoteGit(ssh: ssh).branches(at: path)) ?? []
+        branches = loaded
+    }
+
+    /// 切换（或新建并检出）分支。
+    ///
+    /// 只在工作区干净时放行：这个应用驱动的是远端 Agent，切分支时如果它正在改文件，
+    /// stash / 强行切都会让 Agent 的上下文和工作区对不上。有改动就让用户先处理。
+    func switchBranch(to branch: RemoteBranch, createNew: Bool = false, newName: String = "") async {
+        guard !branchActionInFlight, !gitActionInFlight else { return }
+        guard let ssh, let path = await expandedProjectDirectory() else {
+            appendSystem("没有可用的远端项目目录", isError: true)
+            return
+        }
+
+        if case .ready(let status) = gitState,
+           status.hasStagedChanges || status.hasUnstagedChanges {
+            branchError = "工作区有未提交的改动，请先提交后再切换分支"
+            return
+        }
+
+        let target = createNew ? newName.trimmingCharacters(in: .whitespacesAndNewlines) : branch.name
+        guard !target.isEmpty else { return }
+
+        branchActionInFlight = true
+        branchError = nil
+        do {
+            try await RemoteGit(ssh: ssh).checkout(at: path, branch: target, createNew: createNew)
+            appendSystem(createNew ? "已创建并切换到分支 \(target)" : "已切换到分支 \(target)")
+        } catch {
+            branchError = Self.compactGitError(error.localizedDescription)
+        }
+        branchActionInFlight = false
+        await refreshGit()
+        await loadBranches()
+        saveWorkspaceIfNeeded()
+    }
+
+    /// git 的错误是多行输出，塞进菜单只要第一句有用的就够。
+    private static func compactGitError(_ raw: String) -> String {
+        let lines = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("~~~~") }
+        return lines.prefix(3).joined(separator: " ")
     }
 
     /// 提交（可选一并推送）远端项目目录。提交信息留空时让 Agent 读一遍改动来写。

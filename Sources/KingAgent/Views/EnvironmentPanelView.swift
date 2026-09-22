@@ -21,7 +21,8 @@ struct EnvironmentPanelView: View {
 
     @State private var isCollapsed = false
     @State private var showRemoteDetail = false
-    @State private var showBranchDetail = false
+    /// 分支菜单的弹出态。
+    @State private var showBranchMenu = false
     @State private var showCommit = false
     @State private var showTodos = true
     @State private var commitMessage = ""
@@ -77,7 +78,7 @@ struct EnvironmentPanelView: View {
             commitMessage = ""
             showCommit = false
             showRemoteDetail = false
-            showBranchDetail = false
+            showBranchMenu = false
         }
     }
 
@@ -172,19 +173,14 @@ struct EnvironmentPanelView: View {
         EnvRow(
             icon: "arrow.triangle.branch",
             title: "分支",
-            isExpanded: showBranchDetail,
-            action: { withAnimation(.easeInOut(duration: 0.12)) { showBranchDetail.toggle() } }
+            isExpanded: showBranchMenu,
+            action: { showBranchMenu.toggle() }
         ) {
             EnvValue(status.branch.isEmpty ? "未知" : status.branch)
         }
-        if showBranchDetail {
-            EnvDetail(
-                status.upstream.isEmpty
-                    ? "没有上游分支"
-                    : "上游 \(status.upstream) · 待推送 \(status.ahead)"
-            )
+        .popover(isPresented: $showBranchMenu, arrowEdge: .leading) {
+            BranchMenuView(session: session) { showBranchMenu = false }
         }
-
         EnvRow(
             icon: "arrow.triangle.pull",
             title: "提交或推送",
@@ -544,5 +540,337 @@ private struct PanelGlyphButton: View {
         .buttonStyle(.plain)
         .help(help)
         .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - 分支菜单
+
+/// 「分支」行点开的浮层：搜索 + 分支列表 + 创建并检出。
+///
+/// 打开时现读一次分支列表——分支会被 Agent 或别的终端改动，缓存一份旧的会让用户切到
+/// 一个已经不存在的分支。列表本身跟着 workspace 走，所以重开菜单时先用旧值渲染再刷新。
+struct BranchMenuView: View {
+    @ObservedObject var session: SessionController
+    var onDismiss: () -> Void
+
+    @State private var query = ""
+    @State private var isCreating = false
+    @State private var newBranchName = ""
+    /// 打开时是否已经读过一次。用来区分「还没读过」和「读到了空列表」。
+    @State private var hasLoaded = false
+    @FocusState private var searchFocused: Bool
+
+    private var canSwitch: Bool {
+        guard case .ready(let status) = session.gitState else { return false }
+        return !status.hasStagedChanges && !status.hasUnstagedChanges
+    }
+
+    private var dirtyMessage: String? {
+        guard case .ready(let status) = session.gitState else { return nil }
+        return (status.hasStagedChanges || status.hasUnstagedChanges)
+            ? "工作区有未提交的改动，请先提交后再切换分支"
+            : nil
+    }
+
+    /// 搜索框里打进去的内容。按名字过滤，同时作为「新建」的默认名字。
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filtered: [RemoteBranch] {
+        guard !trimmedQuery.isEmpty else { return session.branches }
+        return session.branches.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmedQuery)
+                || $0.shortName.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+    }
+
+    private var localBranches: [RemoteBranch] { filtered.filter { !$0.isRemote } }
+    private var remoteBranches: [RemoteBranch] { filtered.filter(\.isRemote) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            searchField
+
+            Divider().padding(.top, 6)
+
+            if let dirtyMessage {
+                noticeRow(icon: "exclamationmark.triangle", text: dirtyMessage)
+            }
+            if let branchError = session.branchError {
+                noticeRow(icon: "xmark.circle", text: branchError)
+            }
+            upstreamNote
+
+            branchList
+
+            Divider()
+
+            createRow
+        }
+        .frame(width: 300)
+        .task {
+            // 每次打开都重读，且读之前先清掉上次的错误——那个错误说的是上一次操作。
+            await session.loadBranches()
+            hasLoaded = true
+        }
+    }
+
+    // MARK: - 搜索
+
+    private var searchField: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: Self.menuIconSize))
+                .foregroundStyle(.secondary)
+
+            TextField("搜索分支", text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: Self.menuFontSize))
+                .focused($searchFocused)
+        }
+        .padding(.horizontal, 13)
+        .padding(.top, 14)
+        .padding(.bottom, 6)
+        .onAppear { searchFocused = true }
+    }
+
+    /// 列表区的高度区间。只设上限的话，分支只有一两条时菜单会缩成一条窄缝，看着不像
+    /// 一个菜单；下限保证任何分支数量下都有一块像样的列表区域。
+    private static let listMinHeight: CGFloat = 200
+    private static let listMaxHeight: CGFloat = 360
+
+    /// 菜单里的行比面板正文更舒展：这是个独立浮层，不必迁就面板那套紧凑度量。
+    private static let menuRowHeight: CGFloat = 30
+    private static let menuIconSize: CGFloat = 13
+    private static let menuFontSize: CGFloat = 13.5
+
+    // MARK: - 列表
+
+    @ViewBuilder
+    private var branchList: some View {
+        if session.branches.isEmpty && !hasLoaded {
+            loadingRow
+        } else if filtered.isEmpty {
+            emptyRow
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !localBranches.isEmpty {
+                        sectionHeader("分支")
+                        ForEach(localBranches) { branchRow($0) }
+                    }
+                    if !remoteBranches.isEmpty {
+                        sectionHeader("远程分支")
+                        ForEach(remoteBranches) { branchRow($0) }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                // 撑满滚动区：分支少时列表靠上排，剩下的留白在下面，而不是把菜单压扁。
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .frame(minHeight: Self.listMinHeight, maxHeight: Self.listMaxHeight)
+        }
+    }
+
+    private var loadingRow: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text("读取分支…")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 12)
+    }
+
+    private var emptyRow: some View {
+        Text(trimmedQuery.isEmpty ? "没有读到分支" : "没有匹配的分支")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 12)
+    }
+
+    private func noticeRow(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 5)
+    }
+
+    /// 当前分支的上游与待推送数。原来挂在面板的「分支」行下面，改成菜单后挪进来——
+    /// 切分支前最该知道的就是当前这条分支落后/领先上游多少。
+    @ViewBuilder
+    private var upstreamNote: some View {
+        if case .ready(let status) = session.gitState {
+            Text(status.upstream.isEmpty
+                 ? "当前分支没有上游"
+                 : "上游 \(status.upstream) · 待推送 \(status.ahead)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 5)
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.top, 8)
+            .padding(.bottom, 3)
+    }
+
+    private func branchRow(_ branch: RemoteBranch) -> some View {
+        Button {
+            guard !branch.isCurrent else { return }
+            Task {
+                await session.switchBranch(to: branch)
+                if session.branchError == nil { onDismiss() }
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: Self.menuIconSize))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 17)
+
+                Text(branch.name)
+                    .font(.system(size: Self.menuFontSize))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                if branch.isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                } else if branch.isRemote {
+                    Text("远程")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                }
+            }
+            .frame(height: Self.menuRowHeight)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(BranchRowButtonStyle(
+            isEnabled: canSwitch && !session.branchActionInFlight
+        ))
+        .help(branch.isRemote ? "检出 \(branch.shortName) 并跟踪 \(branch.name)" : branch.name)
+    }
+
+    // MARK: - 新建
+
+    @ViewBuilder
+    private var createRow: some View {
+        if isCreating {
+            newBranchForm
+        } else {
+            Button {
+                newBranchName = trimmedQuery
+                isCreating = true
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "plus")
+                        .font(.system(size: Self.menuIconSize))
+                        .frame(width: 17)
+                    Text("创建并检出…")
+                        .font(.system(size: Self.menuFontSize))
+                    Spacer(minLength: 8)
+                }
+                .frame(height: Self.menuRowHeight)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(BranchRowButtonStyle(isEnabled: canSwitch))
+        }
+    }
+
+    private var newBranchForm: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            TextField("新分支名…", text: $newBranchName)
+                .textFieldStyle(.plain)
+                .font(.system(size: Self.menuFontSize))
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.5)
+                }
+                .onSubmit { submitNewBranch() }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button("取消") { isCreating = false }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Button("创建") { submitNewBranch() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(newBranchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || session.branchActionInFlight)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+    }
+
+    private func submitNewBranch() {
+        let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        Task {
+            await session.switchBranch(to: RemoteBranch(name: name, isRemote: false), createNew: true, newName: name)
+            if session.branchError == nil { onDismiss() }
+        }
+    }
+}
+
+/// 分支行的 hover / 选中底色。`ButtonStyle` 而不是 `.background`：列表在 `ScrollView` 里
+/// 逐行挂 `@State` 会每行一份 hover 状态，样式集中在这里更省。
+private struct BranchRowButtonStyle: ButtonStyle {
+    let isEnabled: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        RowBody(configuration: configuration, isEnabled: isEnabled)
+    }
+
+    private struct RowBody: View {
+        let configuration: Configuration
+        let isEnabled: Bool
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.primary.opacity(isHovered && isEnabled ? 0.07 : 0))
+                }
+                .opacity(isEnabled ? 1 : 0.4)
+                .onHover { isHovered = $0 }
+        }
     }
 }
