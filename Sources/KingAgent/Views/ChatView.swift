@@ -1805,10 +1805,20 @@ struct AgentTurnBubble: View, Equatable {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
             }
         case .text(let text, let isError):
-            // 和子代理面板一致：正文直接渲染，不套外层气泡。
-            MarkdownBody(source: text, tint: isError ? .red : nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            // 这一轮还在长的时候不走 Markdown。每来一块就整篇重排，主线程会被
+            // NSTextView 堵住，后面的字只能排队，看起来就是正文一点一点挤出来。
+            // 回合结束再排一次版。
+            if let turned, turned.end == nil, !isError {
+                Text(verbatim: text)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                MarkdownBody(source: text, tint: isError ? .red : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         case .tools(let tools):
             ToolBatchCard(tools: tools)
         case .subagent(let card):
