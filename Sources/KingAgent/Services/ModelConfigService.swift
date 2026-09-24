@@ -234,6 +234,110 @@ struct ModelConfigService {
         )
     }
 
+    /// 官方账号额度。与 TUI `/usage` 的 Usage limit 页同源：
+    /// `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`。
+    ///
+    /// 与 `loadGrokAuthStatus` 不同，这一步要出网到 cli-chat-proxy，所以**必须**带官方
+    /// 代理（`grokProxyURL`），和登录流程一个道理。token 只在远端进程内使用，不回传。
+    func loadGrokBillingCredits() async throws -> GrokBillingUsage {
+        let py = """
+        import json, os, sys, urllib.error, urllib.request
+        from datetime import datetime, timezone
+
+        proxy = (sys.argv[1] if len(sys.argv) > 1 else '').strip()
+        if proxy:
+            os.environ['HTTP_PROXY'] = proxy
+            os.environ['HTTPS_PROXY'] = proxy
+            os.environ['ALL_PROXY'] = proxy
+
+        def parse_ts(raw):
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+            except ValueError:
+                return None
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+        def fail(detail):
+            print(json.dumps({'ok': False, 'detail': detail}))
+
+        path = os.path.expanduser('~/.grok/auth.json')
+        if not os.path.exists(path):
+            fail('未登录（auth.json 不存在）')
+            raise SystemExit
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:
+            fail('auth.json 无法解析')
+            raise SystemExit
+        token = None
+        if isinstance(data, dict):
+            for v in data.values():
+                if isinstance(v, dict) and (v.get('key') or v.get('access_token')):
+                    token = v.get('key') or v.get('access_token')
+                    break
+        if not token:
+            fail('auth.json 里没有可用凭据')
+            raise SystemExit
+
+        url = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+        req = urllib.request.Request(url, headers={
+            'Authorization': 'Bearer ' + token,
+            'Accept': 'application/json',
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                fail('官方接口拒绝了凭据（HTTP %s），可能需要重新登录' % e.code)
+            else:
+                fail('官方接口返回 HTTP %s' % e.code)
+            raise SystemExit
+        except Exception as e:
+            fail('请求失败：%s' % e)
+            raise SystemExit
+
+        cfg = payload.get('config') if isinstance(payload, dict) else None
+        if not isinstance(cfg, dict):
+            fail('官方接口返回了无法识别的结构')
+            raise SystemExit
+        period = cfg.get('currentPeriod') if isinstance(cfg.get('currentPeriod'), dict) else {}
+        start = parse_ts(period.get('start') or cfg.get('billingPeriodStart'))
+        end = parse_ts(period.get('end') or cfg.get('billingPeriodEnd'))
+        pct = cfg.get('creditUsagePercent')
+        out = {
+            'ok': True,
+            'detail': '',
+            'creditUsagePercent': float(pct) if isinstance(pct, (int, float)) else None,
+            'periodStart': start.timestamp() if start else None,
+            'periodEnd': end.timestamp() if end else None,
+        }
+        print(json.dumps(out))
+        """
+        let out = try await runPython(py, args: [grokProxyURL ?? ""])
+        guard let usage = Self.parseGrokBillingUsage(out) else {
+            throw SSHError.processFailed("无法解析 grok 账号额度")
+        }
+        return usage
+    }
+
+    static func parseGrokBillingUsage(_ raw: String) -> GrokBillingUsage? {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let detail = obj["detail"] as? String ?? ""
+        let ok = (obj["ok"] as? Bool) ?? false
+        return GrokBillingUsage(
+            creditUsagePercent: (obj["creditUsagePercent"] as? Double)
+                ?? (obj["creditUsagePercent"] as? Int).map(Double.init),
+            periodStart: (obj["periodStart"] as? Double).map { Date(timeIntervalSince1970: $0) },
+            periodEnd: (obj["periodEnd"] as? Double).map { Date(timeIntervalSince1970: $0) },
+            detail: ok ? "" : (detail.isEmpty ? "查询失败" : detail)
+        )
+    }
+
     /// 登出：删掉远端 `~/.grok/auth.json`，返回是否真的删了东西。
     ///
     /// 实测确认这是官方凭据的唯一载体——该文件缺失时 grok 会要求重新授权，登录成功后又

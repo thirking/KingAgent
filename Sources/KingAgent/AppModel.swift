@@ -43,6 +43,8 @@ struct ConversationWorkspace {
     var modelError: String? = nil
     /// grok 官方登录态；nil 表示尚未检测。跟着面板刷新走，不单独持久化。
     var grokAuthStatus: GrokAuthStatus? = nil
+    /// grok 官方账号额度；nil 表示尚未查询。跟着面板刷新走，不单独持久化。
+    var grokBillingUsage: GrokBillingUsage? = nil
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
     /// 本轮处理的开始时刻；切走再切回时「已处理 Ns」不该从头计时。
@@ -118,6 +120,8 @@ final class SessionController: ObservableObject {
     @Published var modelError: String?
     /// grok 官方登录态；nil 表示尚未检测。身份在 `~/.grok/auth.json`，与渠道配置无关。
     @Published var grokAuthStatus: GrokAuthStatus?
+    /// grok 官方账号额度（`/billing?format=credits`）；nil 表示尚未查询。登录成功后才有意义。
+    @Published var grokBillingUsage: GrokBillingUsage?
     /// 渠道与代理设置的来源，`attach(_:)` 注入。代理是每次 spawn grok 都要读的动态值，
     /// 走不了 plan 参数那种一次性通道。
     var modelSettings: ModelSettingsStore?
@@ -545,6 +549,7 @@ final class SessionController: ObservableObject {
             modelStatus: modelStatus,
             modelError: modelError,
             grokAuthStatus: grokAuthStatus,
+            grokBillingUsage: grokBillingUsage,
             agentKind: agentKind,
             streamBuffer: streamBuffer,
             turnStartedAt: turnStartedAt,
@@ -610,6 +615,7 @@ final class SessionController: ObservableObject {
         modelStatus = s.modelStatus
         modelError = s.modelError
         grokAuthStatus = s.grokAuthStatus
+        grokBillingUsage = s.grokBillingUsage
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
         turnStartedAt = s.turnStartedAt
@@ -2192,9 +2198,11 @@ final class SessionController: ObservableObject {
 
     /// grok 的身份与渠道分属两个文件，这里只取 `~/.grok/auth.json` 的登录态。
     /// 取不到时留 nil，界面按「未检测」处理——不要把检测失败显示成「需要登录」。
+    /// 登录可用时顺带查一次官方账号额度；未登录就清掉，免得面板还挂着上一份数字。
     func refreshGrokAuth() async {
         guard agentKind == .grok, let ssh else {
             grokAuthStatus = nil
+            grokBillingUsage = nil
             return
         }
         do {
@@ -2208,6 +2216,30 @@ final class SessionController: ObservableObject {
                 email: nil,
                 expiresAt: nil,
                 detail: "检测失败：\(error.localizedDescription)"
+            )
+        }
+        await refreshGrokBilling()
+    }
+
+    /// 官方账号额度。只在登录态可用时才打接口；失败也留在 detail 里，不和「未登录」混。
+    func refreshGrokBilling() async {
+        let state = grokAuthStatus?.state
+        guard agentKind == .grok, let ssh, state == .valid || state == .refreshable else {
+            grokBillingUsage = nil
+            return
+        }
+        do {
+            grokBillingUsage = try await ModelConfigService(
+                ssh: ssh,
+                profile: .grok,
+                grokProxyURL: modelSettings?.grokOfficialProxyURL
+            ).loadGrokBillingCredits()
+        } catch {
+            grokBillingUsage = GrokBillingUsage(
+                creditUsagePercent: nil,
+                periodStart: nil,
+                periodEnd: nil,
+                detail: "查询失败：\(error.localizedDescription)"
             )
         }
     }

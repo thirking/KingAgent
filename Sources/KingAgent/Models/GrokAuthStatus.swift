@@ -28,3 +28,17 @@ struct GrokAuthStatus: Sendable, Equatable {
     /// 判定依据的一句话说明，界面直接展示。
     var detail: String
 }
+
+/// grok 官方账号额度（TUI `/usage` 的 Usage limit 页同源）。
+///
+/// 来自 `cli-chat-proxy.grok.com/v1/billing?format=credits`，必须先有官方登录态
+/// （auth.json 里的 session token）。这是**账号**额度，不是会话 token 用量——后者
+/// 走 `grok usage <session-id>`，与登录无关。
+struct GrokBillingUsage: Sendable, Equatable {
+    /// 0–100，账号额度已用百分比；拿不到时 nil。
+    var creditUsagePercent: Double?
+    var periodStart: Date?
+    var periodEnd: Date?
+    /// 查询失败时的原因；成功时为空串。不要把「没登录」和「网络失败」混成同一句。
+    var detail: String
+}

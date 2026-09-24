@@ -355,7 +355,48 @@ struct ModelPanelView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            grokBillingRow
         }
+    }
+
+    /// 官方账号额度。登录成功后才有数字；渠道模式不影响展示——身份在 auth.json，与渠道无关。
+    @ViewBuilder
+    private var grokBillingRow: some View {
+        let state = session.grokAuthStatus?.state
+        if state == .valid || state == .refreshable {
+            HStack(spacing: 10) {
+                Text("用量")
+                    .font(.callout)
+                    .frame(width: 64, alignment: .leading)
+                if let usage = session.grokBillingUsage, let pct = usage.creditUsagePercent {
+                    Text("额度已用 \(Int(pct.rounded()))%")
+                        .font(.callout)
+                    if let start = usage.periodStart, let end = usage.periodEnd {
+                        Text(Self.billingPeriodLabel(start: start, end: end))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let usage = session.grokBillingUsage, !usage.detail.isEmpty {
+                    Text(usage.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("未查询")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("刷新") { Task { await session.refreshGrokBilling() } }
+                    .disabled(session.status != .connected)
+                    .help("重新请求官方账号额度（/billing?format=credits）")
+            }
+        }
+    }
+
+    private static func billingPeriodLabel(start: Date, end: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M月d日"
+        return "\(fmt.string(from: start)) ~ \(fmt.string(from: end))"
     }
 
     /// 官方渠道专用的代理：注入到远端 grok 命令前（HTTPS_PROXY/ALL_PROXY），
