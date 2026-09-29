@@ -1657,13 +1657,17 @@ struct AgentTurnBubble: View, Equatable {
         return (start, messages.compactMap(\.turnFinishedAt).first)
     }
 
-    /// 最后一段正文就是结案陈词；它前面的全部（思考、工具、中途说明）都属于「过程」。
+    /// 结案陈词是**末尾**那一段正文；它前面的全部（思考、工具、中途说明）都属于「过程」。
     /// 只有正文的回合（没有工具、没有中途段落）没有可折叠的东西，直接当陈词显示。
+    ///
+    /// 末尾不是正文时就没有结案陈词：这一轮还在跑工具，最后那段正文只是过程中的一句
+    /// 说明。认它作陈词会把**它后面的工具批次整批丢掉**——`body` 只画「过程区 + 陈词」
+    /// 两处，陈词之后的内容没有任何分支渲染。表现就是工具一直不出现，等下一段正文到了
+    /// 才被顶进过程区一起冒出来，而且首次渲染时那些工具早已跑完、批次默认收起，
+    /// 看起来就像「有输出时才一次性显示一批工具」，正在跑的那批反而不可见。
     private var lastTextIndex: Int? {
-        sections.indices.last { index in
-            if case .text = sections[index] { return true }
-            return false
-        }
+        guard let last = sections.indices.last, case .text = sections[last] else { return nil }
+        return last
     }
 
     var body: some View {
