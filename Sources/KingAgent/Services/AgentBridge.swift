@@ -1300,8 +1300,8 @@ actor AgentBridge {
             // main-loop entries qualify: subagent lines sit on a different chain.
             return ParsedAgentLine(events: out, entryUUID: parent == nil ? obj["uuid"] as? String : nil)
         case "stream_event":
-            // Streaming events are the only place the live prompt size appears. Text still
-            // arrives whole via `assistant`, so nothing here reaches the UI.
+            // 用量只在这里出现。回答正文仍整段从 `assistant` 来。
+            // 思考增量是例外：它们先送到输入框上方的预览，整段随后再覆盖一次。
             guard let event = obj["event"] as? [String: Any] else {
                 return ParsedAgentLine(isProtocol: true)
             }
@@ -1323,6 +1323,30 @@ actor AgentBridge {
                     finalizesCall: true,
                     isProtocol: true
                 )
+            case "content_block_start":
+                // 新的一段思考开始。增量随后才到，整段还会在 assistant 消息里再来一次。
+                let block = event["content_block"] as? [String: Any]
+                guard block?["type"] as? String == "thinking" else {
+                    return ParsedAgentLine(isProtocol: true)
+                }
+                return ParsedAgentLine(
+                    events: [.thinkingDelta(text: "", reset: true)],
+                    isProtocol: true
+                )
+            case "content_block_delta":
+                let delta = event["delta"] as? [String: Any]
+                if delta?["type"] as? String == "thinking_delta",
+                   let chunk = delta?["thinking"] as? String, !chunk.isEmpty {
+                    return ParsedAgentLine(
+                        events: [.thinkingDelta(text: chunk, reset: false)],
+                        streamedChars: chunk.count,
+                        isProtocol: true
+                    )
+                }
+                let chars = ["text", "partial_json"]
+                    .compactMap { delta?[$0] as? String }
+                    .reduce(0) { $0 + $1.count }
+                return ParsedAgentLine(streamedChars: chars, isProtocol: true)
             default:
                 // Everything the model streams — answer, thinking, tool arguments — becomes part
                 // of the next prompt, so its size is what a projection grows by.

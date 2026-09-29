@@ -200,31 +200,52 @@ struct ThinkingRobotView: View {
     }
 }
 
-/// Agent 运行中的唯一指示器：打头是机器人动画，右侧是「有思考流才出现」的那段推理正文。
+/// 输入框上方的状态：跑的时候是机器人加最新一段思考，停了之后只留那段思考。
 /// 这里原来是一个 `ProgressView`，和消息流末尾的机器人各自独立地说了一遍「在跑」。
 struct AgentRunningView: View {
-    /// 只在思考流非空时有内容；工具调用与正文流式输出期间都是空的。
+    /// 当前对话最新的一段思考。下一次发送之前都留着。
     let thinking: String
+    /// 为假时不画机器人，也不标「思考中」——回合已经结束，只是把上一段留在这里。
+    var isRunning: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            ThinkingRobotView()
+            if isRunning {
+                ThinkingRobotView()
+            }
             if !thinking.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("思考中")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    if isRunning {
+                        Text("思考中")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
 
-                    Text(thinking)
+                    Text(preview)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-                        // 钉在输入框上方，截到 2 行就够了：正文长起来会把输入框一路顶下去。
+                        // 钉在输入框上方，截到 2 行：取这段思考的末尾，长思考才跟得上最新一句。
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
+    }
+
+    /// 两行预览用这段思考的最后两行。没有换行的长段则留末尾约两行的字。
+    private var preview: String {
+        let trimmed = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = trimmed.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        if lines.count >= 2 {
+            return lines.suffix(2).joined(separator: "\n")
+        }
+        guard let only = lines.first else { return "" }
+        let limit = 160
+        guard only.count > limit else { return only }
+        return "…" + String(only.suffix(limit - 1))
     }
 }
 

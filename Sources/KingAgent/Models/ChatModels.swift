@@ -344,6 +344,10 @@ enum RemoteAgentEvent: Sendable {
     case textDelta(String)
     case assistantText(String)
     case thinking(String)
+    /// Claude 扩展思考的增量，只驱动输入框上方的预览。
+    /// 整段正文随后还会随 `assistant` 消息到一次，所以这里不写入聊天记录。
+    /// `reset` 为真表示新的一段思考开始，预览换掉上一段。
+    case thinkingDelta(text: String, reset: Bool)
     /// `id` is the provider's tool-call id (empty when it sends none).
     case toolStart(id: String, name: String, input: String)
     case toolEnd(id: String, name: String, input: String, output: String, isError: Bool, images: [AttachedImage])

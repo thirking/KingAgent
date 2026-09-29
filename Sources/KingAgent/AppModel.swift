@@ -70,6 +70,8 @@ struct ConversationWorkspace {
     /// 用户切回对话时看它快速回忆上下文，所以跨会话要留着。
     var recap: String? = nil
     var recapUpdatedAt: Date? = nil
+    /// 输入框上方的最新一段思考。回合结束后还留着，下一次发送才清。
+    var liveThinking: String = ""
 }
 
 @MainActor
@@ -104,7 +106,7 @@ final class SessionController: ObservableObject {
     }
     /// Slash command names reported by the remote Claude `system/init` payload.
     @Published var remoteSlashCommandNames: [String] = []
-    /// Only the in-flight thinking stream; past thinking stays on messages but is not shown.
+    /// 输入框上方预览的最新一段思考。回合结束后还留着，下一次发送才清。
     @Published var liveThinking: String = ""
 
     @Published var remotePath: String = "~"
@@ -372,6 +374,7 @@ final class SessionController: ObservableObject {
                 fresh.recap = conv.recap
                 fresh.recapUpdatedAt = conv.recapUpdatedAt
             }
+            fresh.liveThinking = Self.latestEpisodeThinking(buffer: nil, messages: fresh.chatMessages)
             applyWorkspace(fresh)
             let token = beginPreparing()
             Task { await ensureConnected(host: host, conversationID: id, agentKind: conv.agentKind, projectPath: project.remotePath, store: store, prepareToken: token) }
@@ -563,7 +566,8 @@ final class SessionController: ObservableObject {
             todos: todos,
             pendingAsks: pendingAsks,
             recap: recap,
-            recapUpdatedAt: recapUpdatedAt
+            recapUpdatedAt: recapUpdatedAt,
+            liveThinking: liveThinking
         )
     }
 
@@ -638,7 +642,7 @@ final class SessionController: ObservableObject {
         recapIsPending = false
         // 连同作废上一次的超时任务：它守在别处，到点会把这个新对话的等待状态清掉。
         recapRequestGeneration += 1
-        liveThinking = s.isAgentBusy ? (s.streamBuffer?.thinking ?? "") : ""
+        liveThinking = s.liveThinking
         // Refilled by Claude `system/init`; don't leak another conversation's list.
         remoteSlashCommandNames = []
     }
@@ -1257,7 +1261,6 @@ final class SessionController: ObservableObject {
     func stopAgent() async {
         guard let bridge else {
             isAgentBusy = false
-            liveThinking = ""
             // 桥已不在也要定格计时：否则时间线残留「处理中」。
             Self.finishTurn(messages: &chatMessages)
             turnStartedAt = nil
@@ -1266,7 +1269,6 @@ final class SessionController: ObservableObject {
         await bridge.stop()
         bridgeIsStarted = false
         isAgentBusy = false
-        liveThinking = ""
         // 提问跟着进程走：进程停了就没有可回答的对象了。
         pendingAsks = []
         flushStreamBuffer()
@@ -1504,6 +1506,20 @@ final class SessionController: ObservableObject {
 
     private func handle(_ event: RemoteAgentEvent, conversationID: UUID?) {
         guard let conversationID else { return }
+        // 思考增量只改预览，不改消息。每来一块就整份快照并落盘，长思考会把主线程占满。
+        if case .thinkingDelta(let text, let reset) = event {
+            if conversationID == activeConversationID {
+                applyEventToLive(event)
+            } else if var snap = workspaces[conversationID] {
+                if reset {
+                    snap.liveThinking = ""
+                } else {
+                    snap.liveThinking += text
+                }
+                workspaces[conversationID] = snap
+            }
+            return
+        }
         // 只对当前活跃对话记账：锚点是「这条对话下一条用户消息的起点」，别的对话的 entry
         // 混进来就成了另一条链上的 uuid，截断会直接失败。
         if case .entryUUID(let uuid) = event, conversationID == activeConversationID {
@@ -1594,11 +1610,15 @@ final class SessionController: ObservableObject {
                 Self.placeBuffer(buf, in: &snap.chatMessages)
             }
         case .thinking(let think):
+            let newEpisode = snap.streamBuffer == nil || !(snap.streamBuffer?.text.isEmpty ?? true)
             if snap.streamBuffer == nil {
                 snap.streamBuffer = Self.makeTurnBuffer(Self.turnStart(in: snap.chatMessages), in: snap.chatMessages)
             }
             if !(snap.streamBuffer?.thinking.isEmpty ?? true) { snap.streamBuffer?.thinking += "\n\n" }
             snap.streamBuffer?.thinking += think
+            snap.liveThinking = Self.foldedThinking(snap.liveThinking, think, newEpisode: newEpisode)
+        case .thinkingDelta:
+            break
         case .textDelta(let d):
             applyEventToWorkspace(.assistantText(d), conversationID: conversationID)
             return
@@ -1705,15 +1725,24 @@ final class SessionController: ObservableObject {
             }
             if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt, in: chatMessages) }
             streamBuffer?.text += text
-            liveThinking = ""
             if let buf = streamBuffer {
                 Self.placeBuffer(buf, in: &chatMessages)
             }
         case .thinking(let think):
+            // 正文已经落在这块缓冲上，说明上一段思考结束了，这一段是新的。
+            let newEpisode = streamBuffer == nil || !(streamBuffer?.text.isEmpty ?? true)
             if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt, in: chatMessages) }
             if !(streamBuffer?.thinking.isEmpty ?? true) { streamBuffer?.thinking += "\n\n" }
             streamBuffer?.thinking += think
-            liveThinking = streamBuffer?.thinking ?? ""
+            // 预览只留最新这一段。Grok 的思考是一小块一小块来的，要接在当前这段后面；
+            // Claude 随后会把整段再送一次，它覆盖掉增量，避免拼出两份。
+            liveThinking = Self.foldedThinking(liveThinking, think, newEpisode: newEpisode)
+        case .thinkingDelta(let text, let reset):
+            if reset {
+                liveThinking = ""
+            } else {
+                liveThinking += text
+            }
         case .textDelta(let d):
             applyEventToLive(.assistantText(d))
         case .toolStart(let id, let name, let input):
@@ -1725,7 +1754,6 @@ final class SessionController: ObservableObject {
                 streamBuffer: &streamBuffer,
                 messages: &chatMessages
             )
-            liveThinking = ""
         case .toolEnd(let id, _, _, let output, _, let images):
             if !Self.applyToolEnd(id: id, output: output, images: images, to: &chatMessages) {
                 var msg = ChatMessage(role: .assistant, text: "")
@@ -1743,7 +1771,6 @@ final class SessionController: ObservableObject {
             }
         case .subagent(let sub):
             Self.applySubagentEvent(sub, runs: &subagents, streamBuffer: &streamBuffer, messages: &chatMessages)
-            liveThinking = ""
         case .system(let s):
             if s.contains("压缩") {
                 showCompactTip(s, isError: Self.systemLooksLikeError(s))
@@ -1757,7 +1784,6 @@ final class SessionController: ObservableObject {
         case .error(let e):
             flushStreamBuffer()
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
-            liveThinking = ""
             appendSystem(Self.compactError(e), isError: true)
             pendingAsks = []
             compactTipID = nil
@@ -1767,7 +1793,6 @@ final class SessionController: ObservableObject {
         case .done:
             flushStreamBuffer()
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .done)
-            liveThinking = ""
             // A turn that ended cannot still be waiting on a question.
             pendingAsks = []
             compactTipID = nil
@@ -1826,6 +1851,28 @@ final class SessionController: ObservableObject {
         let afterLastUser = messages.lastIndex(where: { $0.role == .user }).map { $0 + 1 } ?? 0
         let turnAlreadyStamped = messages[afterLastUser...].contains { $0.turnStartedAt != nil }
         return ChatMessage(role: .assistant, text: "", turnStartedAt: turnAlreadyStamped ? nil : startedAt)
+    }
+
+    /// 把新到的一块思考折进预览。新的一段整段换上；同一段里的后续小块接在后面。
+    /// 整段正文若已经以当前预览开头，说明这是增量的完整版，直接换上，不再拼一份。
+    private static func foldedThinking(_ current: String, _ think: String, newEpisode: Bool) -> String {
+        if newEpisode || current.isEmpty || think.hasPrefix(current) {
+            return think
+        }
+        return current + think
+    }
+
+    /// 这一轮里最新的一段思考。缓冲上的是正在长的那一段；工具把它折进消息之后，
+    /// 缓冲就空了，改从最后一条用户消息之后往回找。
+    private static func latestEpisodeThinking(buffer: ChatMessage?, messages: [ChatMessage]) -> String {
+        if let thinking = buffer?.thinking, !thinking.isEmpty {
+            return thinking
+        }
+        let start = messages.lastIndex(where: { $0.role == .user }).map { $0 + 1 } ?? 0
+        for message in messages[start...].reversed() where !message.thinking.isEmpty {
+            return message.thinking
+        }
+        return ""
     }
 
     /// 后台对话的回合起点：它没有 workspace 级的 `turnStartedAt`，但一条回合总是紧跟在

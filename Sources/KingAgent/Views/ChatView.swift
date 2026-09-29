@@ -630,17 +630,17 @@ struct ChatView: View {
             // 准备期间消息区整个被 PreparingConversationOverlay 盖住，输入框上方不再重复一行
             // 同样的文案；等待优先于「Agent 运行中」——切回一段正在跑后台回合的对话时，连接和
             // 持久会话都还没恢复，这时候报「正在跑」是假的。
-            if agentRunning {
-                // 钉在输入框上方，不随消息滚动。判据取「这一轮还没结束」而不是思考流是否非空：
-                // 工具调用、正文流式输出期间 liveThinking 都是空的，只有按回合常驻，
-                // 用户才一眼知道还在跑。
-                AgentRunningView(thinking: session.liveThinking)
+            if agentRunning || !session.liveThinking.isEmpty {
+                // 钉在输入框上方，不随消息滚动。机器人只在这一轮还没结束时出现；
+                // 思考文字留到下一次发送，切走再切回也还在。
+                AgentRunningView(thinking: session.liveThinking, isRunning: agentRunning)
                     .padding(.bottom, 8)
                     .frame(maxWidth: columnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.trailing, scrollerInset)
                     .reservedChatColumn(trailing: trailingReserve)
-            } else if session.recapIsPending {
+            }
+            if !agentRunning, session.recapIsPending {
                 // 摘要是主动要来的，正文回来前没有任何东西长在时间线上；不给个提示，用户
                 // 点了刷新会以为按钮坏了。摘要只在 grok 对话出现，所以这里不需要再判 Agent。
                 HStack(spacing: 6) {
