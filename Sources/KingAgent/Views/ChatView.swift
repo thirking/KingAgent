@@ -1007,6 +1007,7 @@ private struct TranscriptRows: View, Equatable {
 
     /// Merge consecutive Agent/tool messages into one turn bubble so tools stay in one process.
     private var chatRows: [ChatRow] {
+        let visible = visibleMessages
         var rows: [ChatRow] = []
         var turn: [ChatMessage] = []
 
@@ -1018,7 +1019,29 @@ private struct TranscriptRows: View, Equatable {
             turn = []
         }
 
-        for message in visibleMessages {
+        /// 下一条用户消息之前还有没有本轮的 Agent 内容。
+        ///
+        /// 回合结束时 `turnFinishedAt` 已经写在前半段上。只看「还在跑」的话，夹在
+        /// 「我先查一下」和结案陈词之间的 notice 会被当成边界：前半句单独成段，
+        /// 工具和结案陈词落到一个没有起点的气泡里，过程区展开入口就没了。
+        func agentContentFollows(_ index: Int) -> Bool {
+            var next = index + 1
+            while next < visible.count {
+                let message = visible[next]
+                if message.isRecap == true { return false }
+                if message.isTip || message.isNotice == true {
+                    next += 1
+                    continue
+                }
+                if message.role == .assistant || message.role == .tool || message.subagent != nil {
+                    return true
+                }
+                return false
+            }
+            return false
+        }
+
+        for (index, message) in visible.enumerated() {
             if message.isRecap == true {
                 flushTurn()
                 rows.append(.recap(message))
@@ -1027,11 +1050,11 @@ private struct TranscriptRows: View, Equatable {
             // A subagent card belongs to the turn that spawned it: splitting there would
             // repeat the "Agent" header around every card.
             //
-            // Tip/notice 只吸收进「还在跑」的回合（如 claude-code 的 unrecognized_model）：
-            // 拆开会把一轮切成两个都带「已处理」的气泡。跑完之后的状态胶囊（推送结果等）
-            // 仍然是独立行。
+            // 还在跑，或者这条提示后面还有本轮的 Agent 内容，都收进当前回合。
+            // 跑完之后、后面不再有 Agent 内容的状态胶囊（推送结果等）仍然是独立行。
             if message.isTip || message.isNotice == true {
-                if turn.contains(where: { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }) {
+                let running = turn.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
+                if !turn.isEmpty && (running || agentContentFollows(index)) {
                     turn.append(message)
                 } else {
                     flushTurn()
@@ -1598,8 +1621,9 @@ struct AgentTurnBubble: View, Equatable {
     }
 
     /// 有起点、还没有终点：这一轮正在跑，过程区要开着。
+    /// 按单条消息看。前半段若被一次过早的收尾写上了终点，后半段仍开着时整轮还在跑。
     private static func turnIsRunning(_ messages: [ChatMessage]) -> Bool {
-        messages.contains { $0.turnStartedAt != nil } && !messages.contains { $0.turnFinishedAt != nil }
+        messages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
     }
 
     /// Identity comes from position, not content. A streaming token rewrites the text on every
@@ -1651,10 +1675,15 @@ struct AgentTurnBubble: View, Equatable {
         return out
     }
 
-    /// 本轮处理的起止时刻。起点挂在回合的第一条消息上，终点在回合收尾时写回同一条。
+    /// 本轮处理的起止时刻。起点取第一条打点的消息。
+    /// 终点取最晚的那一个：进程重拉时，空的前半段会先被写上一个很短的终点，
+    /// 真正的收尾在后面那条上。只要还有一条打了点却没写完，整轮就还在跑。
     private var turned: (start: Date, end: Date?)? {
         guard let start = messages.compactMap(\.turnStartedAt).first else { return nil }
-        return (start, messages.compactMap(\.turnFinishedAt).first)
+        if messages.contains(where: { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }) {
+            return (start, nil)
+        }
+        return (start, messages.compactMap(\.turnFinishedAt).max())
     }
 
     /// 结案陈词是**末尾**那一段正文；它前面的全部（思考、工具、中途说明）都属于「过程」。

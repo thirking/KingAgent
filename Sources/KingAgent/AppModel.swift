@@ -1591,11 +1591,7 @@ final class SessionController: ObservableObject {
             }
             snap.streamBuffer?.text += text
             if let buf = snap.streamBuffer {
-                if let last = snap.chatMessages.last, last.role == .assistant, last.id == buf.id {
-                    snap.chatMessages[snap.chatMessages.count - 1] = buf
-                } else {
-                    snap.chatMessages.append(buf)
-                }
+                Self.placeBuffer(buf, in: &snap.chatMessages)
             }
         case .thinking(let think):
             if snap.streamBuffer == nil {
@@ -1711,11 +1707,7 @@ final class SessionController: ObservableObject {
             streamBuffer?.text += text
             liveThinking = ""
             if let buf = streamBuffer {
-                if let last = chatMessages.last, last.role == .assistant, last.id == buf.id {
-                    chatMessages[chatMessages.count - 1] = buf
-                } else {
-                    chatMessages.append(buf)
-                }
+                Self.placeBuffer(buf, in: &chatMessages)
             }
         case .thinking(let think):
             if streamBuffer == nil { streamBuffer = Self.makeTurnBuffer(turnStartedAt, in: chatMessages) }
@@ -1826,9 +1818,14 @@ final class SessionController: ObservableObject {
     ///
     /// 起点只挂在回合第一条上：中途 tip/notice 之后重建缓冲区若再打一份，界面会把前后
     /// 两段当成两个回合，画出两份「已处理」。
+    ///
+    /// 判据必须限定在**本轮**（最后一条用户消息之后）。扫整条会话的话，前面轮次留下的
+    /// 起点会让本轮重建的缓冲区永远拿不到起点——「工具调用前先说过一句话」的回合就
+    /// 会在界面上被切成两段，前一段被判成独立一轮。
     private static func makeTurnBuffer(_ startedAt: Date?, in messages: [ChatMessage]) -> ChatMessage {
-        let stamp = messages.contains(where: { $0.turnStartedAt != nil }) ? nil : startedAt
-        return ChatMessage(role: .assistant, text: "", turnStartedAt: stamp)
+        let afterLastUser = messages.lastIndex(where: { $0.role == .user }).map { $0 + 1 } ?? 0
+        let turnAlreadyStamped = messages[afterLastUser...].contains { $0.turnStartedAt != nil }
+        return ChatMessage(role: .assistant, text: "", turnStartedAt: turnAlreadyStamped ? nil : startedAt)
     }
 
     /// 后台对话的回合起点：它没有 workspace 级的 `turnStartedAt`，但一条回合总是紧跟在
@@ -1875,16 +1872,26 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// 缓冲区落盘：按身份找它自己那条，不看位置。
+    ///
+    /// 缓冲区在 `sendPrompt` 里就带着起点进了数组（「已处理 Ns」要从发送起跳）。此后
+    /// notice / 「会话已就绪」这类系统消息会插在它和正文之间，正文到达时它已不是最后
+    /// 一条。只认「最后一条」会把同一个对象又 append 一份，留下最初那份空副本——界面
+    /// 就为一个没有正文的空回合再画一次「已处理」。
+    private static func placeBuffer(_ buf: ChatMessage, in messages: inout [ChatMessage]) {
+        if let idx = messages.lastIndex(where: { $0.id == buf.id }) {
+            messages[idx] = buf
+        } else {
+            messages.append(buf)
+        }
+    }
+
     /// Visible text becomes its own Agent bubble; thinking-only buffers are folded into the previous Agent message.
     private static func publishStreamBuffer(streamBuffer: inout ChatMessage?, messages: inout [ChatMessage]) {
         guard let buf = streamBuffer else { return }
         streamBuffer = nil
         if !buf.text.isEmpty {
-            if let last = messages.last, last.id == buf.id {
-                messages[messages.count - 1] = buf
-            } else {
-                messages.append(buf)
-            }
+            placeBuffer(buf, in: &messages)
             return
         }
         guard !buf.thinking.isEmpty else { return }
@@ -1912,11 +1919,7 @@ final class SessionController: ObservableObject {
         messages: inout [ChatMessage]
     ) {
         if let buf = streamBuffer, !buf.text.isEmpty {
-            if let last = messages.last, last.id == buf.id {
-                messages[messages.count - 1] = buf
-            } else {
-                messages.append(buf)
-            }
+            placeBuffer(buf, in: &messages)
             streamBuffer = nil
             attachToolStart(id: id, name: name, input: input, turnStartedAt: turnStartedAt, to: &messages)
             return
