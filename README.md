@@ -76,6 +76,20 @@ open Package.swift
 - Claude 远程会话使用 `--dangerously-skip-permissions`，请只连可信主机
 - 模型配置写入会覆盖远程对应字段，保存前可在界面预览当前配置
 
+## 验证
+
+停止行为的本地回归验证（使用模拟 Agent，无需 SSH 主机）：
+
+```bash
+python3 scripts/verify_agent_stop.py
+```
+
+覆盖远端进程与工具子进程终止、迟到输出隔离、停止后重发、启动中取消、停止失败重试、启动/停止期间切换对话，以及状态目录权限校验。测试使用独立的应用数据目录，不读写现有聊天记录。
+
+Unix 端同时按进程树和继承的运行标识清理脱离进程组的工具；Windows 端使用 Job Object 管理工具子进程。Windows 原生回归可在目标主机的仓库目录执行 `python scripts/tests/verify_remote_agent_process.py`，macOS 上会跳过该项。
+
+远端运行状态保存在 `~/.kingagent/runs/`，Unix 下该目录必须由当前用户拥有且只允许该用户访问。
+
 ## 项目结构
 
 ```

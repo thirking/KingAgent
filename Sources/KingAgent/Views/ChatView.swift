@@ -588,7 +588,7 @@ struct ChatView: View {
     }
 
     private var agentRunning: Bool {
-        session.isAgentBusy || turnStillOpen
+        session.isAgentBusy || session.isAgentStopping || turnStillOpen
     }
 
     private var canSend: Bool {
@@ -931,12 +931,17 @@ struct ChatView: View {
                 Button {
                     Task { await session.stopAgent() }
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.red)
+                    if session.isAgentStopping {
+                        ProgressView().controlSize(.small).frame(width: 28, height: 28)
+                    } else {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.red)
+                    }
                 }
                 .buttonStyle(.plain)
-                .help("停止 Agent")
+                .disabled(session.isAgentStopping)
+                .help(session.isAgentStopping ? "正在停止 Agent…" : "停止 Agent")
             } else {
                 Button {
                     submitComposer()

@@ -1,8 +1,15 @@
 import Foundation
+import Darwin
 
 /// Streams remote CLI agent output as structured events.
 /// Primary multi-turn path: Claude Code `--input-format stream-json --output-format stream-json`.
 actor AgentBridge {
+    enum StartError: LocalizedError {
+        case missingSession
+
+        var errorDescription: String? { "原 Claude 会话不存在" }
+    }
+
     private let ssh: SSHClient
     private let profile: HostProfile
     private let agentKind: AgentKind
@@ -12,6 +19,12 @@ actor AgentBridge {
     private var sessionId: String?
     private var isRunning = false
     private var isPersistent = false
+    private var generation = UUID()
+    private var remoteRunID: UUID?
+    private var stopTask: Task<Bool, Never>?
+    private(set) var stopError: String?
+    private var startingGeneration: UUID?
+    private var missingResumeSession = false
     /// grok 单发命令要注入的代理。官方登录的推理端点在部分网络必须代理才可达，而 grok
     /// 对连接失败是零输出的静默重试——不注入时界面就是无限「没有回复」。由会话在发送前
     /// 同步（用户改了代理立即生效），对 claude / codex 无意义。
@@ -66,8 +79,6 @@ actor AgentBridge {
     private static let contextPublishInterval: Duration = .milliseconds(400)
 
     private let ioQueue = DispatchQueue(label: "kingagent.agent.io")
-    private let stdoutSplitter = LineSplitter()
-    private let stderrSplitter = LineSplitter()
     /// Events waiting to be delivered in order; see `emit(_:)`.
     private var pendingEvents: [RemoteAgentEvent] = []
     private var eventPump: Task<Void, Never>?
@@ -83,15 +94,15 @@ actor AgentBridge {
     private nonisolated let stdoutChain = LineChain()
     private nonisolated let stderrChain = LineChain()
 
-    private nonisolated func enqueueStdout(_ lines: [String]) {
+    private nonisolated func enqueueStdout(_ lines: [String], generation: UUID) {
         stdoutChain.append(lines) { [weak self] batch in
-            await self?.handleStdoutLines(batch)
+            await self?.handleStdoutLines(batch, generation: generation)
         }
     }
 
-    private nonisolated func enqueueStderr(_ lines: [String]) {
+    private nonisolated func enqueueStderr(_ lines: [String], generation: UUID, lost: Int) {
         stderrChain.append(lines) { [weak self] batch in
-            await self?.handleStderrLines(batch)
+            await self?.handleStderrLines(batch, generation: generation, lost: lost)
         }
     }
 
@@ -143,17 +154,26 @@ actor AgentBridge {
         grokModelSlug: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
+        try Task.checkCancellation()
         if isRunning { return }
+        let runID = try beginRun()
+        startingGeneration = runID
+        missingResumeSession = false
+        defer {
+            if process == nil, generation == runID { remoteRunID = nil }
+            if startingGeneration == runID { startingGeneration = nil }
+        }
         self.onEvent = onEvent
         self.pendingEffort = effort
         self.pendingGrokModelSlug = grokModelSlug
-        if let resumeSessionID, !resumeSessionID.isEmpty {
-            sessionId = resumeSessionID
-        }
+        sessionId = resumeSessionID.flatMap { $0.isEmpty ? nil : $0 }
 
         let remoteCommand = await buildLaunchCommand(resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor)
+        try checkRun(runID)
         let cwd = resolveWorkdir(workdir)
-        let proc = try await ssh.makeExecProcess(remoteCommand, cwd: cwd, forceTTY: false)
+        let command = RemoteAgentProcess.launchCommand(remoteCommand, id: runID, kind: await ssh.shellKind)
+        let proc = try await ssh.makeExecProcess(command, cwd: cwd, forceTTY: false)
+        try checkRun(runID)
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -172,8 +192,7 @@ actor AgentBridge {
         unmeasuredChars = 0
         lastContextPublishAt = nil
         subagentToolUseIDs.removeAll()
-        stdoutSplitter.reset()
-        stderrSplitter.reset()
+        reportedUndecodableLines = 0
         resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
@@ -182,19 +201,40 @@ actor AgentBridge {
         if agentKind == .grok {
             do {
                 // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
-                try await grokHandshake(cwd: try await grokAbsoluteCwd(cwd), resumeSessionID: resumeSessionID)
+                let absoluteCwd = try await grokAbsoluteCwd(cwd)
+                try checkRun(runID)
+                try await grokHandshake(cwd: absoluteCwd, resumeSessionID: resumeSessionID, generation: runID)
+                try checkRun(runID)
                 grokLaunchedProxy = grokProxyURL
                 grokLaunchedConfig = grokConfigToken
             } catch {
-                stop()
+                guard generation == runID else { throw CancellationError() }
+                await stop()
                 throw error
             }
         } else {
             try await Task.sleep(nanoseconds: 800_000_000)
+            try checkRun(runID)
             if !isRunning {
+                if missingResumeSession { throw StartError.missingSession }
                 throw SSHError.processFailed("远程 Agent 进程已退出，请查看系统消息")
             }
         }
+        try checkRun(runID)
+    }
+
+    private func beginRun() throws -> UUID {
+        guard stopTask == nil, remoteRunID == nil else {
+            throw SSHError.processFailed("上一 Agent 进程尚未停止，请重试停止")
+        }
+        generation = UUID()
+        remoteRunID = generation
+        return generation
+    }
+
+    private func checkRun(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard generation == id else { throw CancellationError() }
     }
 
     private func resolveWorkdir(_ workdir: String?) -> String? {
@@ -212,6 +252,7 @@ actor AgentBridge {
     /// Only claude takes a `uuid` on the user message; the other kinds return nil.
     @discardableResult
     func send(_ text: String, images: [AttachedImage] = []) async throws -> String? {
+        try Task.checkCancellation()
         guard isRunning, processAlive, let stdinHandle else {
             throw SSHError.notConnected("agent 流式会话未运行")
         }
@@ -267,12 +308,18 @@ actor AgentBridge {
         workdir: String? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
+        try Task.checkCancellation()
+        let runID = try beginRun()
+        defer { if process == nil, generation == runID { remoteRunID = nil } }
         self.onEvent = onEvent
         lastCallTokens = nil
         provisionalCallTokens = nil
         unmeasuredChars = 0
         let cmd = await buildOneShotCommand(prompt: prompt)
-        let proc = try await ssh.makeExecProcess(cmd, cwd: resolveWorkdir(workdir), forceTTY: false)
+        try checkRun(runID)
+        let command = RemoteAgentProcess.launchCommand(cmd, id: runID, kind: await ssh.shellKind)
+        let proc = try await ssh.makeExecProcess(command, cwd: resolveWorkdir(workdir), forceTTY: false)
+        try checkRun(runID)
         let stdout = Pipe()
         let stderr = Pipe()
         proc.standardOutput = stdout
@@ -284,8 +331,7 @@ actor AgentBridge {
         isPersistent = false
         contextWindow = nil
         subagentToolUseIDs.removeAll()
-        stdoutSplitter.reset()
-        stderrSplitter.reset()
+        reportedUndecodableLines = 0
         resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
@@ -300,6 +346,7 @@ actor AgentBridge {
                 cont.resume()
             }
         }
+        try checkRun(runID)
         if isCurrent(proc) { await handleExit(proc.terminationStatus) }
     }
 
@@ -335,7 +382,9 @@ actor AgentBridge {
         return kind == .powershell ? checkpoints + base : checkpoints + "exec " + base
     }
 
-    func stop() {
+    @discardableResult
+    func stop() async -> Bool {
+        if let stopTask { return await stopTask.value }
         if agentKind == .grok, let sid = sessionId, grokPromptRPCID != nil {
             try? writeJSONRPC([
                 "jsonrpc": "2.0",
@@ -347,22 +396,56 @@ actor AgentBridge {
         grokPromptRPCID = nil
         grokLaunchedProxy = nil
         launchedEffort = nil
+        let runID = remoteRunID
+        let oldProcess = process
+        generation = UUID()
+        onEvent = nil
+        pendingEvents.removeAll()
+        process = nil
+        isRunning = false
+        isPersistent = false
         if let stdinHandle {
             try? stdinHandle.close()
         }
         stdinHandle = nil
-        if let process, process.isRunning {
-            process.interrupt()
+        let task = Task { await self.finishStop(runID: runID, process: oldProcess) }
+        stopTask = task
+        let stopped = await task.value
+        stopTask = nil
+        return stopped
+    }
+
+    private func finishStop(runID: UUID?, process: Process?) async -> Bool {
+        stopError = nil
+        if let runID {
+            do {
+                let command = RemoteAgentProcess.stopCommand(id: runID, kind: await ssh.shellKind)
+                _ = try await ssh.run(command, timeout: 15)
+                remoteRunID = nil
+            } catch {
+                // 保留 runID，用户可重试；不能把「SSH 已断」当成「远端已经停止」。
+                stopError = error.localizedDescription
+            }
         }
-        process = nil
-        isRunning = false
-        isPersistent = false
+        if let process, process.isRunning {
+            process.terminate()
+            for _ in 0..<10 {
+                if !process.isRunning { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+        await waitForEventPump()
+        return stopError == nil
     }
 
     // MARK: - Non-blocking process I/O
 
     private func attachIO(proc: Process, stdout: FileHandle, stderr: FileHandle) {
         let bridge = self
+        let generation = generation
+        let stdoutSplitter = LineSplitter()
+        let stderrSplitter = LineSplitter()
 
         stdout.readabilityHandler = { fh in
             let data = fh.availableData
@@ -370,9 +453,9 @@ actor AgentBridge {
                 fh.readabilityHandler = nil
                 return
             }
-            let lines = bridge.stdoutSplitter.append(data)
+            let lines = stdoutSplitter.append(data)
             guard !lines.isEmpty else { return }
-            bridge.enqueueStdout(lines)
+            bridge.enqueueStdout(lines, generation: generation)
         }
         stderr.readabilityHandler = { fh in
             let data = fh.availableData
@@ -380,9 +463,9 @@ actor AgentBridge {
                 fh.readabilityHandler = nil
                 return
             }
-            let lines = bridge.stderrSplitter.append(data)
+            let lines = stderrSplitter.append(data)
             guard !lines.isEmpty else { return }
-            bridge.enqueueStderr(lines)
+            bridge.enqueueStderr(lines, generation: generation, lost: stderrSplitter.undecodableLines)
         }
 
         proc.terminationHandler = { p in
@@ -482,18 +565,20 @@ actor AgentBridge {
     /// Lines from one pipe read, handled in the order they arrived. Text chunks are
     /// position-dependent — reordering them splices the reply — so the batch is drained
     /// sequentially rather than as independent tasks.
-    private func handleStdoutLines(_ lines: [String]) async {
+    private func handleStdoutLines(_ lines: [String], generation: UUID) async {
         for line in lines {
-            await handleStdoutLine(line)
+            guard self.generation == generation else { return }
+            await handleStdoutLine(line, generation: generation)
         }
     }
 
-    private func handleStdoutLine(_ line: String) async {
+    private func handleStdoutLine(_ line: String, generation: UUID) async {
         if agentKind == .grok {
-            await handleGrokLine(line)
+            await handleGrokLine(line, generation: generation)
             return
         }
         let parsed = await Self.parseAgentEvents(line, kind: agentKind)
+        guard self.generation == generation else { return }
         // A parked `can_use_tool` request blocks the turn until it is answered, so it is dealt
         // with before anything else on the line.
         if let request = parsed.permissionRequest {
@@ -666,7 +751,7 @@ actor AgentBridge {
         return path
     }
 
-    private func grokHandshake(cwd: String, resumeSessionID: String? = nil) async throws {
+    private func grokHandshake(cwd: String, resumeSessionID: String? = nil, generation: UUID) async throws {
         grokRPCID = 1
         grokPromptRPCID = nil
         let initResult = try await grokRPC("initialize", params: [
@@ -677,6 +762,7 @@ actor AgentBridge {
             ],
             "clientCapabilities": [:] as [String: Any],
         ], timeout: .seconds(45))
+        try checkRun(generation)
         let methods = initResult["authMethods"] as? [[String: Any]] ?? []
         if methods.contains(where: { ($0["id"] as? String) == "cached_token" }) {
             _ = try? await grokRPC(
@@ -684,6 +770,7 @@ actor AgentBridge {
                 params: ["methodId": "cached_token"],
                 timeout: .seconds(12)
             )
+            try checkRun(generation)
         }
         // 思考档位不走 `_meta`：Grok 把它做成了 `grok agent --effort <level>`
         // （别名 `--reasoning-effort`，见 `grok agent --help`），在 spawn 时拼进命令行。
@@ -701,13 +788,15 @@ actor AgentBridge {
             resumed["sessionId"] = resumeSessionID
             for method in ["session/resume", "session/load"] {
                 if let result = try? await grokRPC(method, params: resumed, timeout: .seconds(45)) {
+                    try checkRun(generation)
                     sessionId = resumeSessionID
                     if let window = GrokACP.contextWindow(fromSessionNew: result) {
                         contextWindow = window
                     }
-                    await pinGrokModelIfNeeded()
+                    await pinGrokModelIfNeeded(generation: generation)
                     return
                 }
+                try checkRun(generation)
             }
             // 恢复失败**不再回退 `session/new`**。以前那条兜底会静默丢掉原会话：新 id 被写回
             // 对话覆盖掉旧的，用户只看到「能继续聊」，而上下文已经换了另一间空房子。
@@ -718,6 +807,7 @@ actor AgentBridge {
             throw SSHError.processFailed("无法恢复 Grok 会话 \(resumeSessionID)")
         }
         let created = try await grokRPC("session/new", params: params, timeout: .seconds(45))
+        try checkRun(generation)
         guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
             throw SSHError.processFailed("Grok ACP session/new 没有返回 sessionId")
         }
@@ -725,7 +815,8 @@ actor AgentBridge {
         if let window = GrokACP.contextWindow(fromSessionNew: created) {
             contextWindow = window
         }
-        await pinGrokModelIfNeeded()
+        await pinGrokModelIfNeeded(generation: generation)
+        try checkRun(generation)
         emit(.system("会话已就绪 · \(sid.prefix(8))"))
     }
 
@@ -734,7 +825,7 @@ actor AgentBridge {
     /// `session/new` 用的是进程启动时的 `[models].default`，`session/resume` 则沿用会话自己
     /// 记下的模型。只改 config.toml 不通知这次会话的话，界面已经选了渠道模型，请求仍走官方。
     /// 老版本没有 `session/set_model` 时再试标准的 `session/set_config_option`。
-    private func pinGrokModelIfNeeded() async {
+    private func pinGrokModelIfNeeded(generation: UUID) async {
         guard let slug = pendingGrokModelSlug, !slug.isEmpty,
               let sid = sessionId, !sid.isEmpty else { return }
         pendingGrokModelSlug = nil
@@ -748,6 +839,7 @@ actor AgentBridge {
         ]
         var lastError = ""
         for (method, params) in attempts {
+            guard self.generation == generation, !Task.isCancelled else { return }
             do {
                 _ = try await grokRPC(method, params: params, timeout: .seconds(12))
                 return
@@ -755,6 +847,7 @@ actor AgentBridge {
                 lastError = error.localizedDescription
             }
         }
+        guard self.generation == generation, !Task.isCancelled else { return }
         emit(.system("切换模型失败：\(lastError)"))
     }
 
@@ -763,9 +856,11 @@ actor AgentBridge {
         params: [String: Any],
         timeout: Duration
     ) async throws -> [String: Any] {
+        try Task.checkCancellation()
         let id = grokRPCID
         grokRPCID += 1
         let key = String(id)
+        let generation = generation
         return try await withCheckedThrowingContinuation { cont in
             grokPendingRPC[key] = cont
             do {
@@ -782,6 +877,7 @@ actor AgentBridge {
             }
             Task {
                 try await Task.sleep(for: timeout)
+                guard self.generation == generation else { return }
                 timeoutGrokRPC(key)
             }
         }
@@ -855,7 +951,7 @@ actor AgentBridge {
         return false
     }
 
-    private func handleGrokLine(_ line: String) async {
+    private func handleGrokLine(_ line: String, generation: UUID) async {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             if !line.hasPrefix("{") && !line.hasPrefix("[") {
@@ -895,6 +991,7 @@ actor AgentBridge {
         }
 
         let parsed = await Self.parseGrokEvents(obj, raw: line)
+        guard self.generation == generation else { return }
         publishContextUsage(from: parsed)
         if parsed.events.isEmpty { return }
         for event in parsed.events {
@@ -1083,11 +1180,12 @@ actor AgentBridge {
     ///
     /// A line that arrived but never decoded is a lost frame — report the count once per
     /// batch so a corrupt stream is visible instead of silently short.
-    private func handleStderrLines(_ lines: [String]) async {
+    private func handleStderrLines(_ lines: [String], generation: UUID, lost: Int) async {
         for line in lines {
+            guard self.generation == generation else { return }
             await handleStderrLine(line)
         }
-        let lost = stderrSplitter.undecodableLines
+        guard self.generation == generation else { return }
         if lost > reportedUndecodableLines {
             reportedUndecodableLines = lost
             // 文案要命中 `SessionController.shouldShowSystemMessage` 的关键词白名单（「失败」），
@@ -1107,6 +1205,11 @@ actor AgentBridge {
               cleaned != "Line |",
               !cleaned.hasPrefix("~~~~"),
               !cleaned.contains("ssh-cmd-") else { return }
+        if agentKind == .claude, startingGeneration == generation, sessionId != nil,
+           cleaned.lowercased().hasPrefix("no conversation found with session id:") {
+            missingResumeSession = true
+            return
+        }
         // Grok ACP keeps the process alive across turns. A stderr line must not
         // look like a turn failure — that would clear the ask panel and busy state.
         if agentKind == .grok {
@@ -1126,13 +1229,16 @@ actor AgentBridge {
     }
 
     private func handleExit(_ status: Int32) async {
+        process = nil
+        remoteRunID = nil
         isRunning = false
         isPersistent = false
         grokLaunchedProxy = nil
         launchedEffort = nil
         grokPromptRPCID = nil
         failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
-        emit(.done)
+        // 启动失败由 start 的调用方处理；恢复失效后重建会话仍属于同一个回合。
+        if startingGeneration != generation { emit(.done) }
         // 单次调用在进程退出后立刻返回。若不等泵把 .done 送到界面，调用方会先清掉
         // isAgentBusy，回合计时却还停在「运行中」。
         await waitForEventPump()

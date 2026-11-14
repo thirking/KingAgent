@@ -30,6 +30,7 @@ struct ConversationWorkspace {
     var composerText: String = ""
     var composerImages: [AttachedImage] = []
     var isAgentBusy = false
+    var isAgentStopping = false
     var bridgeIsStarted = false
     var remotePath: String = "~"
     var files: [RemoteFileEntry] = []
@@ -104,6 +105,7 @@ final class SessionController: ObservableObject {
     @Published var isAgentBusy = false {
         didSet { mirrorBusyState() }
     }
+    @Published private(set) var isAgentStopping = false
     /// Slash command names reported by the remote Claude `system/init` payload.
     @Published var remoteSlashCommandNames: [String] = []
     /// 输入框上方预览的最新一段思考。回合结束后还留着，下一次发送才清。
@@ -240,6 +242,7 @@ final class SessionController: ObservableObject {
     private static let persistMinInterval: Duration = .milliseconds(500)
     private var workspaces: [UUID: ConversationWorkspace] = [:]
     private var hostSSH: [UUID: SSHClient] = [:]
+    private var sendTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var connectingHostIDs: Set<UUID> = []
     /// Published mirror of hostSSH keys so sidebar status refreshes without a workspace change.
     @Published private(set) var connectedHostIDs: Set<UUID> = []
@@ -540,6 +543,7 @@ final class SessionController: ObservableObject {
             composerText: composerText,
             composerImages: composerImages,
             isAgentBusy: isAgentBusy,
+            isAgentStopping: isAgentStopping,
             bridgeIsStarted: bridgeIsStarted,
             remotePath: remotePath,
             files: files,
@@ -599,6 +603,7 @@ final class SessionController: ObservableObject {
         composerText = s.composerText
         composerImages = s.composerImages
         isAgentBusy = s.isAgentBusy
+        isAgentStopping = s.isAgentStopping
         bridgeIsStarted = s.bridgeIsStarted
         remotePath = s.remotePath
         // 缓存里还是占位的 `~` 时先用项目目录顶上：文件页立刻显示对的地方，而不是先闪一下
@@ -1101,6 +1106,7 @@ final class SessionController: ObservableObject {
         defer { try? fm.removeItem(at: localDir) }
 
         for img in images {
+            try Task.checkCancellation()
             let name = "paste-\(img.id.uuidString.prefix(8)).\(img.fileExtension)"
             let localURL = localDir.appendingPathComponent(name)
             try img.data.write(to: localURL)
@@ -1117,12 +1123,37 @@ final class SessionController: ObservableObject {
     }
 
     func sendPrompt(_ text: String) async {
+        guard let conversationID = selectedConversationID,
+              sendTasks[conversationID] == nil, !isAgentBusy, !isAgentStopping else { return }
+        let id = UUID()
+        let task = Task { await self.performSendPrompt(text, conversationID: conversationID) }
+        sendTasks[conversationID] = (id, task)
+        await task.value
+        if sendTasks[conversationID]?.id == id { sendTasks[conversationID] = nil }
+    }
+
+    private func performSendPrompt(_ text: String, conversationID: UUID) async {
+        guard !Task.isCancelled, selectedConversationID == conversationID else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = composerImages
         guard !trimmed.isEmpty || !images.isEmpty else { return }
         guard let bridge, let ssh else {
             appendSystem("尚未连接 Agent，请先连接主机", isError: true)
             return
+        }
+        isAgentBusy = true
+        var turnStarted = false
+        defer {
+            if !turnStarted, !Task.isCancelled {
+                if selectedConversationID == conversationID {
+                    isAgentBusy = false
+                    saveWorkspaceIfNeeded()
+                } else if var workspace = workspaces[conversationID] {
+                    workspace.isAgentBusy = false
+                    workspaces[conversationID] = workspace
+                    setBusy(false, conversationID: conversationID)
+                }
+            }
         }
         // 切回对话时补读的目录还可能在路上，此时 remotePath 仍是保留的占位 `~`：照它拉起
         // 的会话会落在 home 而不是项目里。发送前现查一次。
@@ -1131,8 +1162,10 @@ final class SessionController: ObservableObject {
            let cmd = ShellQuoting.cdPwdCommand(for: project, kind: await ssh.shellKind) {
             let expanded = (try? await ssh.run(cmd))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !Task.isCancelled, selectedConversationID == conversationID else { return }
             remotePath = expanded.isEmpty ? project : expanded
         }
+        guard !Task.isCancelled, selectedConversationID == conversationID else { return }
         composerText = ""
         composerImages = []
 
@@ -1142,6 +1175,7 @@ final class SessionController: ObservableObject {
             do {
                 remotePaths = try await uploadImages(images)
             } catch {
+                guard !Task.isCancelled, selectedConversationID == conversationID else { return }
                 chatMessages.append(ChatMessage(role: .user, text: trimmed, images: images))
                 appendSystem("图片上传失败: \(error.localizedDescription)", isError: true)
                 isAgentBusy = false
@@ -1149,6 +1183,7 @@ final class SessionController: ObservableObject {
                 return
             }
         }
+        guard !Task.isCancelled, selectedConversationID == conversationID else { return }
 
         let pathNote = remotePaths
             .map { "图片文件（请直接读取/查看内容，不要只当作文件名）: \($0)" }
@@ -1167,7 +1202,7 @@ final class SessionController: ObservableObject {
            let conv = store.conversation(id: cid), conv.title == "新对话" {
             store.renameConversation(id: cid, title: String(titleSource.prefix(24)))
         }
-        isAgentBusy = true
+        turnStarted = true
         liveThinking = ""
         let turnStart = Date()
         turnStartedAt = turnStart
@@ -1185,100 +1220,153 @@ final class SessionController: ObservableObject {
             }
         }
 
+        // 后面的每个 await 都可能切换对话，运行参数必须属于发起发送的那一份工作区。
+        let kind = agentKind
+        let workdir = remotePath
+        let effort = effortArgument
+        let proxy = modelSettings?.grokEffectiveProxyURL
+        let configToken = grokConfigToken
+        let modelSlug = grokModelSlug
+        let conversation = store?.conversation(id: conversationID)
+        let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
         do {
-            switch agentKind {
-            case .claude:
-                // --effort 也是启动参数：只是「该传什么」变了不够，旧进程还拿着旧值。
-                // 与 grok 代理同一套做法——重拉进程，靠 --resume 接回上下文。
-                if await bridge.effortMismatched(effortArgument) {
-                    await bridge.stop()
-                    bridgeIsStarted = false
+            if kind == .codex {
+                try await bridge.runOnce(prompt: outboundText, workdir: workdir, onEvent: onEvent)
+            } else {
+                await bridge.setGrokProxy(proxy)
+                await bridge.setGrokConfigToken(configToken)
+                let proxyStale = await bridge.grokProxyMismatched
+                let effortStale = await bridge.effortMismatched(effort)
+                let configStale = await bridge.grokConfigMismatched
+                if proxyStale || effortStale || configStale {
+                    guard await bridge.stop() else {
+                        throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
+                    }
                 }
-                let alive = await bridge.processAlive
-                if !bridgeIsStarted || !alive {
-                    await startPersistentClaude()
+                try Task.checkCancellation()
+                do {
+                    try await bridge.start(workdir: workdir, resumeSessionID: resumeID,
+                                           effort: effort, grokModelSlug: modelSlug, onEvent: onEvent)
+                } catch AgentBridge.StartError.missingSession {
+                    try Task.checkCancellation()
+                    guard await bridge.stop() else {
+                        throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
+                    }
+                    try Task.checkCancellation()
+                    if var original = store?.conversation(id: conversationID), original.claudeSessionID == resumeID {
+                        original.claudeSessionID = nil
+                        store?.updateConversation(original)
+                    }
+                    try await bridge.start(workdir: workdir, effort: effort, onEvent: onEvent)
+                    handle(.system("原 Claude 会话无法恢复，已开启新会话并重试"), conversationID: conversationID)
                 }
-                let alive2 = await bridge.processAlive
-                if bridgeIsStarted, alive2 {
-                    do {
-                        // Prefer native vision blocks; paths remain in text as Read fallback.
-                        let userMessageID = try await bridge.send(outboundText, images: images)
+                try Task.checkCancellation()
+                setBridgeStarted(true, conversationID: conversationID)
+                do {
+                    let userMessageID = try await bridge.send(outboundText, images: images)
+                    if selectedConversationID == conversationID {
                         attachClaudeUserMessageID(userMessageID)
-                    } catch {
-                        appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
-                        bridgeIsStarted = false
-                        try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
+                    } else if let userMessageID, var workspace = workspaces[conversationID],
+                              let index = workspace.chatMessages.lastIndex(where: { $0.role == .user }) {
+                        workspace.chatMessages[index].claudeUserMessageID = userMessageID
+                        workspaces[conversationID] = workspace
                     }
-                } else {
-                    appendSystem("流式会话不可用，使用单次调用", isError: true)
-                    try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
+                } catch {
+                    try Task.checkCancellation()
+                    if error is CancellationError { throw error }
+                    // 单次调用前也必须确认旧进程已退出，不能与旧任务并行执行。
+                    guard await bridge.stop() else { throw error }
+                    try Task.checkCancellation()
+                    setBridgeStarted(false, conversationID: conversationID)
+                    handle(.system("流式发送失败，改用单次调用：\(error.localizedDescription)"), conversationID: conversationID)
+                    try await bridge.runOnce(prompt: outboundText, workdir: workdir, onEvent: onEvent)
                 }
-            case .grok:
-                // 代理、思考档位、渠道模型都在进程启动时定下来。改了之后旧进程还拿着旧值，必须重拉。
-                await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
-                await bridge.setGrokConfigToken(grokConfigToken)
-                let grokProxyStale = await bridge.grokProxyMismatched
-                let grokEffortStale = await bridge.effortMismatched(effortArgument)
-                let grokConfigStale = await bridge.grokConfigMismatched
-                if grokProxyStale || grokEffortStale || grokConfigStale {
-                    await bridge.stop()
-                    bridgeIsStarted = false
-                }
-                let grokAlive = await bridge.processAlive
-                if !bridgeIsStarted || !grokAlive {
-                    await startPersistentGrok()
-                }
-                let grokAlive2 = await bridge.processAlive
-                if bridgeIsStarted, grokAlive2 {
-                    do {
-                        try await bridge.send(outboundText, images: images)
-                    } catch {
-                        appendSystem("流式发送失败，改用单次调用：\(error.localizedDescription)", isError: true)
-                        bridgeIsStarted = false
-                        try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                    }
-                } else {
-                    appendSystem("流式会话不可用，使用单次调用", isError: true)
-                    try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
-                }
-            case .codex:
-                try await bridge.runOnce(prompt: outboundText, workdir: remotePath, onEvent: onEvent)
             }
         } catch {
-            appendSystem("发送失败: \(error.localizedDescription)", isError: true)
-            isAgentBusy = false
-            flushStreamBuffer()
-            // 空回合已经挂在时间线上，不写完成时刻的话「已处理」会一直跑。
-            Self.finishTurn(messages: &chatMessages)
-            turnStartedAt = nil
+            let requiresStop = await bridge.stopError != nil
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            handle(.error("发送失败: \(error.localizedDescription)"), conversationID: conversationID)
+            setBridgeStarted(false, conversationID: conversationID)
+            if requiresStop {
+                if selectedConversationID == conversationID {
+                    isAgentBusy = true
+                } else if var workspace = workspaces[conversationID] {
+                    workspace.isAgentBusy = true
+                    workspaces[conversationID] = workspace
+                    setBusy(true, conversationID: conversationID)
+                }
+            }
         }
-        saveWorkspaceIfNeeded()
-        if let cid = selectedConversationID, let store {
-            persistChatIfNeeded(conversationID: cid, store: store)
+        guard !Task.isCancelled else { return }
+        if selectedConversationID == conversationID { saveWorkspaceIfNeeded() }
+        if let store { persistChatIfNeeded(conversationID: conversationID, store: store) }
+    }
+
+    private func setBridgeStarted(_ started: Bool, conversationID: UUID) {
+        if selectedConversationID == conversationID {
+            bridgeIsStarted = started
+        } else if var workspace = workspaces[conversationID] {
+            workspace.bridgeIsStarted = started
+            workspaces[conversationID] = workspace
         }
     }
 
     func stopAgent() async {
-        guard let bridge else {
-            isAgentBusy = false
-            // 桥已不在也要定格计时：否则时间线残留「处理中」。
-            Self.finishTurn(messages: &chatMessages)
-            turnStartedAt = nil
-            return
-        }
-        await bridge.stop()
+        guard let conversationID = selectedConversationID, !isAgentStopping else { return }
+        let targetBridge = bridge
+        isAgentStopping = true
         bridgeIsStarted = false
-        isAgentBusy = false
-        // 提问跟着进程走：进程停了就没有可回答的对象了。
         pendingAsks = []
-        flushStreamBuffer()
-        Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
-        // 用户主动停止也算这一轮结束，计时同样定格。
-        Self.finishTurn(messages: &chatMessages)
-        turnStartedAt = nil
+        let sendTask = sendTasks.removeValue(forKey: conversationID)?.task
+        sendTask?.cancel()
         saveWorkspaceIfNeeded()
-        if let cid = selectedConversationID, let store {
-            persistChatIfNeeded(conversationID: cid, store: store)
+
+        let stopped = await targetBridge?.stop() ?? true
+        let stopError = stopped ? nil : await targetBridge?.stopError
+        // 等待 SSH 期间可能切走对话，只结束原对话，不能清掉新对话的 busy / 计时。
+        if selectedConversationID == conversationID {
+            isAgentStopping = false
+            if stopped {
+                isAgentBusy = false
+                recapIsPending = false
+                flushStreamBuffer()
+                Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
+                Self.finishInterruptedTools(messages: &chatMessages)
+                Self.finishTurn(messages: &chatMessages)
+                turnStartedAt = nil
+                liveThinking = ""
+            } else {
+                isAgentBusy = true
+                appendSystem("停止失败，请重试：\(stopError ?? "无法确认远端 Agent 已退出")", isError: true)
+            }
+            saveWorkspaceIfNeeded()
+        } else if var workspace = workspaces[conversationID] {
+            workspace.isAgentStopping = false
+            workspace.bridgeIsStarted = false
+            workspace.pendingAsks = []
+            workspace.isAgentBusy = !stopped
+            if stopped {
+                Self.publishStreamBuffer(streamBuffer: &workspace.streamBuffer, messages: &workspace.chatMessages)
+                Self.finishRunningSubagents(runs: &workspace.subagents, messages: &workspace.chatMessages, status: .failed)
+                Self.finishInterruptedTools(messages: &workspace.chatMessages)
+                Self.finishTurn(messages: &workspace.chatMessages)
+                workspace.turnStartedAt = nil
+                workspace.liveThinking = ""
+            } else {
+                workspace.chatMessages.append(ChatMessage(role: .system,
+                    text: "停止失败，请重试：\(stopError ?? "无法确认远端 Agent 已退出")", isError: true))
+            }
+            workspaces[conversationID] = workspace
+            setBusy(!stopped, conversationID: conversationID)
+        }
+        if let store { persistChatIfNeeded(conversationID: conversationID, store: store) }
+    }
+
+    private static func finishInterruptedTools(messages: inout [ChatMessage]) {
+        for index in messages.indices {
+            for toolIndex in messages[index].toolCalls.indices where messages[index].toolCalls[toolIndex].isRunning {
+                messages[index].toolCalls[toolIndex].isRunning = false
+            }
         }
     }
 
@@ -1318,9 +1406,22 @@ final class SessionController: ObservableObject {
                     self?.handle(event, conversationID: convID)
                 }
             }
+            guard !Task.isCancelled, selectedConversationID == convID else { return }
             bridgeIsStarted = true
         } catch {
-            // Remote session may have been purged — fall back to a fresh one.
+            guard !Task.isCancelled, !(error is CancellationError), selectedConversationID == convID else { return }
+            // 停止失败不是恢复失败，不能丢掉仍然有效的 session id。
+            if let stopError = await bridge.stopError {
+                appendSystem("停止旧 Agent 失败，请重试停止：\(stopError)", isError: true)
+                bridgeIsStarted = false
+                return
+            }
+            // 只有 CLI 明确报告会话不存在才清空 ID；网络和普通启动错误不改变上下文。
+            guard case AgentBridge.StartError.missingSession = error else {
+                appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
+                bridgeIsStarted = false
+                return
+            }
             if let resumeID, !resumeID.isEmpty, let cid = convID, let store,
                var conv = store.conversation(id: cid) {
                 conv.claudeSessionID = nil
@@ -1331,9 +1432,11 @@ final class SessionController: ObservableObject {
                             self?.handle(event, conversationID: convID)
                         }
                     }
+                    guard !Task.isCancelled, selectedConversationID == convID else { return }
                     bridgeIsStarted = true
                     appendSystem("原 Claude 会话无法恢复（可能已清理），已开启新会话")
                 } catch {
+                    guard !Task.isCancelled, !(error is CancellationError), selectedConversationID == convID else { return }
                     appendSystem("启动 Claude 流式会话失败: \(error.localizedDescription)", isError: true)
                     bridgeIsStarted = false
                 }
@@ -1365,8 +1468,10 @@ final class SessionController: ObservableObject {
                     self?.handle(event, conversationID: convID)
                 }
             }
+            guard !Task.isCancelled, selectedConversationID == convID else { return }
             bridgeIsStarted = true
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError), selectedConversationID == convID else { return }
             bridgeIsStarted = false
             // 恢复失败不建新会话、不动原 id：界面历史还在，用户能自己判断要不要放弃这轮上下文。
             if let resumeID, !resumeID.isEmpty {
@@ -2107,6 +2212,7 @@ final class SessionController: ObservableObject {
             let status: SubagentStatus = isError ? .failed : .done
             runs[idx].status = status
             runs[idx].finishedAt = Date()
+            if status == .failed { finishInterruptedTools(messages: &runs[idx].messages) }
             setSubagentCardStatus(runID: runs[idx].id, status: status, in: &messages)
         }
     }
@@ -2159,6 +2265,7 @@ final class SessionController: ObservableObject {
         for idx in runs.indices where runs[idx].status == .running {
             runs[idx].status = status
             runs[idx].finishedAt = Date()
+            if status == .failed { finishInterruptedTools(messages: &runs[idx].messages) }
             setSubagentCardStatus(runID: runs[idx].id, status: status, in: &messages)
         }
     }
