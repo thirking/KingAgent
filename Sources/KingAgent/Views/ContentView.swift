@@ -120,6 +120,13 @@ struct ContentView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(store: store, session: session, root: root)
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 360)
+                .background {
+                    GeometryReader { proxy in
+                        WindowTitleBar()
+                            .frame(height: proxy.safeAreaInsets.top)
+                            .offset(y: -proxy.safeAreaInsets.top)
+                    }
+                }
         } detail: {
             detail
         }
@@ -219,6 +226,9 @@ struct ContentView: View {
                 // intrinsic size and the `.background` below paints a small opaque
                 // rectangle instead of covering the whole detail column.
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    WindowTitleBar().frame(height: HeaderView.titleBarHeight)
+                }
             }
         }
         // 详情栏自己的宽度：收起面板、以及窗口虽宽但侧栏/inspector 把栏吃窄时，
@@ -363,6 +373,7 @@ struct HeaderView: View {
         .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)
         .padding(.trailing, 16)
         .frame(height: 56)
+        .background { WindowTitleBar() }
         // 编辑中切走对话时收尾；鼠标点击已在事件监听里提交，这里是键盘切换等路径的兜底。
         .onChange(of: session.selectedConversationID) { _, _ in
             endTitleEdit()
