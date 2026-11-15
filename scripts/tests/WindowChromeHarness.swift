@@ -104,19 +104,13 @@ enum WindowChromeHarness {
 
         try await click(window, at: NSPoint(x: window.frame.width - 116, y: window.frame.height - 28))
         try await Task.sleep(for: .milliseconds(350))
-        guard let sheet = window.sheets.first else {
-            throw NSError(domain: "WindowChromeHarness", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "文件按钮被顶栏窗口操作拦截"])
-        }
+        try require(root.session.showFilesPanel, "文件按钮被顶栏窗口操作拦截")
+        try require(window.sheets.isEmpty, "文件按钮应展开侧栏，不应打开弹窗")
         try require(window.frame == original, "文件按钮不应触发窗口放大")
-        if let view = sheet.contentView {
-            let done = view.convert(NSPoint(x: view.bounds.width - 42,
-                y: view.isFlipped ? 26 : view.bounds.height - 26), to: nil)
-            try await click(sheet, at: done)
-        }
+        try await click(window, at: NSPoint(x: window.frame.width - 24, y: window.frame.height - 28))
         try await Task.sleep(for: .milliseconds(250))
-        try require(window.sheets.isEmpty, "文件弹窗应能关闭")
-        print("PASS: 顶栏文件按钮正常打开和关闭弹窗")
+        try require(!root.session.showFilesPanel, "文件侧栏应能关闭")
+        print("PASS: 顶栏文件按钮正常展开侧栏，侧栏关闭按钮可用")
 
         let titlePoint = NSPoint(x: 340, y: window.frame.height - 19)
         try await click(window, at: titlePoint)

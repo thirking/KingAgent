@@ -8,13 +8,44 @@ final class FilesUIState: ObservableObject {
 
 struct FilesView: View {
     @ObservedObject var session: SessionController
-    @ObservedObject private var ui = FilesUIState()
+    @StateObject private var ui = FilesUIState()
 
     var body: some View {
-        HSplitView {
-            sidebar
-            editor
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Label("远程文件", systemImage: "folder")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    session.toggleFilesPanel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("收起远程文件")
+                .accessibilityLabel("收起远程文件")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: HeaderView.titleBarHeight)
+            .background { WindowTitleBar() }
+            Divider()
+
+            if session.selectedFilePath == nil {
+                sidebar
+            } else {
+                VSplitView {
+                    sidebar
+                        .frame(minHeight: 140, idealHeight: 240)
+                    editor
+                        .frame(minHeight: 200)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             if session.status == .connected, session.files.isEmpty, !session.remotePath.isEmpty {
                 Task { await reload() }
@@ -80,7 +111,7 @@ struct FilesView: View {
                 .listStyle(.inset)
             }
         }
-        .frame(minWidth: 240, idealWidth: 300)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func row(_ entry: RemoteFileEntry) -> some View {
@@ -154,7 +185,11 @@ struct FilesView: View {
                     }
                     Button("保存") {
                         Task {
+                            let conversationID = session.selectedConversationID
+                            let path = session.selectedFilePath
                             await session.saveFile()
+                            guard session.selectedConversationID == conversationID,
+                                  session.selectedFilePath == path else { return }
                             if session.fileError == nil {
                                 ui.saveFlash = "已保存"
                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -169,19 +204,11 @@ struct FilesView: View {
             .padding(8)
             .background(.bar)
 
-            if session.selectedFilePath == nil {
-                ContentUnavailableView(
-                    "选择文件",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("从左侧打开远程文件后可在此编辑")
-                )
-            } else {
-                TextEditor(text: $session.editorText)
-                    .font(.system(.body, design: .monospaced))
-                    .scrollContentBackground(.visible)
-                    .padding(4)
-            }
+            TextEditor(text: $session.editorText)
+                .font(.system(.body, design: .monospaced))
+                .scrollContentBackground(.visible)
+                .padding(4)
         }
-        .frame(minWidth: 380)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

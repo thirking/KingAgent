@@ -56,6 +56,7 @@ struct ConversationWorkspace {
     var subagents: [SubagentRun] = []
     var openSubagentID: UUID? = nil
     var showSubagentPanel = false
+    var showFilesPanel = false
     /// 远端项目目录的 git 状态；nil 表示这次对话还没查过。
     var gitState: RemoteGitState? = nil
     /// 分支菜单读到的分支列表。跟着 workspace 走，切回对话时不重拉。
@@ -142,6 +143,7 @@ final class SessionController: ObservableObject {
     /// The subagent shown in the right-hand inspector; nil means nothing to show.
     @Published var openSubagentID: UUID?
     @Published var showSubagentPanel = false
+    @Published var showFilesPanel = false
     /// 远端项目目录的 git 状态；nil 表示还没查过（面板据此决定显示「读取中」还是内容）。
     @Published var gitState: RemoteGitState?
     /// 分支菜单的分支列表。读失败时为空数组，菜单里显示空态而不是错误——分支读不到
@@ -189,12 +191,19 @@ final class SessionController: ObservableObject {
     func openSubagent(id: UUID) {
         guard subagents.contains(where: { $0.id == id }) else { return }
         openSubagentID = id
+        showFilesPanel = false
         showSubagentPanel = true
         saveWorkspaceIfNeeded()
     }
 
     func closeSubagentPanel() {
         showSubagentPanel = false
+        saveWorkspaceIfNeeded()
+    }
+
+    func toggleFilesPanel() {
+        showFilesPanel.toggle()
+        if showFilesPanel { showSubagentPanel = false }
         saveWorkspaceIfNeeded()
     }
 
@@ -567,6 +576,7 @@ final class SessionController: ObservableObject {
             subagents: subagents,
             openSubagentID: openSubagentID,
             showSubagentPanel: showSubagentPanel,
+            showFilesPanel: showFilesPanel,
             gitState: gitState,
             branches: branches,
             todos: todos,
@@ -638,6 +648,7 @@ final class SessionController: ObservableObject {
             s.subagents.contains { $0.id == id } ? id : nil
         }
         showSubagentPanel = s.showSubagentPanel && openSubagentID != nil
+        showFilesPanel = s.showFilesPanel && !showSubagentPanel
         gitState = s.gitState
         branches = s.branches
         branchError = nil
@@ -2277,45 +2288,86 @@ final class SessionController: ObservableObject {
 
     // MARK: - Files
 
+    /// 非模态文件栏允许在请求期间切换对话，完成结果必须回到发起操作的工作区。
+    private func updateFileWorkspace(conversationID: UUID?, update: (inout ConversationWorkspace) -> Void) {
+        let isCurrent = conversationID == selectedConversationID
+        guard var snapshot = isCurrent ? captureWorkspace() : conversationID.flatMap({ workspaces[$0] }) else {
+            return
+        }
+        update(&snapshot)
+        if isCurrent {
+            files = snapshot.files
+            editorText = snapshot.editorText
+            editorOriginal = snapshot.editorOriginal
+            fileError = snapshot.fileError
+            saveWorkspaceIfNeeded()
+        } else if let conversationID {
+            workspaces[conversationID] = snapshot
+        }
+    }
+
     func refreshFiles() async {
         guard let fs = remoteFS else { return }
+        let conversationID = selectedConversationID
+        let path = remotePath
         fileError = nil
         do {
-            let list = try await fs.listDirectory(remotePath)
-            files = list
+            let list = try await fs.listDirectory(path)
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.remotePath == path else { return }
+                snapshot.files = list
+                snapshot.fileError = nil
+            }
         } catch {
-            fileError = error.localizedDescription
-            files = []
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.remotePath == path else { return }
+                snapshot.fileError = error.localizedDescription
+                snapshot.files = []
+            }
         }
-        saveWorkspaceIfNeeded()
     }
 
     func openFile(_ entry: RemoteFileEntry) async {
         guard let fs = remoteFS, !entry.isDirectory else { return }
+        let conversationID = selectedConversationID
         selectedFilePath = entry.path
         fileError = nil
         do {
             let text = try await fs.readFile(entry.path)
-            editorText = text
-            editorOriginal = text
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.selectedFilePath == entry.path else { return }
+                snapshot.editorText = text
+                snapshot.editorOriginal = text
+                snapshot.fileError = nil
+            }
         } catch {
-            fileError = error.localizedDescription
-            editorText = ""
-            editorOriginal = ""
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.selectedFilePath == entry.path else { return }
+                snapshot.fileError = error.localizedDescription
+                snapshot.editorText = ""
+                snapshot.editorOriginal = ""
+            }
         }
-        saveWorkspaceIfNeeded()
     }
 
     func saveFile() async {
         guard let fs = remoteFS, let path = selectedFilePath else { return }
+        let conversationID = selectedConversationID
+        let text = editorText
         fileError = nil
         do {
-            try await fs.writeFile(path, content: editorText)
-            editorOriginal = editorText
+            try await fs.writeFile(path, content: text)
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.selectedFilePath == path else { return }
+                snapshot.editorOriginal = text
+                snapshot.fileError = nil
+            }
         } catch {
-            fileError = error.localizedDescription
+            updateFileWorkspace(conversationID: conversationID) { snapshot in
+                guard snapshot.selectedFilePath == path else { return }
+                snapshot.fileError = error.localizedDescription
+            }
         }
-        saveWorkspaceIfNeeded()
     }
 
     func enterDirectory(_ entry: RemoteFileEntry) {

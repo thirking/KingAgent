@@ -130,9 +130,23 @@ struct ContentView: View {
         } detail: {
             detail
         }
-        .inspector(isPresented: $session.showSubagentPanel) {
-            SubagentPanelView(session: session)
-                .inspectorColumnWidth(min: 320, ideal: 420, max: 720)
+        .inspector(isPresented: Binding(
+            get: { session.showFilesPanel || session.showSubagentPanel },
+            set: { presented in
+                if !presented {
+                    if session.showFilesPanel { session.toggleFilesPanel() }
+                    session.closeSubagentPanel()
+                }
+            }
+        )) {
+            Group {
+                if session.showFilesPanel {
+                    FilesView(session: session)
+                } else {
+                    SubagentPanelView(session: session)
+                }
+            }
+            .inspectorColumnWidth(min: 320, ideal: 420, max: 720)
         }
         .sheet(isPresented: $root.showHostEditor) {
             if let host = root.editingHost {
@@ -290,7 +304,6 @@ struct HeaderView: View {
     @ObservedObject var modelSettings: ModelSettingsStore
     @Binding var showTerminal: Bool
     @State private var showModel = false
-    @State private var showFiles = false
     @State private var showEnvironment = false
 
     @State private var isEditingTitle = false
@@ -335,24 +348,14 @@ struct HeaderView: View {
                 }
             }
 
-            HeaderIconButton(systemImage: "folder", help: "远程文件") {
-                showFiles = true
+            HeaderIconButton(
+                systemImage: session.showFilesPanel ? "folder.fill" : "folder",
+                help: session.showFilesPanel ? "收起远程文件" : "展开远程文件"
+            ) {
+                session.toggleFilesPanel()
             }
+            .foregroundStyle(session.showFilesPanel ? Color.accentColor : Color.secondary)
             .accessibilityLabel("远程文件")
-            .sheet(isPresented: $showFiles) {
-                VStack(spacing: 0) {
-                    HStack {
-                        Text("远程文件").font(.headline)
-                        Spacer()
-                        Button("完成") { showFiles = false }
-                            .keyboardShortcut(.cancelAction)
-                    }
-                    .padding()
-                    Divider()
-                    FilesView(session: session)
-                }
-                .frame(width: 960, height: 640)
-            }
 
             HeaderIconButton(
                 systemImage: showTerminal ? "terminal.fill" : "terminal",
