@@ -32,6 +32,7 @@ struct ConversationWorkspace {
     var isAgentBusy = false
     var isAgentStopping = false
     var bridgeIsStarted = false
+    var remoteSlashCommandNames: [String] = []
     var remotePath: String = "~"
     var files: [RemoteFileEntry] = []
     var selectedFilePath: String? = nil
@@ -545,6 +546,7 @@ final class SessionController: ObservableObject {
             isAgentBusy: isAgentBusy,
             isAgentStopping: isAgentStopping,
             bridgeIsStarted: bridgeIsStarted,
+            remoteSlashCommandNames: remoteSlashCommandNames,
             remotePath: remotePath,
             files: files,
             selectedFilePath: selectedFilePath,
@@ -648,8 +650,7 @@ final class SessionController: ObservableObject {
         // 连同作废上一次的超时任务：它守在别处，到点会把这个新对话的等待状态清掉。
         recapRequestGeneration += 1
         liveThinking = s.liveThinking
-        // Refilled by Claude `system/init`; don't leak another conversation's list.
-        remoteSlashCommandNames = []
+        remoteSlashCommandNames = s.remoteSlashCommandNames
     }
 
     private func saveWorkspaceIfNeeded() {
@@ -1774,8 +1775,8 @@ final class SessionController: ObservableObject {
             Self.finishTurn(messages: &snap.chatMessages)
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
-        case .slashCommands:
-            break
+        case .slashCommands(let names):
+            snap.remoteSlashCommandNames = Self.visibleSlashCommands(names)
         case .contextUsage(let used, let total, let isEstimate):
             snap.contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         case .todoList(let items):
@@ -1793,6 +1794,10 @@ final class SessionController: ObservableObject {
         }
         workspaces[conversationID] = snap
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
+    }
+
+    private static func visibleSlashCommands(_ names: [String]) -> [String] {
+        names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
     }
 
     private static func shouldShowSystemMessage(_ s: String) -> Bool {
@@ -1905,7 +1910,7 @@ final class SessionController: ObservableObject {
             turnStartedAt = nil
             isAgentBusy = false
         case .slashCommands(let names):
-            remoteSlashCommandNames = names.filter { !$0.hasPrefix("__") && !$0.isEmpty }
+            remoteSlashCommandNames = Self.visibleSlashCommands(names)
         case .contextUsage(let used, let total, let isEstimate):
             contextUsage = ContextUsage(usedTokens: used, totalTokens: total, isEstimate: isEstimate)
         case .todoList(let items):

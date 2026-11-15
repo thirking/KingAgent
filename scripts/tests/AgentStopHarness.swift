@@ -90,8 +90,11 @@ struct AgentStopHarness {
             print(open(failure).read(), file=sys.stderr, flush=True)
             sys.exit(1)
         if kind == 'claude':
+            while os.path.exists(\(String(reflecting: fixture.path)) + '/claude-init-gate'):
+                time.sleep(0.01)
             sid = sys.argv[sys.argv.index('--resume') + 1] if '--resume' in sys.argv else str(uuid.uuid4())
-            print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)
+            print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid,
+                              'slash_commands': ['remote-only', '__internal', '']}), flush=True)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         child = subprocess.Popen([sys.executable, '-c', 'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGINT,signal.SIG_IGN);time.sleep(60)'])
@@ -165,6 +168,7 @@ struct AgentStopHarness {
         try await verifySwitchWhileStarting(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifySlashCommandWorkspaces(ssh: ssh, profile: profile, fixture: fixture)
 
         if let interpreter = ProcessInfo.processInfo.environment["KINGAGENT_TEST_POWERSHELL"] {
             // 模拟 Windows Store 的假 python：能找到、返回 0，但完全不执行代码。
@@ -334,6 +338,51 @@ struct AgentStopHarness {
                 print("PASS: 普通启动错误保留原会话标识，不静默切换上下文")
             }
         }
+    }
+
+    @MainActor
+    static func verifySlashCommandWorkspaces(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let store = isolatedStore()
+        let project = ProjectItem(hostID: profile.id, name: "test", remotePath: fixture.path)
+        let first = ConversationItem(hostID: profile.id, projectID: project.id, title: "A", agentKind: .claude)
+        let second = ConversationItem(hostID: profile.id, projectID: project.id, title: "B", agentKind: .claude)
+        let fresh = ConversationItem(hostID: UUID(), projectID: UUID(), title: "C", agentKind: .claude)
+        store.conversations = [first, second, fresh]
+        let controller = SessionController()
+        controller.selectConversation(id: first.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        controller.bridge = bridge
+        await controller.startPersistentClaude()
+        precondition(controller.remoteSlashCommandNames == ["remote-only"], "前台命令必须过滤内部名称和空串")
+        _ = await bridge.stop()
+        controller.remoteSlashCommandNames = ["old-a"]
+
+        let gate = fixture.appendingPathComponent("claude-init-gate")
+        try Data().write(to: gate)
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let starting = Task { await controller.startPersistentClaude() }
+        for _ in 0..<100 {
+            if await bridge.processAlive { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        controller.selectConversation(id: second.id, store: store)
+        controller.remoteSlashCommandNames = ["only-b"]
+        try FileManager.default.removeItem(at: gate)
+        await starting.value
+        precondition(controller.remoteSlashCommandNames == ["only-b"], "后台 init 不能覆盖前台命令")
+
+        store.hosts = [profile]
+        store.projects = [project]
+        controller.selectConversation(id: first.id, store: store)
+        precondition(controller.remoteSlashCommandNames == ["remote-only"], "切回后必须恢复后台更新的命令")
+        controller.selectConversation(id: second.id, store: store)
+        precondition(controller.remoteSlashCommandNames == ["only-b"], "不同对话的命令必须独立保存")
+        controller.selectConversation(id: fresh.id, store: store)
+        precondition(controller.remoteSlashCommandNames.isEmpty, "新对话不能继承其他对话的命令")
+        _ = await bridge.stop()
+        print("PASS: 远端命令按对话恢复，后台 init 正确归属且新对话不串用")
     }
 
     static func verifyStop(bridge: AgentBridge, ssh: SSHClient, kind: AgentKind, fixture: URL, simulateFailure: Bool = false) async throws {

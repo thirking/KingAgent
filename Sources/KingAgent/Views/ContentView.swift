@@ -280,6 +280,7 @@ struct HeaderView: View {
     @ObservedObject var modelSettings: ModelSettingsStore
     @Binding var showTerminal: Bool
     @State private var showModel = false
+    @State private var showFiles = false
     @State private var showEnvironment = false
 
     @State private var isEditingTitle = false
@@ -322,6 +323,25 @@ struct HeaderView: View {
                     .padding(12)
                     .frame(width: EnvironmentPanelView.panelWidth)
                 }
+            }
+
+            HeaderIconButton(systemImage: "folder", help: "远程文件") {
+                showFiles = true
+            }
+            .accessibilityLabel("远程文件")
+            .sheet(isPresented: $showFiles) {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("远程文件").font(.headline)
+                        Spacer()
+                        Button("完成") { showFiles = false }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    .padding()
+                    Divider()
+                    FilesView(session: session)
+                }
+                .frame(width: 960, height: 640)
             }
 
             HeaderIconButton(

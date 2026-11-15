@@ -37,7 +37,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 - **Markdown**（`MarkdownBody`）：消息按块分成若干**片段**——连续的非代码块合成一个正文片段，渲染进**一个 `NSTextView`**（TextKit 1），所以段落之间、段落与表格之间的选择与 ⌘C 走 AppKit 原生路径；代码块是独立 SwiftUI 视图（`MarkdownCodeBlock`，圆角面板 + 横向滚动，长行不折行），代价是它把正文切开、**跨代码块的选择不再连续**（这是「横向滚动」与「整条跨块选择」的取舍）。支持标题、代码围栏（`</>` + 语言名 + 复制按钮的卡片，圆角 12，横向滚动、长行不折行，带基础语法高亮：注释 / 字符串 / 数字 / 关键字，认不出的语言不高亮）、列表、**表格**（`NSTextTable` + 列对齐，无底色、只在行间画细线，首列对齐正文左边缘）、行内样式（加粗 / 斜体 / 链接，行内代码带圆角底色块 —— 由 `MarkdownLayoutManager` 自绘，并用 `kern` 让相邻文字让开：底色块不占排版空间）。`tint` 参数替代了调用点的 `.foregroundStyle`。
 - **工具卡**（`ToolBatchCard`）：默认折叠，标题形如「读取 3 个文件，运行 2 个命令」；展开后每个调用一行（`ToolListRow`），优先显示模型写的 `description`，否则按 `command` / `file_path` / `pattern` 等参数推断「读取 xxx」；再展开是输入/输出两块（`ToolDetailBlock`，限高 200 / 280）。**上下文用量环**（`ContextUsageRing`）悬停弹 popover，估算值画虚线且更淡，CLI 上报值实线。
 - **图片**：⌘V 粘贴截图 / 剪贴板取图 / `NSOpenPanel` 选图 → `AttachedImage` 缩略图条 → scp 到远端临时目录，路径写进 prompt 让 Agent 自己 Read；claude 同时走原生 vision block。
-- **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。
+- **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。远端列表随对话工作区保存和恢复；后台初始化事件只更新来源对话，不跨应用重启持久化。
 - **思考中气泡** `liveThinking`（只流式期间显示，截 6 行）、**停止按钮**（`stopAgent()`，变红色停止键）；**滚动跟随**用 `ChatScrollFollow`（**非 @State 的普通类**，避免每 tick 重渲染）+ 底部 `"chat-bottom"` 哨兵，只有用户往上拖才解除跟随。
 
 ### 模型（`ModelPanelView`，顶栏 `cpu` 按钮以 sheet 打开，480×560）
@@ -58,7 +58,7 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 
 ### 远程文件（`FilesView`）
 
-代码完整，但**当前没有入口**——见 §11。
+从顶栏文件夹按钮打开「远程文件」弹窗，复用目录浏览与编辑器；点「完成」或按 Esc 关闭，聊天视图保持挂载。
 
 ---
 
@@ -343,10 +343,8 @@ Sources/KingAgent/
 
 以下是**当前代码的真实状态**，不是猜测：
 
-- **`Views/FilesView.swift` 没有入口**。在 `5078426`（终端改 SwiftTerm 那次）之前它是 `activeTab == .files` 的内容；改成「聊天常驻 + 终端抽屉 + 模型 sheet」后被摘掉，`session.activeTab` 也已删除。文件浏览与远程编辑器目前**从界面够不到**。`SessionController` 侧的 `remotePath` / `files` / `selectedFilePath` / `editorText` / `refreshFiles()` / `openFile()` / `saveFile()` / `enterDirectory()` / `goParent()` 都还在，接线成本不高。
 - **`AppRoot.showProjectEditor` / `editingProject` / `isAddingProject` 现在是项目弹窗的唯一入口**：`SidebarView` 的「添加项目」置 `isAddingProject = true`、「⋯ → 编辑项目」置 `false`，`ContentView` 的 `.sheet` 打开 `ProjectEditSheet`。编辑只调 `HostStore.renameProject`，**路径只显示不写回**（`ProjectItem.remotePath` 不在编辑路径上）。`NewConversationSheet` 的「新项目目录」分支仍用于「新建对话」入口。
 - **`thinkingEffort` 已接上 CLI（2026-09 起）**：claude 走 spawn 参数 `claude --effort <level>`（取值域 low/medium/high/xhigh/max，**没有 off**），grok 走 `grok agent --effort <level>`（别名 `--reasoning-effort`），codex 走 `~/.codex/config.toml` 顶层的 `model_reasoning_effort`。档位集合来自该模型在渠道里填的 `reasoningLevels`，**没填就不传**——官方会话因此不会被塞进用户没要求的参数。claude / grok 的 `--effort` 是启动参数，改档会重拉进程（靠 `--resume` 接回 claude 上下文），判据是 `AgentBridge.effortMismatched(_:)`。
-- **`remoteSlashCommandNames` 不在工作区里**，且只由 `system/init` 填充，而 `system/init` 只在 bridge 启动时来一次。切走再切回同一对话时 bridge 没重启，列表就是空的，斜杠菜单退回本地 `SlashCommands.all`（功能不坏，只是少了远端真实命令）。
 - **若干死代码**：`AgentBridge.parseAgentLine(_:kind:)`（无调用者，`parseAgentEvents` 才是唯一在用入口）、`RemoteAgentEvent.textDelta`（`AppModel` 两个 switch 都处理了，但没有解析器会发出它）、`SlashCommands.matches(for:)`（ChatView 自己内联了同样的过滤）、`AgentKind.remoteBinary`（无人引用）。
 
 ---
