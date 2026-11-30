@@ -213,30 +213,7 @@ private final class ChatScrollFollow {
     var lastOffset: CGFloat = 0
 }
 
-/// Tinted capsule behind the composer's right-hand controls on hover, matching the sidebar's
-/// highlight. `.plain` / `.borderless` labels never report hover themselves, so an explicit
-/// `onHover` drives the fill — and it has to wrap the Menu from outside: a Menu renders its
-/// label through the menu control, where hover never reaches SwiftUI's tracking.
-/// The capsule's padding and height live in the label instead. A `.borderlessButton` menu sizes
-/// its control to the label's text, so padding applied out here tinted a wider area than it made
-/// clickable; `.button` + `.buttonStyle(.plain)` lays the control out over the whole padded label.
-private struct ComposerHoverChip: ViewModifier {
-    @State private var isHovered = false
-
-    func body(content: Content) -> some View {
-        content
-            .background(Capsule().fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
-            .contentShape(Capsule())
-            .onHover { isHovered = $0 }
-            .animation(.easeInOut(duration: 0.12), value: isHovered)
-    }
-}
-
 private extension View {
-    func composerHoverChip() -> some View {
-        modifier(ComposerHoverChip())
-    }
-
     func composerCircleHover() -> some View {
         modifier(ComposerCircleHover())
     }
@@ -274,10 +251,7 @@ private struct MessageIconHover: ViewModifier {
     }
 }
 
-/// Hover feedback for the composer's "+" button: fills with the same tint as the
-/// model and thinking chips on hover. Wrapping the control from outside is
-/// required for Menu, whose label never receives hover on its own; the size and
-/// hit shape belong in the label instead, so hover and click cover the same area.
+/// Hover feedback for the attachment menu, whose label cannot track hover directly.
 private struct ComposerCircleHover: ViewModifier {
     @State private var isHovered = false
 
@@ -291,12 +265,14 @@ private struct ComposerCircleHover: ViewModifier {
 
 struct ChatView: View {
     @ObservedObject var session: SessionController
-    @ObservedObject var modelSettings: ModelSettingsStore
     let projectName: String
     /// 右侧悬浮环境面板占掉的宽度。滚动条要贴着详情栏右缘，所以 ScrollView 仍铺满，
     /// 只把正文列、输入框在剩余轨道里居中（左右留白等宽）。
     var trailingReserve: CGFloat = 0
     @State private var previewImage: AttachedImage?
+    @State private var showModelPicker = false
+    @State private var showEffortPicker = false
+    @State private var modelQuery = ""
     /// 点了「回退文件到此处」的那条用户消息，确认后才真正执行——它会改远端文件并重启会话。
     @State private var rewindFilesTarget: ChatMessage.ID?
     /// 点了「回到此处（含对话）」的那条用户消息。与文件回退分开：它不可逆。
@@ -343,6 +319,18 @@ struct ChatView: View {
 
     private func submitComposer() {
         guard canSend else { return }
+        let parts = session.composerText.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        if parts.first?.lowercased() == "/model" {
+            modelQuery = parts.count == 2 ? String(parts[1]) : ""
+            session.composerText = ""
+            showModelPicker = true
+            return
+        }
+        if parts.first?.lowercased() == "/effort" {
+            session.composerText = ""
+            showEffortPicker = true
+            return
+        }
         Task { await session.sendPrompt(session.composerText) }
     }
 
@@ -743,8 +731,8 @@ struct ChatView: View {
                         ContextUsageRing(usage: usage)
                     }
 
-                    modelMenu
-                    thinkingMenu
+                    chatModelButton
+                    thinkingEffortButton
                     sendButton
                 }
                 .padding(.horizontal, 10)
@@ -778,6 +766,66 @@ struct ChatView: View {
         .reservedChatColumn(trailing: trailingReserve)
     }
 
+    private var chatModelButton: some View {
+        Button {
+            modelQuery = ""
+            showModelPicker.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Text(session.chatModelID ?? "默认模型")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+            }
+            .font(.callout)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: 230, minHeight: 28)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("切换此对话的模型")
+        .disabled(agentRunning || session.isPreparingConversation)
+        .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
+            if let conversationID = session.selectedConversationID {
+                ChatModelPicker(ssh: session.ssh, agent: session.chatAgentKind, selection: session.chatModelID, query: $modelQuery) { id in
+                    session.selectChatModel(id, for: conversationID)
+                    showModelPicker = false
+                }
+                .id(conversationID)
+            }
+        }
+        .onChange(of: session.selectedConversationID) { _, _ in showModelPicker = false }
+    }
+
+    private var thinkingEffortButton: some View {
+        Button {
+            showEffortPicker.toggle()
+        } label: {
+            Label(session.chatThinkingEffort?.title ?? "思考强度", systemImage: "slider.horizontal.3")
+                .font(.callout)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 28)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help("设置此对话的思考强度")
+        .accessibilityLabel("思考强度")
+        .accessibilityValue(session.chatThinkingEffort?.title ?? "默认")
+        .disabled(agentRunning || session.isPreparingConversation)
+        .popover(isPresented: $showEffortPicker, arrowEdge: .bottom) {
+            if let conversationID = session.selectedConversationID {
+                ChatEffortPicker(ssh: session.ssh, agent: session.chatAgentKind, modelID: session.chatModelID,
+                                 selection: session.chatThinkingEffort) { effort in
+                    session.selectThinkingEffort(effort, for: conversationID)
+                    showEffortPicker = false
+                }
+                .id(conversationID)
+            }
+        }
+        .onChange(of: session.selectedConversationID) { _, _ in showEffortPicker = false }
+    }
+
     private func chooseImageFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
@@ -792,137 +840,6 @@ struct ChatView: View {
             return
         }
         session.addComposerImages(images)
-    }
-
-    /// 菜单候选：配了渠道就列渠道里的模型，否则回落到 CLI 自己的目录。
-    ///
-    /// Grok 必须用渠道名单。官方目录里也有 `grok-4.7` 这种同名模型，选下去会把
-    /// `[models].default` 写成模型名，请求就走到官方渠道。
-    private var menuChoices: [ComposerModel] {
-        if session.selectedAgentKind == .claude {
-            let configured = modelSettings.claudeComposerModels(current: currentModelKey)
-            if !configured.isEmpty { return configured }
-        }
-        if session.selectedAgentKind == .grok {
-            let configured = modelSettings.grokComposerModels()
-            if !configured.isEmpty { return configured }
-        }
-        return (session.modelSnapshot?.availableModels ?? []).map {
-            ComposerModel(id: $0, value: $0, label: $0, detail: "")
-        }
-    }
-
-    /// 远端当前生效的值（可能是别名，也可能是写死的模型名）。
-    private var currentModelKey: String {
-        let raw = session.selectedModel.isEmpty
-            ? (session.modelSnapshot?.currentModel ?? "")
-            : session.selectedModel
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func isCurrentChoice(_ choice: ComposerModel) -> Bool {
-        choice.value == nil ? currentModelKey.isEmpty : choice.id == currentModelKey
-    }
-
-    private var modelLabel: String {
-        if session.selectedAgentKind == .claude, !menuChoices.isEmpty {
-            return modelSettings.claudeComposerLabel(current: currentModelKey)
-        }
-        if session.selectedAgentKind == .grok, let label = modelSettings.grokComposerLabel() {
-            return label
-        }
-        return currentModelKey.isEmpty ? "模型" : currentModelKey
-    }
-
-    private func chooseModel(_ choice: ComposerModel) {
-        guard let value = choice.value else {
-            Task { await session.clearModelPin() }
-            return
-        }
-        session.selectedModel = value
-        Task { await session.applyRemoteModel() }
-    }
-
-    private var modelMenu: some View {
-        let choices = menuChoices
-        return Menu {
-            if choices.isEmpty {
-                Text("连接后可选模型")
-            } else {
-                ForEach(choices) { c in
-                    Button {
-                        chooseModel(c)
-                    } label: {
-                        let title = c.detail.isEmpty ? c.label : "\(c.label) · \(c.detail)"
-                        if isCurrentChoice(c) {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-                }
-            }
-        } label: {
-            Text(modelLabel)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 160, alignment: .trailing)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .composerHoverChip()
-        .help("切换当前模型。Grok 配了渠道时只改渠道里的模型，默认项仍指向该渠道；官方同名模型不会把请求接走")
-    }
-
-    private var thinkingMenu: some View {
-        // 档位来自当前模型声明的 reasoningLevels，不是枚举里那几个词。
-        // 模型没声明支持哪些档时菜单为空，chip 显示「思考强度」并禁用——点了也没有可选项。
-        let choices = session.effortChoices
-        return Menu {
-            if choices.isEmpty {
-                Text("当前模型未声明思考档位")
-            } else {
-                ForEach(choices) { effort in
-                    Button {
-                        session.thinkingEffort = effort
-                    } label: {
-                        if effort == session.thinkingEffort {
-                            Label(effort.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(effort.displayName)
-                        }
-                    }
-                }
-            }
-        } label: {
-            Text(choices.isEmpty ? "思考强度" : session.thinkingEffort.displayName)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(choices.isEmpty)
-        .composerHoverChip()
-        .help(helpTextForEffort(choices))
-    }
-
-    private func helpTextForEffort(_ choices: [ThinkingEffort]) -> String {
-        guard !choices.isEmpty else {
-            return "当前模型没有声明思考档位，启动时不传 --effort（CLI 用自己的默认）"
-        }
-        return "思考强度：改档会重启 Agent 进程以生效（靠 --resume 接回上下文）"
     }
 
     private var sendButton: some View {
@@ -954,6 +871,165 @@ struct ChatView: View {
                 .help("发送（Enter）")
             }
         }
+    }
+}
+
+private struct ChatModelPicker: View {
+    let ssh: SSHClient?
+    let agent: AgentKind
+    let selection: String?
+    @Binding var query: String
+    let choose: (String?) -> Void
+
+    @State private var models: [Magpie.Model] = []
+    @State private var isLoading = true
+    @State private var error: String?
+
+    private var matches: [Magpie.Model] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return models }
+        return models.filter { $0.id.localizedCaseInsensitiveContains(text) || $0.title.localizedCaseInsensitiveContains(text) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("搜索 Magpie 模型", text: $query)
+                .textFieldStyle(.roundedBorder)
+
+            row("使用默认模型", id: nil)
+            Divider()
+            Group {
+                if isLoading {
+                    ProgressView("正在加载 Magpie 模型…")
+                        .controlSize(.small)
+                } else if let error {
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                } else if matches.isEmpty {
+                    Text(models.isEmpty ? "Magpie 暂无可选模型" : "没有匹配的模型")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            ForEach(matches) { model in row(model.title, id: model.id) }
+                        }
+                    }
+                }
+            }
+            .frame(height: 310, alignment: .topLeading)
+        }
+        .padding(12)
+        .frame(width: 350, alignment: .leading)
+        .task {
+            defer { isLoading = false }
+            guard let ssh else {
+                error = "请先连接远端主机"
+                return
+            }
+            do {
+                models = try await Magpie(ssh: ssh).models(for: agent)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func row(_ title: String, id: String?) -> some View {
+        Button {
+            choose(id)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let id, title != id {
+                        Text(id)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                Spacer()
+                if selection == id {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ChatEffortPicker: View {
+    let ssh: SSHClient?
+    let agent: AgentKind
+    let modelID: String?
+    let selection: ThinkingEffort?
+    let choose: (ThinkingEffort?) -> Void
+
+    @State private var efforts: [ThinkingEffort]?
+    @State private var isLoading = true
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row("使用默认强度", effort: nil)
+            Divider()
+            Group {
+                if isLoading {
+                    ProgressView("正在读取思考档位…")
+                        .controlSize(.small)
+                } else if let error {
+                    Text(error)
+                        .foregroundStyle(.secondary)
+                } else if let efforts, !efforts.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 3) {
+                            ForEach(efforts, id: \.self) { effort in row(effort.title, effort: effort) }
+                        }
+                    }
+                } else {
+                    Text(efforts == nil ? "Magpie 暂无此模型的档位信息" : "此模型没有可选档位")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(height: 222, alignment: .topLeading)
+        }
+        .padding(12)
+        .frame(width: 245, alignment: .leading)
+        .task {
+            defer { isLoading = false }
+            guard let ssh else {
+                error = "请先连接远端主机"
+                return
+            }
+            do {
+                efforts = try await Magpie(ssh: ssh).thinkingEfforts(for: agent, modelID: modelID)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func row(_ title: String, effort: ThinkingEffort?) -> some View {
+        Button {
+            choose(effort)
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if selection == effort {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1139,7 +1215,7 @@ private struct PreparingConversationOverlay: View {
                 ThinkingRobotView(size: 64)
                 Text("正在准备会话")
                     .font(.headline)
-                Text("连接主机、读取模型配置与启动 Agent，完成后即可发送")
+                Text("连接主机并准备 Agent，完成后即可发送")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

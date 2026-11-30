@@ -1,18 +1,14 @@
 # KingAgent 代码总览
 
 > 读者对象：第一次接触这个仓库的工程师。目标：15 分钟内明白它做什么、代码怎么分层、改代码时哪里会踩坑。
-> 描述的是**当前工作区代码**（`git status` 有未提交改动，`Views/SubagentView.swift` 尚未纳入版本控制）。
 
 ---
 
 ## 1. 项目定位
 
-macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI 能力，只做两件事：
+KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 上的 Claude Code、Grok Build 和 Codex。Magpie 提供模型目录和推理设置，聊天区按对话选择模型和思考强度。
 
-1. 用**系统 `ssh`** 连远端主机（Linux/macOS/Windows 都行），在图形界面里**托管远端已装的编码 Agent CLI**：`claude` / `grok` / `codex`。
-2. 读写远端的 **Agent 模型配置文件**（`~/.claude/settings.json`、`~/.grok/config.toml`、`~/.codex/config.toml`），在界面里切模型。
-
-**给谁用**：手上有远程开发机（或一台 Windows 机器跑编码 Agent）的人。工作流：添加主机（可从 `~/.ssh/config` 直接挑）→ 主机下建项目（远程目录）→ 项目下建对话并选定 Agent → 聊天区发任务、看流式回复与工具调用 → 配套模型切换 / 内置终端 / 子代理面板。
+**给谁用**：手上有远程开发机（或一台 Windows 机器跑编码 Agent）的人。工作流：添加主机（可从 `~/.ssh/config` 直接挑）→ 主机下建项目（远程目录）→ 项目下建对话并选定 Agent → 聊天区发任务、看流式回复与工具调用 → 使用内置终端和子代理面板。
 
 **关键设计选择**：不内嵌 Agent 运行时，推理全发生在远端官方 CLI 里。这决定了整个架构是一层**进程托管 + 事件流解析**，而不是 Agent 循环。
 
@@ -40,9 +36,9 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
 - **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。远端列表随对话工作区保存和恢复；后台初始化事件只更新来源对话，不跨应用重启持久化。
 - **思考中气泡** `liveThinking`（只流式期间显示，截 6 行）、**停止按钮**（`stopAgent()`，变红色停止键）；**滚动跟随**用 `ChatScrollFollow`（**非 @State 的普通类**，避免每 tick 重渲染）+ 底部 `"chat-bottom"` 哨兵，只有用户往上拖才解除跟随。
 
-### 模型（`ModelPanelView`，顶栏 `cpu` 按钮以 sheet 打开，480×560）
+### Magpie
 
-读远端当前模型（claude 的 `model`、grok 的 `[models].default`、codex 的 `model`）+ 配置原文预览 + 内置目录 + 远端探测（grok 会跑 `grok models`）。「应用到远程」走**读-改-写**（python 内联脚本，临时文件 + `os.replace` 原子替换），保留用户已有字段。聊天区底部另有一个紧凑模型菜单，选中即生效。
+聊天区通过远端 Magpie 的 `/v1/models` 获取当前 Agent 的模型列表和支持的思考档位。选择以 `magpieModelID` 和 `thinkingEffort` 保存在对话中。Claude Code 和 Grok Build 切换时重启进程并恢复会话，Codex 将本次选择传给 `exec`。Grok 的模型目录由 Magpie 注册，恢复会话时通过 ACP 切换。自动提交摘要使用当前 Agent 在 Magpie 设置的默认网关模型。
 
 ### 终端（`TerminalView`，顶栏 `terminal` 按钮在详情区底部展开 300pt）
 
@@ -70,10 +66,9 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
   ContentView ──┬─ SidebarView / HostEditSheet / NewConversationSheet / RenameConversationSheet
         │       │  / ProjectEditSheet（添加项目 / 编辑项目）
         │       ├─ ChatView（含 SubagentCardView）+ 右侧 .inspector（SubagentPanelView）
-        │       ├─ TerminalView ──► SwiftTerm
-        │       └─ ModelPanelView（sheet）
+        │       └─ TerminalView ──► SwiftTerm
         ▼
-  AppRoot.shared   store: HostStore / session: SessionController（均 @MainActor，44 个 @Published）
+  AppRoot.shared   store: HostStore / session: SessionController（均 @MainActor）
         ├─ workspaces: [UUID: ConversationWorkspace]   ← 每对话一份工作区快照
         ├─ hostSSH:    [UUID: SSHClient]               ← 每主机一份连接
         ▼ 服务层
@@ -82,8 +77,8 @@ macOS 桌面壳（SwiftUI，Swift Package 可执行目标），本身不含 AI �
   │ 系统 ssh + ControlMaster│ 远端 Agent 子进程    │ 目录列表 / 读写   │
   │ shellKind 探测           │ 流式事件解析         │ 走 SSHClient.run │
   ├─────────────────────────┼─────────────────────┼──────────────────┤
-  │ ModelConfigService      │ SSHConfigReader     │ TerminalSession  │
-  │ 读改写模型配置           │ 解析 ~/.ssh/config  │ @MainActor，PTY  │
+  │ Magpie                  │ SSHConfigReader     │ TerminalSession  │
+  │ 读取 Agent 默认项和网关   │ 解析 ~/.ssh/config  │ @MainActor，PTY  │
   └─────────────────────────┴─────────────────────┴──────────────────┘
         ▼ 系统 /usr/bin/ssh -o ControlMaster=auto …   ▼ 远端 claude/grok/codex/bash + python3
 ```
@@ -103,9 +98,9 @@ ChatView.ComposerEditor（Return 触发 onSubmit）
       2. 追加 user ChatMessage；标题仍是「新对话」时用首条文本前 24 字自动改名
       3. isAgentBusy = true；streamBuffer = 新的空 assistant 消息
       4. onEvent = { e in Task { @MainActor in self.handle(e, conversationID: cid) } }
-      5. claude → bridge.processAlive? 否 → startPersistentClaude()
-                  bridge.send(text, images:)  ← 往 stdin 写一行 JSON；失败降级 runOnce
-         grok / codex → bridge.runOnce(prompt:workdir:onEvent:)
+      5. claude / grok → bridge.start(...) 按对话选择和 Magpie 默认项启动或恢复会话
+                        bridge.send(text, images:) 向 stdin 写入一行协议消息
+         codex → bridge.runOnce(prompt:workdir:onEvent:)
 ```
 
 **进程怎么起**（`AgentBridge.start`）：
@@ -207,7 +202,7 @@ selectConversation(id: A)
      → Task { await ensureConnected(...) }   ← 懒连接
 ```
 
-`ConversationWorkspace`（`AppModel.swift` 顶部）捕获：`bridge` / `remoteFS` / `terminals` / `activeTerminalID` / `status` / `chatMessages` / `composerText` / `composerImages` / `isAgentBusy` / `bridgeIsStarted` / `remotePath` / `files` / `selectedFilePath` / `editorText` / `editorOriginal` / `fileError` / `modelSnapshot` / `selectedModel` / `modelStatus` / `modelError` / `agentKind` / `streamBuffer` / `thinkingEffort` / `contextUsage` / `subagents` / `openSubagentID` / `showSubagentPanel`。
+`ConversationWorkspace`（`AppModel.swift` 顶部）捕获：`bridge` / `remoteFS` / `terminals` / `activeTerminalID` / `status` / `chatMessages` / `composerText` / `composerImages` / `isAgentBusy` / `bridgeIsStarted` / `remotePath` / `files` / `selectedFilePath` / `editorText` / `editorOriginal` / `fileError` / `agentKind` / `streamBuffer` / `contextUsage` / `subagents` / `openSubagentID` / `showSubagentPanel`。
 
 **最关键的一条纪律**：新增需要跨对话保留的 `@Published`，必须同步**四处**——① `@Published var x` 属性声明；② `ConversationWorkspace` 的字段；③ `captureWorkspace()` 的构造参数；④ `applyWorkspace(_:)` 的赋值。漏掉任何一处，切走再切回来该状态会**静默丢失**（不报错）。
 
@@ -219,7 +214,7 @@ selectConversation(id: A)
 
 另有两个「按主机」而非「按对话」的集合：`hostSSH`（连接）与 `connectedHostIDs` / `connectingHostIDs`（侧边栏状态灯数据源）。`busyConversationIDs` 则是「哪些对话在跑」——切走以后 `isAgentBusy` 已不代表它。
 
-**并发模型**：`SSHClient` / `AgentBridge` 是 `actor`；`SessionController` / `HostStore` / `TerminalSession` / `AppRoot` 是 `@MainActor`；`RemoteFS` / `ModelConfigService` / `SSHConfigReader` / `ShellQuoting` / `ImagePasteSupport` 是无状态 struct/enum。跨边界回 UI 一律 `Task { @MainActor in ... }`。`AgentBridge` 两处细节：`LineSplitter` 是 `@unchecked Sendable` + `NSLock`（进程 pipe 回调不在 actor 上）；`runOnce` 用 `withCheckedContinuation` + `ioQueue` 轮询 `isRunning`，而不是阻塞 `waitUntilExit`。
+**并发模型**：`SSHClient` / `AgentBridge` 是 `actor`；`SessionController` / `HostStore` / `TerminalSession` / `AppRoot` 是 `@MainActor`；`RemoteFS` / `Magpie` / `SSHConfigReader` / `ShellQuoting` / `ImagePasteSupport` 是无状态 struct/enum。跨边界回 UI 一律 `Task { @MainActor in ... }`。`AgentBridge` 两处细节：`LineSplitter` 是 `@unchecked Sendable` + `NSLock`（进程 pipe 回调不在 actor 上）；`runOnce` 用 `withCheckedContinuation` + `ioQueue` 轮询 `isRunning`，而不是阻塞 `waitUntilExit`。
 
 **流式持久化限流**：流式每秒 30–80 个事件，逐个落盘会重编码整棵树。`schedulePersistChat` 合并成**至少间隔 500ms 一次写**（`persistMinInterval`），`.done` / `.error` 这类回合边界立即写；切对话前 `cancelPendingPersist()`，避免刚同步写完又被异步刷一次。
 
@@ -251,7 +246,7 @@ selectConversation(id: A)
 2. **包装方式**：unix 走 `bash -lc '<script>'`（登录 shell 才读到用户 PATH）；PowerShell 不能这么包——Windows OpenSSH 的 DefaultShell 已是 PowerShell，脚本直接透传，只加前缀。
 3. **内建命令不存在**：`exec`、`source` 等在 PowerShell 下没有。这就是 `buildLaunchCommand` 对 claude 分支按 `shellKind` 分派、只给 unix 加 `exec ` 前缀的原因。
 4. **`cd`**：unix 是 `cd "$HOME"/'sub'`（前导 `~` 必须交给 shell 展开，不能单引号包住）；PowerShell 是 `Set-Location (Join-Path $HOME 'sub')`，且 `/` 要换 `\`。
-5. **JSON 与文件写入**：unix 一律 `python3 -c <脚本> <参数>`，不写 shell 内联（引号地狱）；PowerShell 要同时试 `python` 和 `py -3`（`ModelConfigService.runPython`）。unix 写文件用 base64 + 临时文件 + `os.replace`；PowerShell 用 `[IO.File]::WriteAllBytes`。
+5. **远程文件和进程状态**用 Python 或 PowerShell 脚本处理。PowerShell 启动 Agent 时依次探测 `python`、`python3` 和 `py -3`。Unix 写文件用临时文件与 `os.replace`，PowerShell 用 `[IO.File]::WriteAllBytes`。
 
 `Support/ShellQuoting.swift` 就是这层适配：`quote`（POSIX 单引号，`'` → `'\''`）、`psQuote`（`'` → `''`）、`wrapLoginShell`、`cdCommand` / `cdPrefix`、`agentPathPrefix` / `psPathPrefix`，以及 `ANSI.strip`（手写状态机，处理 CSI 与 OSC/BEL/ST）。
 
@@ -274,11 +269,11 @@ Sources/KingAgent/
   AppModel.swift          SessionController（@MainActor，45 个 @Published，1413 行）
                           + ConversationWorkspace + ConnectionStatus
   Models/AgentKind.swift      claude/grok/codex；displayName/systemImage/brandIcon/remoteBinary
-  Models/ChatModels.swift     ChatRole, ThinkingEffort, ToolCallRecord, SubagentStatus, SubagentCard,
+  Models/ChatModels.swift     ChatRole, ToolCallRecord, SubagentStatus, SubagentCard,
                               SubagentRun, AttachedImage, ChatMessage, ContextUsage, SubagentEvent,
                               RemoteAgentEvent
   Models/HostProfile.swift    主机档案 + sshConfigAlias 与 sshTarget 的取舍
-  Models/RemoteFSModels.swift RemoteFileEntry, RemoteModelSnapshot
+  Models/RemoteFSModels.swift RemoteFileEntry
   Models/SidebarModels.swift  ProjectItem, ConversationItem（claudeSessionID / subagents）、
                               StoredChatMessage / StoredToolCall / StoredSubagentCard / StoredSubagentRun
   Models/SlashCommands.swift  斜杠命令目录 + query(from:) / resolved(remoteNames:)
@@ -287,7 +282,7 @@ Sources/KingAgent/
   Services/AgentBridge.swift  actor，778 行；进程托管 + parseAgentEvents / ParsedAgentLine + 用量估算
                               + LineSplitter
   Services/RemoteFS.swift     struct；目录列表 / 读写文件（两个 shell 分支各一套脚本）
-  Services/ModelConfigService.swift  struct；三个 Agent 的模型配置读改写（python 内联脚本）
+  Services/Magpie.swift       读取远端 Magpie 的模型目录、Agent 默认项和网关地址
   Services/HostStore.swift    @MainActor；三级模型 + hosts.json / tree.json
   Services/SSHConfigReader.swift  按 ssh 语义解析 ~/.ssh/config（Include/Match/通配/排除）
   Services/TerminalSession.swift  @MainActor；openpty + posix_spawn ssh -tt，原始字节 + 512KB backlog
@@ -304,7 +299,6 @@ Sources/KingAgent/
   Views/ChatView.swift        1363 行；聊天区 + composer + Markdown + 工具卡 + 图片 + 用量环 + 斜杠菜单
   Views/SubagentView.swift    【未跟踪】SubagentCardView / SubagentPanelView / 列表 / 详情
   Views/TerminalView.swift    SwiftTerm 终端、多标签、TerminalEmulatorStore、TerminalEmulator
-  Views/ModelPanelView.swift  模型配置面板
   Views/FilesView.swift       远程文件浏览 + 简易编辑器（**当前无入口**）
   Views/MarkdownText.swift    MarkdownBody（分段：正文片段→MarkdownRenderer + MarkdownNSTextView，
                               代码块→MarkdownCodeBlock）+ MarkdownParser 块解析
@@ -320,7 +314,7 @@ Sources/KingAgent/
 
 **为什么必须用完整 Xcode 工具链**：CommandLineTools 缺 `SwiftUIMacros`，`@State` / `@Observable` 这类宏会直接编译失败。裸跑 `swift run` 时看到的报错**通常不是根因**，别顺着它去改代码。手动跑先 `export DEVELOPER_DIR=...`，或 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`。
 
-**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / 模型配置 / Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为，连 `user@192.168.1.10`）、`smoke_model_config.py`（三个 Agent 的配置读改写）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。
+**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / Magpie 和 Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为，连 `user@192.168.1.10`）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。
 
 `SwiftTerm` 的用途：**真终端模拟器**。`TerminalSession` 只管 PTY 字节收发，VT/xterm 序列解析、颜色、光标定位、TUI 渲染全交给 SwiftTerm 的 `TerminalView`（在 `TerminalView.swift` 里 alias 成 `STTerminalView`，以免和自己的视图重名）。
 
@@ -344,7 +338,6 @@ Sources/KingAgent/
 以下是**当前代码的真实状态**，不是猜测：
 
 - **`AppRoot.showProjectEditor` / `editingProject` / `isAddingProject` 现在是项目弹窗的唯一入口**：`SidebarView` 的「添加项目」置 `isAddingProject = true`、「⋯ → 编辑项目」置 `false`，`ContentView` 的 `.sheet` 打开 `ProjectEditSheet`。编辑只调 `HostStore.renameProject`，**路径只显示不写回**（`ProjectItem.remotePath` 不在编辑路径上）。`NewConversationSheet` 的「新项目目录」分支仍用于「新建对话」入口。
-- **`thinkingEffort` 已接上 CLI（2026-09 起）**：claude 走 spawn 参数 `claude --effort <level>`（取值域 low/medium/high/xhigh/max，**没有 off**），grok 走 `grok agent --effort <level>`（别名 `--reasoning-effort`），codex 走 `~/.codex/config.toml` 顶层的 `model_reasoning_effort`。档位集合来自该模型在渠道里填的 `reasoningLevels`，**没填就不传**——官方会话因此不会被塞进用户没要求的参数。claude / grok 的 `--effort` 是启动参数，改档会重拉进程（靠 `--resume` 接回 claude 上下文），判据是 `AgentBridge.effortMismatched(_:)`。
 - **若干死代码**：`AgentBridge.parseAgentLine(_:kind:)`（无调用者，`parseAgentEvents` 才是唯一在用入口）、`RemoteAgentEvent.textDelta`（`AppModel` 两个 switch 都处理了，但没有解析器会发出它）、`SlashCommands.matches(for:)`（ChatView 自己内联了同样的过滤）、`AgentKind.remoteBinary`（无人引用）。
 
 ---
@@ -352,5 +345,5 @@ Sources/KingAgent/
 ## 12. 安全边界
 
 - SSH 全部 `BatchMode=yes`：**界面里不会提示密码**，必须预先配好密钥或 ssh-agent。
+- `StrictHostKeyChecking=accept-new` 会在首次连接时接受主机密钥。
 - 远端 Claude 以 `--dangerously-skip-permissions` 启动，等于把该主机全权交给模型。**只连可信主机**。
-- 模型配置写入直接作用于用户真实在用的 `~/.claude/settings.json` / `~/.grok/config.toml` / `~/.codex/config.toml`（读-改-写 + 原子替换，尽量保留已有字段），界面里保存前可预览原文；`StrictHostKeyChecking=accept-new` 表示首次连接自动接受主机密钥。

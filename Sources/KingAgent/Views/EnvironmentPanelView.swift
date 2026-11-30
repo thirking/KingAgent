@@ -207,7 +207,7 @@ struct EnvironmentPanelView: View {
 
     private func commitForm(_ status: RemoteGitStatus) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("提交信息（留空将自动生成）…", text: $commitMessage, axis: .vertical)
+            TextField("提交信息（留空由 Magpie 生成）…", text: $commitMessage, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .lineLimit(3...5)
@@ -234,7 +234,6 @@ struct EnvironmentPanelView: View {
             }
             .toggleStyle(.checkbox)
 
-            // 让 Agent 写提交信息要好几秒，期间得让用户看到它在干活，而不是按钮变灰。
             if let status = session.gitActionStatus {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)

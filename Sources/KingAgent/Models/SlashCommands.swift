@@ -23,6 +23,9 @@ struct SlashCommand: Identifiable, Hashable, Sendable {
 }
 
 enum SlashCommands {
+    private static let model = SlashCommand(name: "model", summary: "选择此对话的模型", category: .command)
+    private static let effort = SlashCommand(name: "effort", summary: "设置此对话的思考强度", category: .command)
+
     /// Curated picker list. Remote agent may not implement every entry.
     static let all: [SlashCommand] = [
         .init(name: "init", summary: "guided AGENTS.md setup", category: .command),
@@ -30,7 +33,8 @@ enum SlashCommands {
         .init(name: "compact", summary: "compact conversation history to free context", category: .command),
         .init(name: "clear", summary: "clear the conversation context", category: .command),
         .init(name: "status", summary: "show current session and model status", category: .command),
-        .init(name: "model", summary: "switch the active model", category: .command),
+        model,
+        effort,
         .init(name: "help", summary: "list available commands", category: .command),
         .init(name: "dream", summary: "consolidate project memory from memory files and raw trajectory", category: .skill),
         .init(name: "distill", summary: "find repeated workflows and package them into skills or commands", category: .skill),
@@ -40,6 +44,10 @@ enum SlashCommands {
         .init(name: "claude-code", summary: "operate Claude Code CLI via the terminal", category: .skill),
         .init(name: "codex", summary: "run OpenAI Codex CLI in headless environments", category: .skill),
     ]
+
+    static func isModelControl(_ name: String) -> Bool {
+        ["model", "effort", "fast", "ultracode"].contains(name.lowercased())
+    }
 
     /// While the caret is still on the first `/token` (no space yet), return the query after `/`.
     /// A space means the user finished picking — close the menu so Return can send.
@@ -60,7 +68,7 @@ enum SlashCommands {
     static func resolved(remoteNames: [String]) -> [SlashCommand] {
         guard !remoteNames.isEmpty else { return all }
         let known = Dictionary(uniqueKeysWithValues: all.map { ($0.name, $0) })
-        return remoteNames.map { name in
+        return [model, effort] + remoteNames.filter { !isModelControl($0) }.map { name in
             if let cmd = known[name] { return cmd }
             return SlashCommand(name: name, summary: "", category: .skill)
         }

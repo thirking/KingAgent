@@ -17,6 +17,8 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var agentKind: AgentKind
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    var magpieModelID: String? = nil
+    var thinkingEffort: ThinkingEffort? = nil
 
     /// Lightweight chat persistence (no tools binary payloads beyond text)
     var messages: [StoredChatMessage] = []

@@ -90,9 +90,9 @@ enum GrokACP {
         return nil
     }
 
-    static func contextWindow(fromSessionNew result: [String: Any]) -> Int? {
+    static func contextWindow(fromSessionNew result: [String: Any], modelID: String? = nil) -> Int? {
         let models = result["models"] as? [String: Any]
-        let current = models?["currentModelId"] as? String
+        let current = modelID ?? models?["currentModelId"] as? String
         let list = models?["availableModels"] as? [[String: Any]] ?? []
         if let current,
            let row = list.first(where: { $0["modelId"] as? String == current }),

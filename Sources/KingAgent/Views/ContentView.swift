@@ -6,7 +6,6 @@ final class AppRoot: ObservableObject {
     static let shared = AppRoot()
     let store = HostStore()
     let session = SessionController()
-    let modelSettings = ModelSettingsStore()
     @Published var showHostEditor = false
     @Published var editingHost: HostProfile?
     /// `showHostEditor` opened from the「主机」header's「新建主机」button rather than
@@ -17,8 +16,6 @@ final class AppRoot: ObservableObject {
     /// `showProjectEditor` opened from「添加项目」rather than「编辑项目」, which is what
     /// decides between creating a project and renaming an existing one.
     @Published var isAddingProject = false
-    /// 侧边栏底部「设置」打开的系统设置面板。
-    @Published var showSystemSettings = false
 }
 
 /// 详情栏里正文与环境信息面板的尺寸约定。
@@ -176,12 +173,8 @@ struct ContentView: View {
         .sheet(isPresented: $session.showRenameConversation) {
             RenameConversationSheet(store: store, session: session)
         }
-        .sheet(isPresented: $root.showSystemSettings) {
-            SettingsPanelView(settings: root.modelSettings)
-        }
         .onAppear {
             session.bind(store: store)
-            session.attach(root.modelSettings)
             // 从别的应用切回来时远端可能已经被改过，面板要跟上。
             session.startObservingAppActivation()
         }
@@ -205,13 +198,11 @@ struct ContentView: View {
                     isEnvironmentCollapsed: envChrome.isCollapsed,
                     store: store,
                     session: session,
-                    modelSettings: root.modelSettings,
                     showTerminal: $showTerminal
                 )
 
                 ChatView(
                     session: session,
-                    modelSettings: root.modelSettings,
                     projectName: store.project(id: conv.projectID)?.name ?? "",
                     trailingReserve: envChrome.trailingReserve
                 )
@@ -301,9 +292,7 @@ struct HeaderView: View {
 
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
-    @ObservedObject var modelSettings: ModelSettingsStore
     @Binding var showTerminal: Bool
-    @State private var showModel = false
     @State private var showEnvironment = false
 
     @State private var isEditingTitle = false
@@ -364,14 +353,6 @@ struct HeaderView: View {
                 withAnimation(.easeInOut(duration: 0.15)) { showTerminal.toggle() }
             }
             .foregroundStyle(showTerminal ? Color.accentColor : Color.secondary)
-
-            HeaderIconButton(systemImage: "cpu", help: "远程模型配置") {
-                showModel.toggle()
-            }
-            .sheet(isPresented: $showModel) {
-                ModelPanelView(session: session, settings: modelSettings)
-                    .frame(width: 780, height: 620)
-            }
         }
         .padding(.leading, isSidebarCollapsed ? Self.collapsedLeadingInset : 16)
         .padding(.trailing, 16)

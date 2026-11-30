@@ -102,7 +102,7 @@ enum WindowChromeHarness {
         UserDefaults.standard.set("Maximize", forKey: "AppleActionOnDoubleClick")
         print("PASS: 正文双击不触发放大，尊重系统双击偏好")
 
-        try await click(window, at: NSPoint(x: window.frame.width - 116, y: window.frame.height - 28))
+        try await click(window, at: NSPoint(x: window.frame.width - 73, y: window.frame.height - 28))
         try await Task.sleep(for: .milliseconds(350))
         try require(root.session.showFilesPanel, "文件按钮被顶栏窗口操作拦截")
         try require(window.sheets.isEmpty, "文件按钮应展开侧栏，不应打开弹窗")

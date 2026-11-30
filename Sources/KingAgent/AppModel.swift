@@ -39,19 +39,10 @@ struct ConversationWorkspace {
     var editorText: String = ""
     var editorOriginal: String = ""
     var fileError: String? = nil
-    var modelSnapshot: RemoteModelSnapshot? = nil
-    var selectedModel: String = ""
-    var modelStatus: String = ""
-    var modelError: String? = nil
-    /// grok 官方登录态；nil 表示尚未检测。跟着面板刷新走，不单独持久化。
-    var grokAuthStatus: GrokAuthStatus? = nil
-    /// grok 官方账号额度；nil 表示尚未查询。跟着面板刷新走，不单独持久化。
-    var grokBillingUsage: GrokBillingUsage? = nil
     var agentKind: AgentKind = .claude
     var streamBuffer: ChatMessage? = nil
     /// 本轮处理的开始时刻；切走再切回时「已处理 Ns」不该从头计时。
     var turnStartedAt: Date? = nil
-    var thinkingEffort: ThinkingEffort = .high
     var contextUsage: ContextUsage? = nil
     var subagents: [SubagentRun] = []
     var openSubagentID: UUID? = nil
@@ -83,13 +74,8 @@ final class SessionController: ObservableObject {
     @Published var selectedProjectID: UUID?
     @Published var selectedConversationID: UUID?
     @Published var status: ConnectionStatus = .idle
-    /// 打开对话后建立连接的这段时间。`ensureConnected` 里包含 SSH `ControlMaster` 握手、
-    /// 探测远端 shell、读模型配置、`claude`/`grok` 进程启动（claude 还要再等 800ms 确认没退出），
-    /// 冷启动十几秒很正常。此前界面只把输入框灰掉，看起来和「连接失败」没区别，用户会以为
-    /// 已经可以输入而反复点发送。这一位横跨整段，「就绪」才落回 false。
-    ///
-    /// 不能改用 `status == .connecting` 推断：从别的对话切回本机已有连接的对话时状态是
-    /// `.connected`，但模型配置、文件列表、持久会话仍要重新拉一遍。
+    /// 对话准备包括 SSH 连接、读取文件和 Git 状态以及启动 Claude。
+    /// 复用 SSH 连接时也可能需要准备工作区。
     @Published private(set) var isPreparingConversation = false
 
     /// Sidebar host row hover (status dot ↔ menu swap)
@@ -120,22 +106,6 @@ final class SessionController: ObservableObject {
     @Published var editorOriginal: String = ""
     @Published var fileError: String?
 
-    @Published var modelSnapshot: RemoteModelSnapshot?
-    @Published var selectedModel: String = ""
-    @Published var modelStatus: String = ""
-    @Published var modelError: String?
-    /// grok 官方登录态；nil 表示尚未检测。身份在 `~/.grok/auth.json`，与渠道配置无关。
-    @Published var grokAuthStatus: GrokAuthStatus?
-    /// grok 官方账号额度（`/billing?format=credits`）；nil 表示尚未查询。登录成功后才有意义。
-    @Published var grokBillingUsage: GrokBillingUsage?
-    /// 渠道与代理设置的来源，`attach(_:)` 注入。代理是每次 spawn grok 都要读的动态值，
-    /// 走不了 plan 参数那种一次性通道。
-    var modelSettings: ModelSettingsStore?
-    /// 进行中的 grok 登录；nil 表示没有。瞬态状态，不进 workspace——登录是面板
-    /// 打开期间的事，跨对话没有意义。
-    @Published var grokLoginPhase: GrokLoginPhase?
-    private var grokLogin: GrokLoginSession?
-    @Published var thinkingEffort: ThinkingEffort = .high
     /// Context-window fill for the active conversation; nil until Claude reports a `result`.
     @Published var contextUsage: ContextUsage?
     /// Subagents (Claude `Task` calls) of the active conversation, transcripts included.
@@ -232,6 +202,33 @@ final class SessionController: ObservableObject {
     private var streamBuffer: ChatMessage?
     private var bridgeIsStarted = false
     private var agentKind: AgentKind = .claude
+    var chatAgentKind: AgentKind { agentKind }
+    var chatModelID: String? {
+        selectedConversationID.flatMap { store?.conversation(id: $0)?.magpieModelID }
+    }
+    var chatThinkingEffort: ThinkingEffort? {
+        selectedConversationID.flatMap { store?.conversation(id: $0)?.thinkingEffort }
+    }
+
+    func selectChatModel(_ modelID: String?, for conversationID: UUID) {
+        guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
+              let store, var conversation = store.conversation(id: conversationID),
+              conversation.magpieModelID != modelID else { return }
+        objectWillChange.send()
+        conversation.magpieModelID = modelID
+        conversation.thinkingEffort = nil
+        store.updateConversation(conversation)
+    }
+
+    func selectThinkingEffort(_ effort: ThinkingEffort?, for conversationID: UUID) {
+        guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
+              effort?.isSupported(by: agentKind) != false,
+              let store, var conversation = store.conversation(id: conversationID),
+              conversation.thinkingEffort != effort else { return }
+        objectWillChange.send()
+        conversation.thinkingEffort = effort
+        store.updateConversation(conversation)
+    }
     /// 当前这一轮处理的开始时刻。`streamBuffer` 会在回合中途被替换、落后台又重建，
     /// 不能靠它携带计时起点，所以单独存一份；回合结束时按它给首条消息打上完成时刻。
     private var turnStartedAt: Date?
@@ -283,12 +280,6 @@ final class SessionController: ObservableObject {
 
     func bind(store: HostStore) {
         self.store = store
-    }
-
-    /// 渠道与代理设置的来源。代理是每次 spawn grok 都要读的动态值，走不了 plan 参数
-    /// 那种一次性通道；强引用即可——与 AppRoot 同生命周期，无环。
-    func attach(_ settings: ModelSettingsStore) {
-        modelSettings = settings
     }
 
     /// 应用重新回到前台时重读一次远端 git 状态。用户在别的终端提交、切分支、跑脚本
@@ -524,7 +515,7 @@ final class SessionController: ObservableObject {
     ///
     /// 缺件只可能来自更早的版本：那时这些字段还没进 workspace，或那时 `remotePath` 会重置成
     /// `~`。不能改成「每次都补读」——那正是切回时要等的那几次 SSH 往返。
-    private func needsPrime(_ w: ConversationWorkspace) -> (files: Bool, model: Bool, git: Bool)? {
+    private func needsPrime(_ w: ConversationWorkspace) -> (files: Bool, git: Bool)? {
         var files = w.files.isEmpty
         if !files,
            let project = store?.project(id: w.projectID),
@@ -535,9 +526,8 @@ final class SessionController: ObservableObject {
         }
         // 非 git 项目本来就永远是 unavailable，反复去问一次仓库状态没有意义。
         let git = w.gitState == nil && w.projectID != UUID()
-        let model = w.modelSnapshot == nil
-        guard files || model || git else { return nil }
-        return (files, model, git)
+        guard files || git else { return nil }
+        return (files, git)
     }
 
     private func captureWorkspace() -> ConversationWorkspace {
@@ -562,16 +552,9 @@ final class SessionController: ObservableObject {
             editorText: editorText,
             editorOriginal: editorOriginal,
             fileError: fileError,
-            modelSnapshot: modelSnapshot,
-            selectedModel: selectedModel,
-            modelStatus: modelStatus,
-            modelError: modelError,
-            grokAuthStatus: grokAuthStatus,
-            grokBillingUsage: grokBillingUsage,
             agentKind: agentKind,
             streamBuffer: streamBuffer,
             turnStartedAt: turnStartedAt,
-            thinkingEffort: thinkingEffort,
             contextUsage: contextUsage,
             subagents: subagents,
             openSubagentID: openSubagentID,
@@ -631,16 +614,9 @@ final class SessionController: ObservableObject {
         editorText = s.editorText
         editorOriginal = s.editorOriginal
         fileError = s.fileError
-        modelSnapshot = s.modelSnapshot
-        selectedModel = s.selectedModel
-        modelStatus = s.modelStatus
-        modelError = s.modelError
-        grokAuthStatus = s.grokAuthStatus
-        grokBillingUsage = s.grokBillingUsage
         agentKind = s.agentKind
         streamBuffer = s.streamBuffer
         turnStartedAt = s.turnStartedAt
-        thinkingEffort = s.thinkingEffort
         contextUsage = s.contextUsage
         subagents = s.subagents
         // A panel left pointing at a subagent this conversation does not have would open empty.
@@ -746,7 +722,7 @@ final class SessionController: ObservableObject {
         store?.upsert(updated)
     }
 
-    /// 让一段对话可以开始聊天：连主机、拉起 bridge、把远端配置读齐（模型、文件、git）。
+    /// 让一段对话可以开始聊天：连主机、拉起 bridge、读取远端文件和 Git 状态。
     ///
     /// 只要还有一个 async 点没回来，界面就一直盖着 loading（`isPreparingConversation`）——
     /// 这中间的输入框是能打字但发不出去的，不给提示就会被当成「点了没反应」。票走
@@ -754,7 +730,7 @@ final class SessionController: ObservableObject {
     private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore, prepareToken token: Int) async {
         defer { finishPreparing(token: token) }
         if let client = hostSSH[host.id] {
-            // 已经有缓存的对话只需把引用接回来：模型配置、文件列表、git 状态、claude 持久会话
+            // 已经有缓存的对话只需把引用接回来：文件列表、Git 状态和持久会话
             // 都在切走时随 workspace 保存了，重读一遍不会带来新信息，只是让切回时又等一遍
             // SSH 往返、界面再盖一次「正在准备会话」。只有真正缺东西时才去读（见 needsPrime）。
             let resuming = workspaces[conversationID].flatMap { needsPrime($0) }
@@ -772,7 +748,6 @@ final class SessionController: ObservableObject {
             }
             if bridge == nil {
                 bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
-                await bridge?.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
             }
             if let prime = resuming {
                 if prime.files {
@@ -781,14 +756,12 @@ final class SessionController: ObservableObject {
                     }
                     await refreshFiles()
                 }
-                if prime.model { await refreshModel() }
                 if prime.git { await refreshGit() }
             } else if workspaces[conversationID] == nil {
                 if let fs = remoteFS, let expanded = try? await fs.expandPath(projectPath) {
                     remotePath = expanded
                 }
                 await refreshFiles()
-                await refreshModel()
                 await refreshGit()
             }
             if agentKind == .claude, !bridgeIsStarted {
@@ -816,7 +789,6 @@ final class SessionController: ObservableObject {
             }
             ssh = client
             bridge = AgentBridge(ssh: client, profile: host, agentKind: agentKind)
-            await bridge?.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
             remoteFS = RemoteFS(ssh: client, profile: host)
             let term = TerminalSession(profile: host, controlPath: client.controlPath)
             terminals = [term]
@@ -826,7 +798,6 @@ final class SessionController: ObservableObject {
                 remotePath = expanded
             }
             await refreshFiles()
-            await refreshModel()
             await refreshGit()
             if agentKind == .claude {
                 await startPersistentClaude()
@@ -1149,6 +1120,16 @@ final class SessionController: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = composerImages
         guard !trimmed.isEmpty || !images.isEmpty else { return }
+        if let command = trimmed.split(whereSeparator: \.isWhitespace).first,
+           command.hasPrefix("/"), SlashCommands.isModelControl(String(command.dropFirst())) {
+            composerText = ""
+            switch command.lowercased() {
+            case "/model": appendSystem("请从输入框旁选择模型")
+            case "/effort": appendSystem("请从输入框旁选择思考强度")
+            default: appendSystem("请在 Magpie 中调整推理设置")
+            }
+            return
+        }
         guard let bridge, let ssh else {
             appendSystem("尚未连接 Agent，请先连接主机", isError: true)
             return
@@ -1235,30 +1216,20 @@ final class SessionController: ObservableObject {
         // 后面的每个 await 都可能切换对话，运行参数必须属于发起发送的那一份工作区。
         let kind = agentKind
         let workdir = remotePath
-        let effort = effortArgument
-        let proxy = modelSettings?.grokEffectiveProxyURL
-        let configToken = grokConfigToken
-        let modelSlug = grokModelSlug
         let conversation = store?.conversation(id: conversationID)
+        let modelID = conversation?.magpieModelID
+        let effort = conversation?.thinkingEffort
         let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
         do {
             if kind == .codex {
-                try await bridge.runOnce(prompt: outboundText, workdir: workdir, onEvent: onEvent)
+                try await bridge.runOnce(prompt: outboundText, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
             } else {
-                await bridge.setGrokProxy(proxy)
-                await bridge.setGrokConfigToken(configToken)
-                let proxyStale = await bridge.grokProxyMismatched
-                let effortStale = await bridge.effortMismatched(effort)
-                let configStale = await bridge.grokConfigMismatched
-                if proxyStale || effortStale || configStale {
-                    guard await bridge.stop() else {
-                        throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
-                    }
-                }
                 try Task.checkCancellation()
                 do {
-                    try await bridge.start(workdir: workdir, resumeSessionID: resumeID,
-                                           effort: effort, grokModelSlug: modelSlug, onEvent: onEvent)
+                    try await bridge.start(
+                        workdir: workdir, resumeSessionID: resumeID, modelID: modelID, effort: effort,
+                        reloadMagpie: true, onEvent: onEvent
+                    )
                 } catch AgentBridge.StartError.missingSession {
                     try Task.checkCancellation()
                     guard await bridge.stop() else {
@@ -1269,7 +1240,7 @@ final class SessionController: ObservableObject {
                         original.claudeSessionID = nil
                         store?.updateConversation(original)
                     }
-                    try await bridge.start(workdir: workdir, effort: effort, onEvent: onEvent)
+                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
                     handle(.system("原 Claude 会话无法恢复，已开启新会话并重试"), conversationID: conversationID)
                 }
                 try Task.checkCancellation()
@@ -1291,7 +1262,7 @@ final class SessionController: ObservableObject {
                     try Task.checkCancellation()
                     setBridgeStarted(false, conversationID: conversationID)
                     handle(.system("流式发送失败，改用单次调用：\(error.localizedDescription)"), conversationID: conversationID)
-                    try await bridge.runOnce(prompt: outboundText, workdir: workdir, onEvent: onEvent)
+                    try await bridge.runOnce(prompt: outboundText, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
                 }
             }
         } catch {
@@ -1382,38 +1353,21 @@ final class SessionController: ObservableObject {
         }
     }
 
-    /// 该传给 claude / grok 的 `--effort` 值，nil 表示不传。
-    ///
-    /// 只在当前模型的 `reasoningLevels` 里确实列出了这个档时才传：档位域由 CLI 定
-    /// （low/medium/high/xhigh/max），模型没声明支持哪些档就一律不传——官方会话因此
-    /// 不会被塞进一个用户没要求的参数。判定口径与菜单（`effortChoices`）同源。
-    var effortArgument: String? {
-        guard let modelSettings else { return nil }
-        let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
-        let levels = modelSettings.effortLevels(for: selectedAgentKind, current: key)
-        guard levels.contains(thinkingEffort) else { return nil }
-        return thinkingEffort.rawValue
-    }
-
-    /// 聊天区档位菜单的候选：模型声明了什么就列什么，一个都没有时菜单为空。
-    var effortChoices: [ThinkingEffort] {
-        guard let modelSettings else { return [] }
-        let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
-        return modelSettings.effortLevels(for: selectedAgentKind, current: key)
-    }
-
     func startPersistentClaude() async {
         guard agentKind == .claude, let bridge else { return }
         let convID = selectedConversationID
         let workdir = remotePath
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
-        let effort = effortArgument
+        let modelID = chatModelID
+        let effort = chatThinkingEffort
         // 对话回退用：一次性消费，只作用在这次拉起上。「回到某处」之后正常重启就回到
         // 普通 resume，否则每次重连都会把之后累积的对话再截掉一遍。
         let anchor = pendingResumeAnchor
         pendingResumeAnchor = nil
         do {
-            try await bridge.start(workdir: workdir, resumeSessionID: resumeID, effort: effort, resumeAnchor: anchor) { [weak self] event in
+            try await bridge.start(
+                workdir: workdir, resumeSessionID: resumeID, resumeAnchor: anchor, modelID: modelID, effort: effort
+            ) { [weak self] event in
                 await MainActor.run {
                     self?.handle(event, conversationID: convID)
                 }
@@ -1439,7 +1393,7 @@ final class SessionController: ObservableObject {
                 conv.claudeSessionID = nil
                 store.updateConversation(conv)
                 do {
-                    try await bridge.start(workdir: workdir, resumeSessionID: nil, effort: effort, resumeAnchor: anchor) { [weak self] event in
+                    try await bridge.start(workdir: workdir, resumeAnchor: anchor, modelID: modelID, effort: effort) { [weak self] event in
                         await MainActor.run {
                             self?.handle(event, conversationID: convID)
                         }
@@ -1463,48 +1417,12 @@ final class SessionController: ObservableObject {
         saveWorkspaceIfNeeded()
     }
 
-    func startPersistentGrok() async {
-        guard agentKind == .grok, let bridge else { return }
-        let convID = selectedConversationID
-        let resumeID = convID.flatMap { store?.conversation(id: $0)?.grokSessionID }
-        await bridge.setGrokProxy(modelSettings?.grokEffectiveProxyURL)
-        await bridge.setGrokConfigToken(grokConfigToken)
-        do {
-            try await bridge.start(
-                workdir: remotePath,
-                resumeSessionID: resumeID,
-                effort: effortArgument,
-                grokModelSlug: grokModelSlug
-            ) { [weak self] event in
-                await MainActor.run {
-                    self?.handle(event, conversationID: convID)
-                }
-            }
-            guard !Task.isCancelled, selectedConversationID == convID else { return }
-            bridgeIsStarted = true
-        } catch {
-            guard !Task.isCancelled, !(error is CancellationError), selectedConversationID == convID else { return }
-            bridgeIsStarted = false
-            // 恢复失败不建新会话、不动原 id：界面历史还在，用户能自己判断要不要放弃这轮上下文。
-            if let resumeID, !resumeID.isEmpty {
-                appendSystem(
-                    "无法恢复 Grok 会话（\(resumeID.prefix(8))…）：\(error.localizedDescription)。"
-                        + "本地聊天记录不受影响；发送消息前请先选择是否新建会话。",
-                    isError: true
-                )
-            } else {
-                appendSystem("启动 Grok 会话失败: \(error.localizedDescription)", isError: true)
-            }
-        }
-        saveWorkspaceIfNeeded()
-    }
-
     /// 用户手动点刷新。失败要说出来——是他主动要求的动作，静默失败会让人以为按钮坏了。
     ///
     /// 刻意不看 `recapIsPending`：自动触发那次的通知可能永远等不到（见 `recapWaitTimeout`），
     /// 而此时界面上的刷新按钮正被转圈顶掉了。手动点击是用户最后的退路，必须能重发。
     func requestGrokRecap() async {
-        guard selectedAgentKind == .grok else { return }
+        guard agentKind == .grok else { return }
         guard let bridge, await bridge.persistentStarted else {
             appendSystem("Grok 会话未运行，先发一条消息再试", isError: true)
             return
@@ -2385,257 +2303,6 @@ final class SessionController: ObservableObject {
         }
     }
 
-    // MARK: - Model
-
-    func refreshModel() async {
-        guard let ssh else { return }
-        modelError = nil
-        modelStatus = "读取远程配置…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind, grokProxyURL: modelSettings?.grokEffectiveProxyURL)
-        do {
-            let snap = try await service.loadSnapshot()
-            modelSnapshot = snap
-            // 渠道生效时 `[models].default` 是段名 `kingagent`，界面要显示渠道里那个模型。
-            if agentKind == .grok, let id = modelSettings?.grokEffectiveModel()?.modelID, !id.isEmpty {
-                selectedModel = id
-            } else {
-                selectedModel = snap.currentModel
-            }
-            modelStatus = snap.currentModel.isEmpty ? "未检测到模型配置" : "当前: \(selectedModel)"
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "读取失败"
-        }
-        await refreshGrokAuth()
-        saveWorkspaceIfNeeded()
-    }
-
-    /// grok 的身份与渠道分属两个文件，这里只取 `~/.grok/auth.json` 的登录态。
-    /// 取不到时留 nil，界面按「未检测」处理——不要把检测失败显示成「需要登录」。
-    /// 登录可用时顺带查一次官方账号额度；未登录就清掉，免得面板还挂着上一份数字。
-    func refreshGrokAuth() async {
-        guard agentKind == .grok, let ssh else {
-            grokAuthStatus = nil
-            grokBillingUsage = nil
-            return
-        }
-        do {
-            grokAuthStatus = try await ModelConfigService(ssh: ssh, profile: .grok)
-                .loadGrokAuthStatus()
-        } catch {
-            // 检测失败必须和「确实未登录」分开：把原因留在 detail 里。
-            // 之前这里是 try?，一个解析失误会被吞成「未检测」，看不出到底怎么回事。
-            grokAuthStatus = GrokAuthStatus(
-                state: .unknown,
-                email: nil,
-                expiresAt: nil,
-                detail: "检测失败：\(error.localizedDescription)"
-            )
-        }
-        await refreshGrokBilling()
-    }
-
-    /// 官方账号额度。只在登录态可用时才打接口；失败也留在 detail 里，不和「未登录」混。
-    func refreshGrokBilling() async {
-        let state = grokAuthStatus?.state
-        guard agentKind == .grok, let ssh, state == .valid || state == .refreshable else {
-            grokBillingUsage = nil
-            return
-        }
-        do {
-            grokBillingUsage = try await ModelConfigService(
-                ssh: ssh,
-                profile: .grok,
-                grokProxyURL: modelSettings?.grokOfficialProxyURL
-            ).loadGrokBillingCredits()
-        } catch {
-            grokBillingUsage = GrokBillingUsage(
-                creditUsagePercent: nil,
-                periodStart: nil,
-                periodEnd: nil,
-                detail: "查询失败：\(error.localizedDescription)"
-            )
-        }
-    }
-
-    /// 拉起远端 `grok login --device-auth`，把设备码推给界面。
-    func startGrokLogin() {
-        guard agentKind == .grok, let ssh else { return }
-        let login = GrokLoginSession(ssh: ssh)
-        grokLogin = login
-        grokLoginPhase = .starting
-        Task {
-            do {
-                try await login.start(proxyURL: modelSettings?.grokOfficialProxyURL) { [weak self] phase in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.grokLoginPhase = phase
-                        // 登录成功后 auth.json 才更新，重读一次配置并把登录态刷成最新。
-                        if case .signedIn = phase { await self.refreshModel() }
-                    }
-                }
-            } catch {
-                grokLoginPhase = .failed(error.localizedDescription)
-            }
-        }
-    }
-
-    /// 关掉登录面板，并结束仍在等待授权的远端进程。
-    func cancelGrokLogin() {
-        let login = grokLogin
-        grokLogin = nil
-        grokLoginPhase = nil
-        Task { await login?.cancel() }
-    }
-
-    /// 登出 grok 官方账号。只清远端凭据，`config.toml` 里的渠道配置不受影响。
-    func logoutGrok() async {
-        guard agentKind == .grok, let ssh else { return }
-        modelError = nil
-        do {
-            let removed = try await ModelConfigService(ssh: ssh, profile: .grok).logoutGrok()
-            await refreshGrokAuth()
-            modelStatus = removed ? "已退出 Grok 官方账号" : "远端本来就没有登录凭据"
-        } catch {
-            modelError = error.localizedDescription
-        }
-    }
-
-    func applyRemoteModel() async {
-        guard let ssh else { return }
-        let model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty else { return }
-        // 渠道模式下默认项必须继续指向 `kingagent`。写成模型名会命中官方同名模型。
-        if agentKind == .grok, modelSettings?.agents.grok.channelID != nil {
-            await applyGrokChannelSelection(model)
-            return
-        }
-        modelError = nil
-        modelStatus = "写入远程配置…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind)
-        do {
-            try await service.applyModel(model)
-            modelStatus = "已应用: \(model)"
-            await refreshModel()
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "应用失败"
-        }
-    }
-
-    /// 在当前 Grok 渠道里换成另一个模型：只改 `[model.kingagent].model`，`default` 仍是段名。
-    private func applyGrokChannelSelection(_ modelName: String) async {
-        guard let settings = modelSettings,
-              let channel = settings.channel(id: settings.agents.grok.channelID) else { return }
-        guard let model = channel.models.first(where: { $0.modelID == modelName || $0.label == modelName }) else {
-            modelError = "当前渠道里没有模型 \(modelName)"
-            modelStatus = "未应用"
-            return
-        }
-        settings.agents.grok.modelID = model.id
-        settings.save()
-        do {
-            let plan = try settings.plan(for: .grok)
-            await applyChannelSettings(plan)
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "未应用"
-        }
-    }
-
-    /// 进程启动时钉住的那份 Grok 配置。变了就要重拉，见 `AgentBridge.grokConfigMismatched`。
-    var grokConfigToken: String {
-        guard let settings = modelSettings else { return "none" }
-        if let channelID = settings.agents.grok.channelID {
-            let model = settings.grokEffectiveModel()?.modelID ?? ""
-            let channel = settings.channel(id: channelID)
-            let format = channel.map { settings.grokAPIFormat($0).rawValue } ?? ""
-            let base = channel.map { ChannelEndpoint.openAIBaseURL($0.baseURL) } ?? ""
-            return "channel\n\(channelID.uuidString)\n\(model)\n\(format)\n\(base)"
-        }
-        return "official\n\(selectedModel.trimmingCharacters(in: .whitespacesAndNewlines))"
-    }
-
-    /// `session/set_model` 要的段名。渠道固定是 `kingagent`，官方才是模型 id 本身。
-    var grokModelSlug: String? {
-        if modelSettings?.agents.grok.channelID != nil {
-            return ModelChannel.grokSectionKey
-        }
-        let model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.isEmpty ? nil : model
-    }
-
-    var selectedAgentKind: AgentKind { agentKind }
-
-    /// 把渠道 + 当前 Agent 的映射写进远端配置（读-改-写 + 原子替换）。
-    func applyChannelSettings(_ plan: ChannelPlan) async {
-        guard let ssh else {
-            modelError = "主机未连接"
-            modelStatus = "应用失败"
-            return
-        }
-        modelError = nil
-        modelStatus = "写入远端配置…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind)
-        do {
-            let paths = try await service.applyChannelPlan(plan)
-            await refreshModel()
-            modelStatus = paths.isEmpty ? "已应用" : "已写入 \(paths.joined(separator: "、"))"
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "应用失败"
-        }
-    }
-
-    /// 清掉远端 Claude 的 `model` 指定，回到「不指定模型」。
-    func clearModelPin() async {
-        guard let ssh else {
-            modelError = "主机未连接"
-            modelStatus = "恢复失败"
-            return
-        }
-        modelError = nil
-        modelStatus = "清除模型指定…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind)
-        do {
-            let paths = try await service.clearClaudeModelPin()
-            await refreshModel()
-            modelStatus = paths.isEmpty ? "远端本来就没有指定模型" : "已清除指定模型（\(paths.joined(separator: "、"))）"
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "清除失败"
-        }
-    }
-
-    /// 删掉本面板写进远端配置的渠道信息，回到 Agent 内置的官方默认。
-    func restoreOfficialChannel() async {
-        guard let ssh else {
-            modelError = "主机未连接"
-            modelStatus = "恢复失败"
-            return
-        }
-        modelError = nil
-        modelStatus = "恢复官方配置…"
-        let service = ModelConfigService(ssh: ssh, profile: agentKind)
-        do {
-            let paths = try await service.restoreOfficialConfiguration()
-            // grok 的官方模式有本地状态（登录/代理面板）：只清远端配置、不清本地选择的话，
-            // 面板会继续停在渠道模式，看起来「恢复没生效」。按下恢复就是明确要去官方。
-            if agentKind == .grok {
-                modelSettings?.agents.grok.channelID = nil
-                modelSettings?.agents.grok.modelID = nil
-                modelSettings?.save()
-            }
-            await refreshModel()
-            modelStatus = paths.isEmpty
-                ? "已经是官方渠道，无需修改"
-                : "已恢复官方渠道（\(paths.joined(separator: "、"))）"
-        } catch {
-            modelError = error.localizedDescription
-            modelStatus = "恢复失败"
-        }
-    }
-
     // MARK: - 环境信息（远端 git）
 
     /// 读远端项目目录的 git 状态。git 命令本身不抛——「不是仓库」「没装 git」和命令
@@ -2725,13 +2392,18 @@ final class SessionController: ObservableObject {
 
     /// 提交（可选一并推送）远端项目目录。提交信息留空时自动生成一条。
     func commitProject(message: String, includeUnstaged: Bool, alsoPush: Bool) async {
+        let kind = agentKind
         guard let target = await beginGitAction() else { return }
         var commitMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if commitMessage.isEmpty {
             gitActionStatus = "正在总结改动…"
             do {
-                commitMessage = try await generateCommitMessage(includeUnstaged: includeUnstaged, path: target.path)
+                let git = RemoteGit(ssh: target.ssh)
+                guard let digest = await git.changesDigest(at: target.path, includeUnstaged: includeUnstaged) else {
+                    throw SSHError.processFailed("没有读到可总结的改动")
+                }
+                commitMessage = try await CommitMessageGenerator(ssh: target.ssh).generate(digest: digest, agent: kind)
             } catch {
                 gitActionStatus = nil
                 // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
@@ -2760,83 +2432,6 @@ final class SessionController: ObservableObject {
             appendSystem("Git 操作失败: \(error.localizedDescription)", isError: true)
         }
         await endGitAction()
-    }
-
-    /// 让模型写一条提交信息。
-    ///
-    /// 素材（改动清单 + diff）由 `RemoteGit.changesDigest` 在远端一轮取齐，模型只做一次
-    /// 非流式补全出一行标题——没有工具调用、没有 Agent 回合，这是它比「让 Agent 自己读仓库」
-    /// 快的原因。生成用当前渠道的模型，与哪个 Agent 在跑无关。
-    private func generateCommitMessage(includeUnstaged: Bool, path: String) async throws -> String {
-        guard let ssh else { throw SSHError.processFailed("没有可用的远端连接") }
-        guard let endpoint = commitMessageEndpoint() else {
-            throw SSHError.processFailed("当前没有可用的模型渠道")
-        }
-        let git = RemoteGit(ssh: ssh)
-        guard let digest = await git.changesDigest(at: path, includeUnstaged: includeUnstaged) else {
-            throw SSHError.processFailed("没有读到可总结的改动")
-        }
-        let kind = await ssh.shellKind
-        let generator = CommitMessageGenerator(ssh: ssh)
-        return try await generator.generate(digest: digest, endpoint: endpoint, kind: kind)
-    }
-
-    /// 当前渠道里可用来发补全请求的接入参数。没有可用渠道时返回 nil（调用方回退手动填写）。
-    ///
-    /// 与 Agent CLI 的渠道选择保持一致：claude 用会话模型菜单解析到的真实模型，grok/codex
-    /// 用各自渠道的主模型；都拿不到就跑兜底。
-    private func commitMessageEndpoint() -> CommitMessageGenerator.Endpoint? {
-        guard let modelSettings else { return nil }
-        let channel: ModelChannel?
-        let modelID: String
-        switch agentKind {
-        case .claude:
-            channel = modelSettings.channel(id: modelSettings.agents.claude.channelID)
-            let key = selectedModel.isEmpty ? (modelSnapshot?.currentModel ?? "") : selectedModel
-            modelID = modelSettings.claudeEffectiveModel(current: key)?.modelID
-                ?? channel?.models.first(where: { !$0.modelID.isEmpty })?.modelID
-                ?? ""
-        case .grok:
-            channel = modelSettings.channel(id: modelSettings.agents.grok.channelID)
-            modelID = modelSettings.grokEffectiveModel()?.modelID ?? ""
-        case .codex:
-            channel = modelSettings.channel(id: modelSettings.agents.codex.channelID)
-            modelID = channel.flatMap { ch in
-                ch.model(id: modelSettings.agents.codex.defaultModelID)?.modelID
-                    ?? ch.models.first(where: { !$0.modelID.isEmpty })?.modelID
-            } ?? ""
-        }
-        guard let channel, !modelID.isEmpty else { return nil }
-
-        // Codex 只认 OpenAI 两种协议，Claude 只认 Anthropic；协议不可用时不再硬凑。
-        let format: ChannelAPIFormat
-        switch agentKind {
-        case .claude where channel.apiFormat.usableByClaude:
-            format = .anthropicMessages
-        case .codex where channel.apiFormat.codexWireAPI != nil:
-            format = channel.apiFormat
-        case .grok:
-            // 跟写入 config.toml 的 `api_backend` 同一口径。渠道声明的协议和 Grok
-            // 上的覆盖可以不同，提交信息必须用覆盖后的那一个。
-            format = modelSettings.grokAPIFormat(channel)
-        default:
-            return nil
-        }
-        let base = format == .anthropicMessages
-            ? ChannelEndpoint.claudeBaseURL(channel.baseURL)
-            : ChannelEndpoint.openAIBaseURL(channel.baseURL)
-        let key = channel.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty, !key.isEmpty else { return nil }
-
-        // 代理只对 grok 声明过（官方端点或渠道自带）；claude/codex 端点在多数网络可直连。
-        let proxy = agentKind == .grok ? modelSettings.grokEffectiveProxyURL : channel.proxyURL
-        return CommitMessageGenerator.Endpoint(
-            baseURL: base,
-            apiKey: key,
-            modelID: modelID,
-            apiFormat: format,
-            proxyURL: proxy
-        )
     }
 
     func pushProject() async {

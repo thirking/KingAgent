@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""E2E smoke for KingAgent SSH path: ControlMaster, FS, model config, agent presence."""
+"""E2E smoke for KingAgent SSH path: ControlMaster, FS, Magpie, agent presence."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -76,56 +76,27 @@ def main() -> int:
         )
         print("  ", listing.strip())
 
-        print("4) read real grok model")
-        grok = remote(
-            r"""
-python3 - <<'PY'
-import os, re
-text = open(os.path.expanduser('~/.grok/config.toml')).read()
-in_m = False
-cur = None
-for line in text.splitlines():
-    t = line.strip()
-    if t.startswith('['):
-        in_m = t.startswith('[models]')
-        continue
-    if in_m and t.startswith('default'):
-        m = re.search(r'default\s*=\s*"([^"]+)"', t)
-        if m:
-            cur = m.group(1)
-print(cur or '')
-PY
-""".strip()
-        ).strip()
-        print("  ", grok)
-        assert grok
-
-        print("5) write model to temp config")
-        with tempfile.TemporaryDirectory() as td:
-            # run write on remote, path under /tmp
-            remote_path = f"/tmp/kingagent-model-{os.getpid()}.toml"
-            remote(
-                f"""
-python3 - <<'PY'
-import os
-path = {remote_path!r}
-open(path, 'w').write('\\n[models]\\ndefault = "grok-4.5"\\n')
-print(open(path).read().strip())
-PY
-""".strip()
+        print("4) Magpie gateway and agent defaults")
+        status = remote(
+            'magpie_bin=$(command -v magpie) || magpie_bin=/Applications/magpie.app/Contents/MacOS/magpie; '
+            '"$magpie_bin" status --json'
+        )
+        assert json.loads(status)["running"], "请先在远端启动 Magpie"
+        for agent in ("claude", "grok", "codex"):
+            defaults = remote(
+                'magpie_bin=$(command -v magpie) || magpie_bin=/Applications/magpie.app/Contents/MacOS/magpie; '
+                f'"$magpie_bin" {agent} model'
             )
-            check = remote(f"cat {remote_path}; rm -f {remote_path}").strip()
-            print("  ", check.replace("\n", " | "))
-            assert "grok-4.5" in check
+            assert " model " in defaults, defaults
 
-        print("6) agent binaries on PATH")
+        print("5) agent binaries on PATH")
         agents = remote(
             "command -v claude || true; command -v grok || true; command -v codex || true; echo AGENTS_PRESENT"
         )
         print("  ", agents.strip().replace("\n", " | "))
         assert "AGENTS_PRESENT" in agents
 
-        print("7) file roundtrip")
+        print("6) file roundtrip")
         remote_path = f"/tmp/kingagent-file-{os.getpid()}.txt"
         remote(
             f"python3 -c 'import base64,sys; open(sys.argv[1],\"wb\").write(base64.b64decode(sys.argv[2]))' {remote_path} aGVsbG8ta2luZ2FnZW50"
@@ -134,7 +105,7 @@ PY
         print("  ", back)
         assert back == "hello-kingagent"
 
-        print("8) claude headless tiny (may need auth)")
+        print("7) claude headless tiny (may need auth)")
         try:
             agent_out = remote(
                 'cd ~/Source/KingAgent && claude -p "Reply with exactly: PONG" --output-format json --dangerously-skip-permissions',

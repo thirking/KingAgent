@@ -15,7 +15,7 @@ actor SSHClient {
     let controlPath = "unused"
     var osKind: RemoteOSKind? = .macOS
     private var processes: [Process] = []
-    var failNextRun = false
+    var failNextStop = false
     var launchDelay: Duration = .zero
     var powershellInterpreter: String?
 
@@ -33,21 +33,28 @@ actor SSHClient {
         process.environment = ProcessInfo.processInfo.environment.merging([
             "PATH": fixture.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? ""),
             "TMPDIR": fixture.path,
+            "CLAUDE_CONFIG_DIR": fixture.appendingPathComponent("claude-config").path,
         ]) { _, new in new }
         processes.append(process)
         return process
     }
 
     @discardableResult
-    func run(_ command: String, cwd: String? = nil, timeout: TimeInterval? = 60) async throws -> String {
-        if failNextRun {
-            failNextRun = false
+    func run(_ command: String, cwd: String? = nil, timeout: TimeInterval? = 60, input: Data? = nil) async throws -> String {
+        if failNextStop, command.contains("'stop'") {
+            failNextStop = false
             throw SSHError.processFailed("模拟停止命令失败")
         }
         let process = try await makeExecProcess(command, cwd: cwd)
         let pipe = Pipe()
+        let stdin = input.map { _ in Pipe() }
         process.standardOutput = pipe
+        process.standardInput = stdin ?? FileHandle.nullDevice
         try process.run()
+        if let input, let writer = stdin?.fileHandleForWriting {
+            try writer.write(contentsOf: input)
+            try writer.close()
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         if process.terminationStatus != 0 { throw SSHError.processFailed("fixture command failed") }
@@ -58,7 +65,7 @@ actor SSHClient {
         for process in processes where process.isRunning { kill(process.processIdentifier, SIGKILL) }
     }
 
-    func setFailNextRun() { failNextRun = true }
+    func setFailNextStop() { failNextStop = true }
     func setLaunchDelay(_ value: Duration) { launchDelay = value }
     func usePowerShell(_ interpreter: String) {
         powershellInterpreter = interpreter
@@ -68,8 +75,10 @@ actor SSHClient {
 
 actor EventRecorder {
     var texts: [String] = []
+    var errors: [String] = []
     func record(_ event: RemoteAgentEvent) {
         if case .assistantText(let text) = event { texts.append(text) }
+        if case .error(let message) = event { errors.append(message) }
     }
     var count: Int { texts.count }
 }
@@ -84,6 +93,15 @@ struct AgentStopHarness {
         #!/usr/bin/python3
         import json, os, signal, subprocess, sys, threading, time, uuid
         kind = os.path.basename(sys.argv[0])
+        with open(\(String(reflecting: fixture.path)) + '/' + kind + '.launch', 'w') as launch:
+            json.dump(sys.argv[1:], launch)
+        if kind == 'codex' and '--model' in sys.argv:
+            unavailable = 'test/unavailable' in sys.argv
+            print('选定模型不可用' if unavailable else 'tokens used', file=sys.stderr, flush=True)
+            time.sleep(0.1)
+            if unavailable:
+                sys.exit(1)
+            sys.exit(0)
         open(\(String(reflecting: fixture.path)) + '/' + kind + '.starts', 'a').write('start\\n')
         failure = \(String(reflecting: fixture.path)) + '/claude-start-error'
         if kind == 'claude' and '--resume' in sys.argv and os.path.exists(failure):
@@ -108,22 +126,59 @@ struct AgentStopHarness {
         for line in sys.stdin:
             msg = json.loads(line)
             method = msg.get('method')
+            if kind == 'claude' and msg.get('type') == 'control_response':
+                assert msg['response']['response']['updatedInput']['answers'] == {'继续吗？': '暂不'}
+                print(line.strip(), flush=True)
+                result = {'type': 'tool_result', 'tool_use_id': 'fixture-ask', 'content': '已收到答案'}
+                print(json.dumps({'type': 'user', 'message': {'content': [result]}}), flush=True)
+                print(json.dumps({'type': 'assistant', 'text': '已继续处理'}), flush=True)
+                continue
             if kind == 'claude' or method == 'session/prompt':
                 open(\(String(reflecting: fixture.path)) + '/' + kind + '.prompts', 'a').write('prompt\\n')
+                if kind == 'claude' and 'test-ask-response' in line:
+                    questions = [{'question': '继续吗？', 'header': '确认', 'options': [
+                        {'label': '暂不', 'description': 'Error-check fixture'}
+                    ]}]
+                    tool = {'type': 'tool_use', 'id': 'fixture-ask', 'name': 'AskUserQuestion',
+                            'input': {'questions': questions}}
+                    print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}), flush=True)
+                    print(json.dumps({'type': 'control_request', 'request_id': 'ask-request', 'request': {
+                        'subtype': 'can_use_tool', 'tool_name': tool['name'], 'input': tool['input']
+                    }}), flush=True)
+                    continue
+                if kind == 'claude' and 'test-hook-warning' in line:
+                    tool = {'type': 'tool_use', 'id': 'fixture-tool', 'name': 'Bash', 'input': {'command': 'sleep 60'}}
+                    print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}), flush=True)
+                    print("SessionEnd hook ['/missing/ahakeyconfig-agent' hook SessionEnd] failed: No such file or directory",
+                          file=sys.stderr, flush=True)
+                    print(json.dumps({'type': 'system', 'subtype': 'error',
+                                      'error': 'Stop hook [missing-command] failed: command not found'}), flush=True)
                 threading.Thread(target=emit, daemon=True).start()
             elif method and method != 'session/cancel':
                 result = {'sessionId': 'fixture-session'} if method == 'session/new' else {}
+                params = msg.get('params', {})
+                if method == 'initialize':
+                    result['_meta'] = {'modelState': {'availableModels': [
+                        {'modelId': 'magpie/test/picked', '_meta': {'reasoningEffort': 'low'}}
+                    ]}}
+                if method == 'session/resume':
+                    result = {'models': {'currentModelId': 'magpie/test/first'}}
+                if method in ('session/resume', 'session/set_config_option'):
+                    result['configOptions'] = [
+                        {'id': 'reasoning_effort', 'currentValue': 'medium', 'options': [{'value': 'low'}, {'value': 'high'}]},
+                    ]
+                    if method == 'session/set_config_option':
+                        with open(\(String(reflecting: fixture.path)) + '/grok.settings', 'a') as settings:
+                            settings.write(json.dumps(params) + '\\n')
                 print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)
         while True:
             time.sleep(0.1)
         """
-        for kind in AgentKind.allCases {
-            let cli = fixture.appendingPathComponent(kind.rawValue)
-            try Data(script.utf8).write(to: cli)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
-        }
+        for kind in AgentKind.allCases { try writeExecutable(kind.rawValue, script, in: fixture) }
+        try installMagpieFixtures(in: fixture)
         let ssh = SSHClient(fixture: fixture)
         let profile = HostProfile(name: "test", host: "unused", user: "test", remotePath: fixture.path)
+        try await verifyClaudeAskResponse(ssh: ssh, profile: profile, fixture: fixture)
         for kind in AgentKind.allCases {
             let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: kind)
             // 第二轮验证停止后可重新发送，旧进程不能影响新进程。
@@ -165,10 +220,14 @@ struct AgentStopHarness {
         print("PASS: 创建 SSH 进程期间停止，不会启动 Agent")
 
         try await verifyControllerStop(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyClaudeHookWarning(ssh: ssh, profile: profile, fixture: fixture)
         try await verifySwitchWhileStarting(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
         try await verifySlashCommandWorkspaces(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyGrokMagpieReload(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyChatModelLaunch(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyMagpieCommitMessage(ssh: ssh)
 
         if let interpreter = ProcessInfo.processInfo.environment["KINGAGENT_TEST_POWERSHELL"] {
             // 模拟 Windows Store 的假 python：能找到、返回 0，但完全不执行代码。
@@ -178,10 +237,227 @@ struct AgentStopHarness {
             await ssh.usePowerShell(interpreter)
             let powershellBridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
             try await verifyStop(bridge: powershellBridge, ssh: ssh, kind: .codex, fixture: fixture)
+            try await verifyCodexModel(ssh: ssh, profile: profile, fixture: fixture)
+            try await verifyMagpieCommitMessage(ssh: ssh)
             print("PASS: PowerShell 命令引用正确，跳过假 python 解释器")
         }
 
         await ssh.cleanup()
+    }
+
+    static func writeExecutable(_ name: String, _ source: String, in fixture: URL) throws {
+        let cli = fixture.appendingPathComponent(name)
+        try Data(source.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+    }
+
+    static func installMagpieFixtures(in fixture: URL) throws {
+        let claudeConfig = fixture.appendingPathComponent("claude-config")
+        try FileManager.default.createDirectory(at: claudeConfig, withIntermediateDirectories: false)
+        try Data(#"{"model":"sonnet"}"#.utf8).write(to: claudeConfig.appendingPathComponent("settings.json"))
+        try writeExecutable("magpie", """
+        #!/usr/bin/python3
+        import json, pathlib, sys
+        if sys.argv[1:4] == ['agent', 'config', 'claude']:
+            model = next(arg.removeprefix('--model=') for arg in sys.argv if arg.startswith('--model='))
+            print(json.dumps({'model': model, 'files': [
+                {'path': '.claude/settings.json', 'content': json.dumps({'model': model + '[1m]'})}
+            ]}))
+            raise SystemExit
+        agent, field = sys.argv[1:]
+        if agent == 'status':
+            print('{"running":true,"url":"http://127.0.0.1:47321"}')
+            raise SystemExit
+        names = {'claude': 'Claude Code', 'grok': 'Grok Build', 'codex': 'Codex'}
+        defaults = pathlib.Path(\(String(reflecting: fixture.path))) / (agent + '.magpie-' + field)
+        print(names[agent], field, defaults.read_text().strip() if defaults.exists() else 'default')
+        """, in: fixture)
+        let curl = """
+        #!/usr/bin/python3
+        import json, sys
+        args = sys.argv[1:]
+        if args[-1] == 'http://127.0.0.1:47321/v1/models':
+            agent = next(arg.removeprefix('Authorization: Bearer magpie-') for arg in args
+                         if arg.startswith('Authorization: Bearer magpie-'))
+            assert agent in ('claude', 'grok', 'codex')
+            model = {'id': 'test/' + agent, 'display_name': 'Fixture ' + agent}
+            if agent == 'grok':
+                model['supported_reasoning_levels'] = [{'effort': level} for level in ['none', 'low', 'ultra']]
+            else:
+                model['reasoning_levels'] = ['none', 'low', 'high', 'ultra', 'high']
+            print(json.dumps({'data': [model, {'id': 'test/' + agent}]}))
+            raise SystemExit
+        assert args[-1] == 'http://127.0.0.1:47321/v1/chat/completions', args[-1]
+        assert 'Authorization: Bearer magpie-kingagent' in args
+        assert args[args.index('--data-binary') + 1] == '@-'
+        body = json.load(sys.stdin)
+        assert "测试 '引号' 和 $(echo no)\\n第二行" in body['messages'][1]['content'], body
+        assert body['stream'] is False and 'tools' not in body
+        print(json.dumps({'choices': [{'message': {'content': 'fix: '+body['model']}}]}))
+        """
+        try writeExecutable("curl", curl, in: fixture)
+        try writeExecutable("curl.exe", curl, in: fixture)
+        for (agent, model) in [("claude", "test/claude[1m]"), ("grok", "magpie/test/first"), ("codex", "group/commit")] {
+            try model.write(to: fixture.appendingPathComponent(agent + ".magpie-model"), atomically: true, encoding: .utf8)
+        }
+    }
+
+    static func verifyMagpieCommitMessage(ssh: SSHClient) async throws {
+        let generator = CommitMessageGenerator(ssh: ssh)
+        let expected: [(AgentKind, String)] = [(.claude, "test/claude"), (.grok, "test/second"), (.codex, "group/commit")]
+        for (agent, model) in expected {
+            let title = try await generator.generate(digest: "测试 '引号' 和 $(echo no)\n第二行", agent: agent)
+            precondition(title == "fix: " + model)
+        }
+        print("PASS: 三种 Agent 的提交信息使用 Magpie 当前模型和网关")
+    }
+
+    static func verifyGrokMagpieReload(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .grok)
+        try await bridge.start(workdir: fixture.path) { _ in }
+        let started = await bridge.activeSessionId
+        precondition(started == "fixture-session")
+        try "magpie/test/second".write(to: fixture.appendingPathComponent("grok.magpie-model"), atomically: true, encoding: .utf8)
+        try "high".write(to: fixture.appendingPathComponent("grok.magpie-effort"), atomically: true, encoding: .utf8)
+        try await bridge.start(workdir: fixture.path, reloadMagpie: true) { _ in }
+        let resumed = await bridge.activeSessionId
+        precondition(resumed == started)
+        let settings = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
+        let updates = try settings.split(whereSeparator: \.isNewline).map {
+            try JSONDecoder().decode([String: String].self, from: Data($0.utf8))
+        }
+        precondition(updates.contains { $0["configId"] == "model" && $0["value"] == "magpie/test/second" })
+        precondition(updates.contains { $0["configId"] == "reasoning_effort" && $0["value"] == "high" })
+        let stopped = await bridge.stop()
+        precondition(stopped)
+        print("PASS: Grok 按 Magpie 新模型和推理强度恢复原会话")
+    }
+
+    static func launchArguments(_ agent: AgentKind, in fixture: URL) throws -> [String] {
+        try JSONDecoder().decode([String].self, from: Data(contentsOf: fixture.appendingPathComponent(agent.rawValue + ".launch")))
+    }
+
+    static func verifyCodexModel(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let models = try await Magpie(ssh: ssh).models(for: .codex)
+        precondition(models.map(\.id) == ["test/codex"] && models.first?.title == "Fixture codex")
+        precondition(models.first?.efforts(for: .codex) == [.none, .low, .high, .ultra])
+        let codex = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
+        let events = EventRecorder()
+        try await codex.runOnce(prompt: "fixture", modelID: "test/codex", effort: .high) { await events.record($0) }
+        let successErrors = await events.errors
+        precondition(successErrors.isEmpty)
+        let args = try launchArguments(.codex, in: fixture)
+        precondition(args.contains("test/codex") && args.contains(#"model_provider="magpie""#))
+        precondition(args.contains(#"model_reasoning_effort="high""#))
+        precondition(args.contains { $0.contains("http://127.0.0.1:47321/v1") })
+        try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }
+        let failureErrors = await events.errors
+        precondition(failureErrors == ["选定模型不可用"])
+    }
+
+    static func verifyChatModelLaunch(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        try await verifyCodexModel(ssh: ssh, profile: profile, fixture: fixture)
+        let magpie = Magpie(ssh: ssh)
+        let claudeEfforts = try await magpie.thinkingEfforts(for: .claude, modelID: nil)
+        let grokEfforts = try await magpie.thinkingEfforts(for: .grok, modelID: "test/grok")
+        precondition(claudeEfforts == [.low, .high] && grokEfforts == [.none, .low])
+        let claude = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        try await claude.start(modelID: "test/first") { _ in }
+        let sessionID = await claude.activeSessionId
+        try await claude.start(modelID: "test/next", effort: .low) { _ in }
+        let resumedID = await claude.activeSessionId
+        precondition(sessionID != nil && sessionID == resumedID)
+        let switched = try launchArguments(.claude, in: fixture)
+        precondition(switched.contains("test/next[1m]") && switched.contains("--resume"))
+        precondition(switched.contains("--effort") && switched.contains("low"))
+        try await claude.start(modelID: "test/next", effort: .high) { _ in }
+        let effortOnly = try launchArguments(.claude, in: fixture)
+        precondition(effortOnly.contains("high") && effortOnly.contains("--resume"))
+        try await claude.start { _ in }
+        let reset = try launchArguments(.claude, in: fixture)
+        precondition(reset.contains("sonnet") && reset.contains("--resume"))
+        await claude.stop()
+
+        let grok = AgentBridge(ssh: ssh, profile: profile, agentKind: .grok)
+        try await grok.start(workdir: fixture.path, modelID: "test/first") { _ in }
+        try await grok.start(workdir: fixture.path, modelID: "test/picked", effort: .high) { _ in }
+        let args = try launchArguments(.grok, in: fixture)
+        precondition(args.contains("magpie/test/picked") && args.contains("--reasoning-effort") && args.contains("high"))
+        try await grok.start(workdir: fixture.path, modelID: "test/picked") { _ in }
+        let updates = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
+        let lastUpdate = try JSONDecoder().decode([String: String].self, from: Data(updates.split(whereSeparator: \.isNewline).last!.utf8))
+        precondition(lastUpdate["configId"] == "reasoning_effort" && lastUpdate["value"] == "low")
+        await grok.stop()
+        print("PASS: 三种 Agent 应用聊天模型和思考强度，Grok 能恢复默认强度")
+    }
+
+    @MainActor
+    static func verifyClaudeAskResponse(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let controller = SessionController()
+        let store = isolatedStore()
+        let conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "Ask", agentKind: .claude)
+        store.conversations = [conversation]
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        controller.bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        await controller.sendPrompt("test-ask-response")
+        for _ in 0..<100 {
+            if !controller.pendingAsks.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(controller.pendingAsks.first?.current?.question == "继续吗？")
+        controller.answerAsk("暂不")
+        for _ in 0..<100 {
+            if controller.chatMessages.contains(where: { $0.text == "已继续处理" }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let resumed = controller.chatMessages.contains { $0.text == "已继续处理" }
+        let toolFinished = controller.chatMessages.flatMap(\.toolCalls).contains {
+            $0.name == "AskUserQuestion" && $0.output == "已收到答案" && !$0.isRunning
+        }
+        let leakedResponse = controller.chatMessages.contains { $0.role == .system && $0.text.contains("control_response") }
+        let stillRunning = controller.isAgentBusy
+        await controller.stopAgent()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        precondition(resumed && toolFinished, "Claude 应继续回答并保留提问工具结果")
+        precondition(!leakedResponse, "提问回执不应显示为系统消息")
+        precondition(stillRunning, "提问回执不应结束回合")
+        print("PASS: Claude 提问保留工具结果，回执不进入聊天，Agent 继续运行")
+    }
+
+    @MainActor
+    static func verifyClaudeHookWarning(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let controller = SessionController()
+        let store = isolatedStore()
+        let conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "Hook", agentKind: .claude)
+        store.conversations = [conversation]
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        controller.bridge = bridge
+        await controller.sendPrompt("test-hook-warning")
+        let warningPrefixes = ["SessionEnd hook [", "Stop hook ["]
+        for _ in 0..<100 {
+            if warningPrefixes.allSatisfy({ prefix in
+                controller.chatMessages.contains { $0.text.hasPrefix(prefix) }
+            }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let hasNotices = warningPrefixes.allSatisfy { prefix in
+            controller.chatMessages.contains { $0.text.hasPrefix(prefix) && $0.isNotice == true && !$0.isError }
+        }
+        let stillRunning = controller.isAgentBusy
+            && controller.chatMessages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
+        let toolRunning = controller.chatMessages.contains { $0.toolCalls.contains(where: \.isRunning) }
+        let processAlive = await bridge.processAlive
+        await controller.stopAgent()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        precondition(hasNotices && processAlive && stillRunning && toolRunning, "Claude hook 提示不能结束正在运行的回合")
+        precondition(!controller.isAgentBusy && controller.chatMessages.contains { $0.turnFinishedAt != nil })
+        precondition(!controller.chatMessages.contains { $0.toolCalls.contains(where: \.isRunning) })
+        print("PASS: Claude hook 失败时保持回合运行，停止操作仍可终止进程")
     }
 
     @MainActor
@@ -292,11 +568,15 @@ struct AgentStopHarness {
         controller.remotePath = fixture.path
         controller.ssh = ssh
         let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
-        try await bridge.start(resumeSessionID: sessionID, effort: "high") { _ in }
+        try await bridge.start(resumeSessionID: sessionID) { _ in }
+        let launch = try JSONDecoder().decode([String].self, from: Data(contentsOf: fixture.appendingPathComponent("claude.launch")))
+        let modelFlag = launch.indices.dropLast().first { launch[$0] == "--model" }
+        precondition(modelFlag.map { launch[$0 + 1] } == "sonnet", "恢复 Claude 时应使用 Magpie 写入的模型别名")
         controller.bridge = bridge
         await controller.startPersistentClaude()
-        await ssh.setFailNextRun()
-        await controller.sendPrompt("更换思考强度")
+        try "high".write(to: fixture.appendingPathComponent("claude.magpie-effort"), atomically: true, encoding: .utf8)
+        await ssh.setFailNextStop()
+        await controller.sendPrompt("Magpie 推理强度已更改")
         let preserved = store.conversation(id: conversation.id)?.claudeSessionID == sessionID
         let canRetry = controller.isAgentBusy
         await controller.stopAgent()
@@ -356,7 +636,16 @@ struct AgentStopHarness {
         controller.bridge = bridge
         await controller.startPersistentClaude()
         precondition(controller.remoteSlashCommandNames == ["remote-only"], "前台命令必须过滤内部名称和空串")
+        let catalog = SlashCommands.resolved(remoteNames: ["remote-only", "model", "effort", "fast"])
+        precondition(catalog.map(\.name) == ["model", "effort", "remote-only"], "聊天设置命令应使用聊天区选择器")
+        controller.composerText = "/model test"
+        await controller.sendPrompt(controller.composerText)
+        precondition(controller.composerText.isEmpty && controller.chatMessages.last?.text.contains("输入框") == true)
         _ = await bridge.stop()
+        controller.selectChatModel("test/first", for: first.id)
+        controller.selectThinkingEffort(.high, for: first.id)
+        controller.selectChatModel("test/stale", for: second.id)
+        precondition(controller.chatModelID == "test/first" && controller.chatThinkingEffort == .high)
         controller.remoteSlashCommandNames = ["old-a"]
 
         let gate = fixture.appendingPathComponent("claude-init-gate")
@@ -368,6 +657,7 @@ struct AgentStopHarness {
             try await Task.sleep(for: .milliseconds(10))
         }
         controller.selectConversation(id: second.id, store: store)
+        precondition(controller.chatModelID == nil && controller.chatThinkingEffort == nil, "对话之间不能串用模型和思考强度")
         controller.remoteSlashCommandNames = ["only-b"]
         try FileManager.default.removeItem(at: gate)
         await starting.value
@@ -377,6 +667,10 @@ struct AgentStopHarness {
         store.projects = [project]
         controller.selectConversation(id: first.id, store: store)
         precondition(controller.remoteSlashCommandNames == ["remote-only"], "切回后必须恢复后台更新的命令")
+        precondition(controller.chatModelID == "test/first", "切回时应恢复对话选择的模型")
+        precondition(controller.chatThinkingEffort == .high, "切回时应恢复对话选择的思考强度")
+        controller.selectChatModel("test/other", for: first.id)
+        precondition(controller.chatThinkingEffort == nil, "换模型时应恢复默认强度")
         controller.selectConversation(id: second.id, store: store)
         precondition(controller.remoteSlashCommandNames == ["only-b"], "不同对话的命令必须独立保存")
         controller.selectConversation(id: fresh.id, store: store)
@@ -402,7 +696,7 @@ struct AgentStopHarness {
         guard await events.count >= 2 else { fatalError("fixture did not start") }
         // 失败必须可见，保留远端标识供重试。
         if simulateFailure {
-            await ssh.setFailNextRun()
+            await ssh.setFailNextStop()
             let failedStop = await bridge.stop()
             let stopError = await bridge.stopError
             precondition(!failedStop && stopError != nil)

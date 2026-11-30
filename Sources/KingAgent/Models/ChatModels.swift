@@ -1,11 +1,10 @@
 import Foundation
 
-/// Agent CLI 自己发的说明性提示：不是故障，只是告诉你它怎么看这份配置。
-/// Claude Code 把它们写到 stderr，形如 `[claude-code:unrecognized_model] {...}`
-/// （含义是「这个模型名不在我的内置模型表里」，请求本身照常发出）。
+/// Claude Code 的模型和 hook 诊断，可能在回合仍运行时出现。
 enum AgentNotice {
     static func looksLikeNotice(_ text: String) -> Bool {
         text.hasPrefix("[claude-code:")
+            || text.range(of: #"^[A-Z][A-Za-z]+ hook \[.+\] failed:"#, options: .regularExpression) != nil
     }
 }
 
@@ -18,24 +17,30 @@ enum ChatRole: String, Codable, Sendable {
     case subagent
 }
 
-/// Claude Code `--effort <level>`。取值域与 CLI 一致（2.1.270 `claude --help`：low / medium /
-/// high / xhigh / max），**没有 off**——「不指定」用 nil 表示，不是某一个档。
-enum ThinkingEffort: String, CaseIterable, Identifiable, Codable, Sendable {
-    case low
-    case medium
-    case high
-    case xhigh
-    case max
+enum ThinkingEffort: String, Codable, Hashable, Sendable {
+    case none, minimal, low, medium, high, xhigh, max, ultra, persistent
 
-    var id: String { rawValue }
-
-    var displayName: String {
+    var title: String {
         switch self {
+        case .none: return "关闭"
+        case .minimal: return "最低"
         case .low: return "低"
         case .medium: return "中"
         case .high: return "高"
         case .xhigh: return "极高"
         case .max: return "最高"
+        case .ultra: return "超高"
+        case .persistent: return "持续"
+        }
+    }
+
+    func isSupported(by agent: AgentKind) -> Bool {
+        switch (agent, self) {
+        case (.claude, .none), (.claude, .minimal), (.claude, .ultra), (.claude, .persistent),
+             (.grok, .ultra), (.grok, .persistent):
+            return false
+        default:
+            return true
         }
     }
 }

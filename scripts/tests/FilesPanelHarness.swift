@@ -96,7 +96,7 @@ enum FilesPanelHarness {
         window.setContentSize(NSSize(width: 1400, height: 800))
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(300))
-        try await click(window, at: NSPoint(x: window.frame.width - 116, y: window.frame.height - 28))
+        try await click(window, at: NSPoint(x: window.frame.width - 73, y: window.frame.height - 28))
         let filesWindow = window.sheets.first ?? window
         let panel = try rect("panel", in: filesWindow)
         let path = try rect("path", in: filesWindow)
@@ -129,10 +129,10 @@ enum FilesPanelHarness {
         try await Task.sleep(for: .milliseconds(120))
         try require(session.editorText == draft, "编辑器未同步草稿")
         let originalFrame = window.frame
-        try await click(window, at: NSPoint(x: panel.minX - 116, y: window.frame.height - 28))
+        try await click(window, at: NSPoint(x: panel.minX - 73, y: window.frame.height - 28))
         try require(!session.showFilesPanel && window.sheets.isEmpty, "文件按钮无法收起右栏")
         try require(window.frame == originalFrame, "收起右栏不应改变窗口尺寸")
-        try await click(window, at: NSPoint(x: window.frame.width - 116, y: window.frame.height - 28))
+        try await click(window, at: NSPoint(x: window.frame.width - 73, y: window.frame.height - 28))
         try require(session.showFilesPanel && session.editorText == draft, "重新展开丢失未保存草稿")
         let save = try rect("save", in: window)
         try await click(window, at: NSPoint(x: save.midX, y: save.midY))

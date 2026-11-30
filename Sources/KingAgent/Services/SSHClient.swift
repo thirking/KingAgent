@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum SSHError: Error, LocalizedError {
     case notConnected(String)
@@ -205,7 +206,8 @@ actor SSHClient {
     func run(
         _ remoteCommand: String,
         cwd: String? = nil,
-        timeout: TimeInterval? = 60
+        timeout: TimeInterval? = 60,
+        input: Data? = nil
     ) async throws -> String {
         try await connect()
         let process = Process()
@@ -218,11 +220,20 @@ actor SSHClient {
 
         let outPipe = Pipe()
         let errPipe = Pipe()
+        let inPipe = input.map { _ in Pipe() }
         process.standardOutput = outPipe
         process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = inPipe ?? FileHandle.nullDevice
 
         try process.run()
+        if let input, let writer = inPipe?.fileHandleForWriting {
+            // SSH may exit before reading the payload. Report that via its exit status.
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            DispatchQueue.global().async {
+                defer { try? writer.close() }
+                try? writer.write(contentsOf: input)
+            }
+        }
 
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
