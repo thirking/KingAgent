@@ -101,7 +101,7 @@ Unix 端同时按进程树和继承的运行标识清理脱离进程组的工具
 
 Pull Request，以及推送到 `main`，会跑 `.github/workflows/ci.yml`。运行环境是 GitHub 托管的 `macos-15`（镜像里已有完整 Xcode）。不要改到 Linux 或 Windows：Command Line Tools 没有 `SwiftUIMacros`，这个应用编不过。
 
-工作流会把 `DEVELOPER_DIR` 设为 `/Applications/Xcode.app/Contents/Developer`，然后执行 `swift build` 和 `python3 scripts/verify_agent_stop.py`。这一步只编译、跑本地回归，不签名，也不打安装包。不需要任何 Secret。
+`macos-15` 镜像里的默认 `Xcode.app` 是 16.4，它的 macOS 15 SDK 没有 `glassEffect`。工作流改用同一镜像里的 Xcode 26.3：`DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer`，然后执行 `swift build` 和 `python3 scripts/verify_agent_stop.py`。这一步只编译、跑本地回归，不签名，也不打安装包。不需要任何 Secret。
 
 ## 打包
 

@@ -30,7 +30,9 @@
 # The app is not sandboxed: it spawns system ssh and a PTY. Entitlements are
 # scripts/KingAgent.entitlements (empty). Bundle id is BUNDLE_ID below.
 #
-# Full packaging needs macOS and a full Xcode.app. --plan does not.
+# Full packaging needs macOS and a full Xcode. On the GitHub macos-15 image
+# that is Xcode 26.3 (the default Xcode.app is 16.4 and lacks glassEffect).
+# --plan does not build.
 
 set -euo pipefail
 
@@ -49,7 +51,7 @@ API_KEY_PATH=""
 STAGE_DIR=""
 
 usage() {
-  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 is_set() {
@@ -167,11 +169,18 @@ print_plan() {
 }
 
 select_xcode() {
-  if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
-    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  # GitHub's macos-15 image leaves /Applications/Xcode.app at Xcode 16.4.
+  # glassEffect is only in the macOS 26 SDK, installed there as Xcode_26.3.app.
+  # A machine without that side-by-side copy keeps using Xcode.app.
+  if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    if [[ -d /Applications/Xcode_26.3.app/Contents/Developer ]]; then
+      export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+    elif [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
+      export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    fi
   fi
   if [[ -z "${DEVELOPER_DIR:-}" || ! -d "$DEVELOPER_DIR" ]]; then
-    echo "error: full Xcode not found. Install Xcode.app or set DEVELOPER_DIR." >&2
+    echo "error: full Xcode not found. Install Xcode 26.3 or set DEVELOPER_DIR." >&2
     exit 1
   fi
   case "$DEVELOPER_DIR" in

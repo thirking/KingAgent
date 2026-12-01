@@ -18,8 +18,9 @@ jobs:
     name: Build and verify
     runs-on: macos-15
     timeout-minutes: 40
+    # The image's default Xcode.app is 16.4. glassEffect needs the macOS 26 SDK in Xcode 26.3.
     env:
-      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - name: Checkout
         uses: actions/checkout@v4
