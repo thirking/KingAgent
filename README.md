@@ -97,6 +97,115 @@ Unix 端同时按进程树和继承的运行标识清理脱离进程组的工具
 
 远端运行状态保存在 `~/.kingagent/runs/`，Unix 下该目录必须由当前用户拥有且只允许该用户访问。
 
+## 持续集成
+
+Pull Request，以及推送到 `main`，会跑 `.github/workflows/ci.yml`。运行环境是 GitHub 托管的 `macos-15`（镜像里已有完整 Xcode）。不要改到 Linux 或 Windows：Command Line Tools 没有 `SwiftUIMacros`，这个应用编不过。
+
+工作流会把 `DEVELOPER_DIR` 设为 `/Applications/Xcode.app/Contents/Developer`，然后执行 `swift build` 和 `python3 scripts/verify_agent_stop.py`。这一步只编译、跑本地回归，不签名，也不打安装包。不需要任何 Secret。
+
+## 打包
+
+在装有完整 Xcode 的 macOS 上：
+
+```bash
+scripts/package_app.sh
+```
+
+脚本用 `swift build -c release` 编出可执行文件，再组装成应用包和磁盘映像：
+
+- `dist/KingAgent.app`：`Contents/Info.plist`、`Contents/MacOS/KingAgent`、`Contents/Resources` 里的 SwiftPM 资源 bundle，以及由 `AppIcon.png` 生成的 `AppIcon.icns`
+- `dist/KingAgent-<版本>-macos.dmg`：把应用拖到「应用程序」
+
+版本号和 build 只读 `Sources/KingAgent/KingAgentApp.swift` 里的 `AppInfo.version` / `AppInfo.build`。产物架构跟编译机一致；GitHub 的 `macos-15` runner 是 Apple Silicon，所以 Release 里的 DMG 是 arm64。
+
+应用不开 App Sandbox，因为它要拉起系统 `ssh` 和伪终端。Bundle ID 是 `com.thirking.KingAgent`，改 `scripts/package_app.sh` 顶部的 `BUNDLE_ID` 即可。`scripts/package_app.sh --plan` 只打印版本和将使用的签名方式，不编译。
+
+## 发布
+
+安装包由 `.github/workflows/release.yml` 上传到 GitHub Release。`GITHUB_TOKEN` 由 Actions 提供，不用另外建。两种触发方式：
+
+1. **版本标签。** 先改 `AppInfo.version`（例如 `1.2.0`）并合进 `main`，再打同名标签推送。工作流文件必须已经在被打标签的那次提交里，所以第一次要先合并这条流水线，再打标签。
+
+   ```bash
+   git tag v1.2.0
+   git push origin v1.2.0
+   ```
+
+   标签必须是 `v` 加上 `AppInfo.version`。对不上时工作流失败，避免发出编号不一致的安装包。
+
+2. **手动运行。** 工作流合进默认分支 `main` 之后，在 Actions 里打开 Release，用 `workflow_dispatch` 跑当前提交。它会按这份源码里的 `AppInfo.version` 创建或更新 `vX.Y.Z`。如果这个标签已经指向别的提交，工作流会停下来，不会把新包装到旧标签上。
+
+重新跑同一个标签会覆盖同名附件。发布说明里会写明这次是临时签名、仅 Developer ID，还是已经公证。
+
+仓库还没配置签名 Secret 时，工作流仍会打出 **ad-hoc 签名** 的 DMG 并完成 Release，不会因为「证书还没配」而失败。
+
+## 签名与公证
+
+签名和公证都可选。Secret 放在仓库的 **Settings → Secrets and variables → Actions → Secrets**。不要写进仓库，也不要放进 Actions Variables，变量会出现在日志里。
+
+证书类型必须是 **Developer ID Application**（给 Mac App Store 以外的用户）。不要用 Apple Development，也不要用 Apple Distribution / Mac App Distribution。
+
+### 准备证书
+
+1. 加入 [Apple Developer Program](https://developer.apple.com/programs/)。
+2. 用「钥匙串访问」生成证书签名请求（Certificate Signing Request）。
+3. 在 [Certificates, Identifiers & Profiles](https://developer.apple.com/account/resources/certificates/list) 新建 **Developer ID Application**，提交上一步的 CSR。也可以在 Xcode → Settings → Accounts → Manage Certificates 里创建同一种证书。
+4. 在钥匙串里展开该证书，确认下面有私钥。把证书和私钥一起导出为 `.p12`，并设置导出密码。
+5. 在本机执行 `base64 -i YourCert.p12 | pbcopy`，把剪贴板内容存为 Secret。
+
+### 准备公证
+
+两套凭据任选其一。
+
+**App Store Connect API（推荐，适合 CI）**
+
+1. 打开 [App Store Connect](https://appstoreconnect.apple.com/) → 用户和访问 → 集成 → App Store Connect API。
+2. 生成 Team 密钥，权限至少为 Developer。下载 `.p8`（只能下载一次），记下 Key ID，以及页面上的 Issuer ID。
+
+**Apple ID**
+
+1. 用能管理这个 Team 的 Apple ID 登录 [account.apple.com](https://account.apple.com)。
+2. 在「登录与安全」里生成 App 专用密码。
+3. Team ID 是开发者账号里的 10 位字符。
+
+### Secret 一览
+
+CI 不读这些值。Release 里一项都不必填。
+
+| Secret | 何时需要 | 内容 |
+| --- | --- | --- |
+| `APPLE_CERTIFICATE` | Developer ID 签名时，和密码成对 | `.p12` 的 base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | 同上 | 导出 `.p12` 时设的密码 |
+| `APPLE_SIGNING_IDENTITY` | 可选 | 例如 `Developer ID Application: Name (TEAMID)`。不设就用 `.p12` 里的 Developer ID Application |
+| `APPLE_API_KEY` | API 公证时这三项一起设 | `.p8` 全文（含 BEGIN/END 行），或该文件的 base64 |
+| `APPLE_API_KEY_ID` | 同上 | Key ID |
+| `APPLE_API_ISSUER` | 同上 | Issuer ID |
+| `APPLE_ID` | Apple ID 公证时这三项一起设 | Apple ID 邮箱 |
+| `APPLE_APP_SPECIFIC_PASSWORD` | 同上 | App 专用密码 |
+| `APPLE_TEAM_ID` | 同上 | 10 位 Team ID |
+
+行为：
+
+- 证书和密码都没设：ad-hoc 签名，跳过公证，Release 照常创建。
+- 两项都有：用 Developer ID 和 Hardened Runtime 签名（授权文件是空的 `scripts/KingAgent.entitlements`），并给 DMG 加时间戳。
+- 只填了证书或密码其中一项，或某一套公证凭据不齐：跳过对应步骤，在日志里警告，不因此让整个发布失败。
+- 证书齐、并且 API 或 Apple ID 其中一套也齐：`xcrun notarytool submit --wait`，成功后 `stapler staple`。Apple 拒绝公证，或密码是错的，发布会失败，避免把没公证的包当成已公证。
+- 两套公证凭据都配齐时用 API 密钥。
+
+本机打包认同一组环境变量。没有配过时，`scripts/package_app.sh` 打出来的就是 ad-hoc 签名的 DMG。
+
+## Gatekeeper
+
+没有 Developer ID 签名、也没有公证的 DMG，从浏览器或 GitHub Release 下载后会被 Gatekeeper 拦截。常见提示是「无法验证开发者」或「已损坏」。安装包已经生成；拦截的是系统给下载文件加上的隔离标记。
+
+确认来源后，可以在访达里按住 Control 点按 `KingAgent.app`，选择「打开」。或者拷进「应用程序」之后执行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/KingAgent.app
+```
+
+配齐上面的 Secret 并重新发布之后，装订过票据的 DMG 可以直接打开，不需要这条命令。
+
 ## 项目结构
 
 ```

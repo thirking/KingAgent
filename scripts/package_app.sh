@@ -1,0 +1,612 @@
+#!/usr/bin/env bash
+# Assemble KingAgent.app and a drag-install DMG from the SwiftPM executable.
+#
+# Usage:
+#   scripts/package_app.sh          # release build -> dist/
+#   scripts/package_app.sh --plan   # print version and signing plan, then exit
+#
+# Version and build come from the string literals in
+# Sources/KingAgent/KingAgentApp.swift (AppInfo.version / AppInfo.build).
+# Set RELEASE_TAG=vX.Y.Z to require that the tag matches AppInfo.version.
+#
+# Signing and notarization are optional. Empty variables produce an ad-hoc
+# signed app and still write the DMG. A half-configured set skips that step
+# with a warning. A complete set that Apple then rejects fails the script.
+#
+# Developer ID (both required to enable it):
+#   APPLE_CERTIFICATE            base64-encoded Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD   password for that .p12
+#   APPLE_SIGNING_IDENTITY       optional; default is the Developer ID
+#                                Application identity inside the .p12
+# Notarization via App Store Connect API (preferred; all three):
+#   APPLE_API_KEY                AuthKey .p8 text, or base64 of that file
+#   APPLE_API_KEY_ID
+#   APPLE_API_ISSUER
+# Notarization via Apple ID (all three):
+#   APPLE_ID
+#   APPLE_APP_SPECIFIC_PASSWORD
+#   APPLE_TEAM_ID
+#
+# The app is not sandboxed: it spawns system ssh and a PTY. Entitlements are
+# scripts/KingAgent.entitlements (empty). Bundle id is BUNDLE_ID below.
+#
+# Full packaging needs macOS and a full Xcode.app. --plan does not.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUNDLE_ID="com.thirking.KingAgent"
+ENTITLEMENTS="$ROOT/scripts/KingAgent.entitlements"
+PLAN_ONLY=0
+
+SIGN_MODE="adhoc"
+NOTARIZE="skip"
+IDENTITY=""
+
+KEYCHAIN_PATH=""
+SIGN_DIR=""
+API_KEY_PATH=""
+STAGE_DIR=""
+
+usage() {
+  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+is_set() {
+  local value="${1:-}"
+  [[ -n "${value//[[:space:]]/}" ]]
+}
+
+cleanup() {
+  status=$?
+  if [[ -n "$KEYCHAIN_PATH" ]]; then
+    security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$SIGN_DIR" ]]; then
+    rm -rf "$SIGN_DIR"
+  fi
+  if [[ -n "$API_KEY_PATH" ]]; then
+    rm -f "$API_KEY_PATH"
+  fi
+  if [[ -n "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+read_app_info() {
+  local file="$ROOT/Sources/KingAgent/KingAgentApp.swift"
+  VERSION="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' "$file")"
+  BUILD="$(sed -n 's/^[[:space:]]*static let build = "\([^"]*\)".*/\1/p' "$file")"
+  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: AppInfo.version must be MAJOR.MINOR.PATCH, found '${VERSION:-<empty>}'" >&2
+    exit 1
+  fi
+  if [[ ! "$BUILD" =~ ^[0-9]+$ ]]; then
+    echo "error: AppInfo.build must be an integer, found '${BUILD:-<empty>}'" >&2
+    exit 1
+  fi
+  TAG="v${VERSION}"
+}
+
+check_release_tag() {
+  if [[ -z "${RELEASE_TAG:-}" ]]; then
+    return 0
+  fi
+  if [[ "$RELEASE_TAG" != "$TAG" ]]; then
+    echo "error: tag ${RELEASE_TAG} does not match AppInfo.version ${VERSION} (expected ${TAG})." >&2
+    echo "Update Sources/KingAgent/KingAgentApp.swift before tagging." >&2
+    exit 1
+  fi
+}
+
+decide_signing() {
+  SIGN_MODE="adhoc"
+  NOTARIZE="skip"
+
+  local has_cert=0 has_pw=0 has_identity=0
+  is_set "${APPLE_CERTIFICATE:-}" && has_cert=1
+  is_set "${APPLE_CERTIFICATE_PASSWORD:-}" && has_pw=1
+  is_set "${APPLE_SIGNING_IDENTITY:-}" && has_identity=1
+
+  if [[ "$has_cert" -eq 1 && "$has_pw" -eq 1 ]]; then
+    SIGN_MODE="developer-id"
+  elif [[ "$has_cert" -eq 1 || "$has_pw" -eq 1 || "$has_identity" -eq 1 ]]; then
+    echo "warning: Developer ID signing secrets are incomplete; using an ad-hoc signature." >&2
+    echo "warning: set both APPLE_CERTIFICATE and APPLE_CERTIFICATE_PASSWORD to sign for distribution." >&2
+  else
+    echo "note: no Developer ID certificate configured; using an ad-hoc signature." >&2
+  fi
+
+  local api_key=0 api_id=0 api_issuer=0 api_complete=0
+  is_set "${APPLE_API_KEY:-}" && api_key=1
+  is_set "${APPLE_API_KEY_ID:-}" && api_id=1
+  is_set "${APPLE_API_ISSUER:-}" && api_issuer=1
+  if [[ "$api_key" -eq 1 && "$api_id" -eq 1 && "$api_issuer" -eq 1 ]]; then
+    api_complete=1
+  elif [[ "$api_key" -eq 1 || "$api_id" -eq 1 || "$api_issuer" -eq 1 ]]; then
+    echo "warning: App Store Connect API notarization secrets are incomplete; skipping notarization." >&2
+    echo "warning: need APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER." >&2
+  fi
+
+  local apple_id=0 apple_pw=0 team=0 apple_complete=0
+  is_set "${APPLE_ID:-}" && apple_id=1
+  is_set "${APPLE_APP_SPECIFIC_PASSWORD:-}" && apple_pw=1
+  is_set "${APPLE_TEAM_ID:-}" && team=1
+  if [[ "$apple_id" -eq 1 && "$apple_pw" -eq 1 && "$team" -eq 1 ]]; then
+    apple_complete=1
+  elif [[ "$apple_id" -eq 1 || "$apple_pw" -eq 1 ]]; then
+    echo "warning: Apple ID notarization secrets are incomplete; skipping that method." >&2
+    echo "warning: need APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID." >&2
+  fi
+
+  if [[ "$api_complete" -eq 1 ]]; then
+    NOTARIZE="api"
+  elif [[ "$apple_complete" -eq 1 ]]; then
+    NOTARIZE="apple-id"
+  fi
+
+  if [[ "$NOTARIZE" != "skip" && "$SIGN_MODE" != "developer-id" ]]; then
+    echo "warning: notarization needs a Developer ID signature; skipping notarization." >&2
+    NOTARIZE="skip"
+  fi
+
+  if [[ "$SIGN_MODE" == "developer-id" && "$NOTARIZE" == "skip" ]]; then
+    echo "note: Developer ID signing is configured; notarization secrets are not, so notarization will be skipped." >&2
+  fi
+}
+
+print_plan() {
+  echo "version=${VERSION}"
+  echo "build=${BUILD}"
+  echo "tag=${TAG}"
+  echo "bundle_id=${BUNDLE_ID}"
+  echo "sign=${SIGN_MODE}"
+  echo "notarize=${NOTARIZE}"
+}
+
+select_xcode() {
+  if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  fi
+  if [[ -z "${DEVELOPER_DIR:-}" || ! -d "$DEVELOPER_DIR" ]]; then
+    echo "error: full Xcode not found. Install Xcode.app or set DEVELOPER_DIR." >&2
+    exit 1
+  fi
+  case "$DEVELOPER_DIR" in
+    *CommandLineTools*)
+      echo "error: KingAgent needs the full Xcode toolchain, not Command Line Tools." >&2
+      echo "Command Line Tools lack SwiftUIMacros, so SwiftUI will not compile." >&2
+      exit 1
+      ;;
+  esac
+}
+
+build_release() {
+  local swift_version
+  swift_version="$(swift --version)"
+  echo "Building release with ${swift_version%%$'\n'*}"
+  swift build --configuration release
+  BIN_DIR="$(swift build --configuration release --show-bin-path)"
+  if [[ ! -x "$BIN_DIR/KingAgent" ]]; then
+    echo "error: missing executable at $BIN_DIR/KingAgent" >&2
+    ls -la "$BIN_DIR" >&2 || true
+    exit 1
+  fi
+}
+
+make_icon() {
+  local iconset="$1"
+  local source="$ROOT/Sources/KingAgent/Resources/AppIcon.png"
+  if [[ ! -f "$source" ]]; then
+    echo "error: missing $source" >&2
+    exit 1
+  fi
+  mkdir -p "$iconset"
+  # iconutil rejects any extra files, so only the standard sizes go in.
+  sips -z 16 16 "$source" --out "$iconset/icon_16x16.png" >/dev/null
+  sips -z 32 32 "$source" --out "$iconset/icon_16x16@2x.png" >/dev/null
+  sips -z 32 32 "$source" --out "$iconset/icon_32x32.png" >/dev/null
+  sips -z 64 64 "$source" --out "$iconset/icon_32x32@2x.png" >/dev/null
+  sips -z 128 128 "$source" --out "$iconset/icon_128x128.png" >/dev/null
+  sips -z 256 256 "$source" --out "$iconset/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256 "$source" --out "$iconset/icon_256x256.png" >/dev/null
+  sips -z 512 512 "$source" --out "$iconset/icon_256x256@2x.png" >/dev/null
+  sips -z 512 512 "$source" --out "$iconset/icon_512x512.png" >/dev/null
+  sips -z 1024 1024 "$source" --out "$iconset/icon_512x512@2x.png" >/dev/null
+  iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+  rm -rf "$iconset"
+}
+
+write_info_plist() {
+  cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>KingAgent</string>
+	<key>CFBundleExecutable</key>
+	<string>KingAgent</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>${BUNDLE_ID}</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>KingAgent</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${VERSION}</string>
+	<key>CFBundleVersion</key>
+	<string>${BUILD}</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$APP/Contents/Info.plist" >/dev/null
+}
+
+assemble_app() {
+  DIST="$ROOT/dist"
+  APP="$DIST/KingAgent.app"
+  rm -rf "$APP"
+  mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+  ditto "$BIN_DIR/KingAgent" "$APP/Contents/MacOS/KingAgent"
+  chmod 755 "$APP/Contents/MacOS/KingAgent"
+
+  local found_bundle=0
+  local real_bin real_dir
+  real_bin="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BIN_DIR/KingAgent")"
+  real_dir="$(dirname "$real_bin")"
+  # A failing ditto exits. The function's own status is only "found" vs "absent",
+  # so this conditional does not swallow a copy error.
+  if copy_bundles_from "$BIN_DIR"; then
+    found_bundle=1
+  elif [[ "$real_dir" != "$BIN_DIR" ]] && copy_bundles_from "$real_dir"; then
+    found_bundle=1
+  fi
+  if [[ "$found_bundle" -eq 0 ]]; then
+    echo "error: SwiftPM did not emit a .bundle next to $BIN_DIR/KingAgent." >&2
+    echo "Bundle.module crashes at launch without KingAgent's resource bundle in Contents/Resources." >&2
+    ls -la "$BIN_DIR" >&2 || true
+    exit 1
+  fi
+
+  copy_dylibs_from "$BIN_DIR"
+  if [[ "$real_dir" != "$BIN_DIR" ]]; then
+    copy_dylibs_from "$real_dir"
+  fi
+
+  write_info_plist
+  make_icon "${TMPDIR:-/tmp}/KingAgent.iconset.$$"
+  echo "assembled $APP"
+}
+
+sign_path() {
+  local target="$1"
+  shift
+  codesign --force "$@" --sign "$IDENTITY" "$target"
+}
+
+copy_bundles_from() {
+  local dir="$1"
+  local bundle
+  local copied=0
+  for bundle in "$dir"/*.bundle; do
+    [[ -d "$bundle" ]] || continue
+    ditto "$bundle" "$APP/Contents/Resources/$(basename "$bundle")" || exit 1
+    echo "bundled resource $(basename "$bundle")"
+    copied=1
+  done
+  [[ "$copied" -eq 1 ]]
+}
+
+copy_dylibs_from() {
+  local dir="$1"
+  local lib
+  for lib in "$dir"/*.dylib; do
+    [[ -f "$lib" ]] || continue
+    ditto "$lib" "$APP/Contents/MacOS/$(basename "$lib")" || exit 1
+    echo "bundled library $(basename "$lib")"
+  done
+}
+
+contains_macho() {
+  local target="$1"
+  local path kind
+  if [[ -f "$target" ]]; then
+    kind="$(file -b "$target")" || exit 1
+    [[ "$kind" == Mach-O* ]]
+    return
+  fi
+  while IFS= read -r path; do
+    kind="$(file -b "$path")" || exit 1
+    if [[ "$kind" == Mach-O* ]]; then
+      return 0
+    fi
+  done < <(find "$target" -type f)
+  return 1
+}
+
+sign_nested() {
+  local target="$1"
+  shift
+  if codesign --force "$@" --sign "$IDENTITY" "$target"; then
+    return 0
+  fi
+  if contains_macho "$target"; then
+    echo "error: failed to sign nested executable code: $target" >&2
+    exit 1
+  fi
+  echo "warning: skipped signing $(basename "$target") because it has no Mach-O and codesign rejected the bundle layout" >&2
+}
+
+sign_nested_contents() {
+  local item
+  for item in "$APP/Contents/Resources/"*.bundle "$APP/Contents/MacOS/"*.dylib; do
+    [[ -e "$item" ]] || continue
+    sign_nested "$item" "$@"
+  done
+}
+
+sign_app() {
+  if [[ "$SIGN_MODE" == "developer-id" ]]; then
+    plutil -lint "$ENTITLEMENTS" >/dev/null
+    import_certificate
+    sign_nested_contents --timestamp
+    sign_path "$APP" --options runtime --timestamp --entitlements "$ENTITLEMENTS"
+    codesign --verify --deep --strict --verbose=2 "$APP"
+    echo "signed with Developer ID: $IDENTITY"
+  else
+    IDENTITY="-"
+    sign_nested_contents
+    sign_path "$APP"
+    codesign --verify --verbose=2 "$APP"
+    echo "ad-hoc signed $APP"
+  fi
+}
+
+import_certificate() {
+  SIGN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kingagent-sign.XXXXXX")"
+  local cert_path="$SIGN_DIR/certificate.p12"
+  KEYCHAIN_PATH="$SIGN_DIR/kingagent.keychain-db"
+  local keychain_password
+  keychain_password="$(openssl rand -base64 24)"
+
+  printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]' | base64 --decode -o "$cert_path"
+  local magic
+  magic="$(od -An -t x1 -N 1 "$cert_path" | tr -d '[:space:]')"
+  if [[ "$magic" != "30" ]]; then
+    echo "error: APPLE_CERTIFICATE did not decode to a PKCS#12 file." >&2
+    exit 1
+  fi
+
+  security create-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+  security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+  security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+  security import "$cert_path" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$KEYCHAIN_PATH" >/dev/null
+  security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+  if is_set "${APPLE_SIGNING_IDENTITY:-}"; then
+    IDENTITY="$APPLE_SIGNING_IDENTITY"
+  else
+    IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p')"
+    IDENTITY="${IDENTITY%%$'\n'*}"
+  fi
+  if [[ -z "$IDENTITY" ]]; then
+    echo "error: no Developer ID Application identity in APPLE_CERTIFICATE." >&2
+    echo "Available code-signing identities:" >&2
+    security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2 || true
+    exit 1
+  fi
+  if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -F "$IDENTITY" >/dev/null; then
+    echo "error: signing identity not found in the imported keychain: $IDENTITY" >&2
+    exit 1
+  fi
+}
+
+make_dmg() {
+  DMG="$DIST/KingAgent-${VERSION}-macos.dmg"
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kingagent-dmg.XXXXXX")"
+  ditto "$APP" "$STAGE_DIR/KingAgent.app"
+  ln -s /Applications "$STAGE_DIR/Applications"
+
+  if [[ "$NOTARIZE" == "skip" ]]; then
+    cat > "$STAGE_DIR/安装说明.txt" <<EOF
+把 KingAgent.app 拖到「应用程序」文件夹。
+
+这个安装包没有经过 Apple 公证。从浏览器或 GitHub Release 下载后，
+Gatekeeper 可能提示「无法验证开发者」或「已损坏」。
+
+确认文件来自可信来源后，可在访达里按住 Control 点按 KingAgent.app，
+选择「打开」。也可以在拷贝到「应用程序」之后执行：
+
+    xattr -dr com.apple.quarantine /Applications/KingAgent.app
+EOF
+  else
+    cat > "$STAGE_DIR/安装说明.txt" <<EOF
+把 KingAgent.app 拖到「应用程序」文件夹。
+
+需要 macOS 15 或更高版本。
+EOF
+  fi
+
+  rm -f "$DMG"
+  local attempt
+  for attempt in 1 2; do
+    if hdiutil create -volname "KingAgent ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG"; then
+      break
+    fi
+    if [[ "$attempt" -eq 2 ]]; then
+      echo "error: hdiutil failed to create $DMG" >&2
+      exit 1
+    fi
+    echo "warning: hdiutil failed, retrying" >&2
+    sleep 2
+  done
+
+  if [[ "$SIGN_MODE" == "developer-id" ]]; then
+    codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+    codesign --verify --verbose=2 "$DMG"
+  fi
+  rm -rf "$STAGE_DIR"
+  STAGE_DIR=""
+  echo "wrote $DMG"
+}
+
+submit_for_notarization() {
+  echo "submitting $(basename "$DMG") to notarytool"
+  if [[ "$NOTARIZE" == "api" ]]; then
+    xcrun notarytool submit "$DMG" \
+      --key "$API_KEY_PATH" \
+      --key-id "$APPLE_API_KEY_ID" \
+      --issuer "$APPLE_API_ISSUER" \
+      --wait --timeout 30m
+  else
+    xcrun notarytool submit "$DMG" \
+      --apple-id "$APPLE_ID" \
+      --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+      --team-id "$APPLE_TEAM_ID" \
+      --wait --timeout 30m
+  fi
+}
+
+notarize_dmg() {
+  [[ "$NOTARIZE" == "skip" ]] && return 0
+  if [[ "$NOTARIZE" == "api" ]]; then
+    API_KEY_PATH="$(mktemp "${TMPDIR:-/tmp}/kingagent-api-key.XXXXXX")"
+    chmod 600 "$API_KEY_PATH"
+    if [[ "$APPLE_API_KEY" == *"PRIVATE KEY"* ]]; then
+      printf '%s\n' "$APPLE_API_KEY" > "$API_KEY_PATH"
+    else
+      printf '%s' "$APPLE_API_KEY" | tr -d '[:space:]' | base64 --decode -o "$API_KEY_PATH"
+    fi
+    if ! grep -q "PRIVATE KEY" "$API_KEY_PATH"; then
+      echo "error: APPLE_API_KEY is neither a .p8 private key nor the base64 of one." >&2
+      exit 1
+    fi
+  fi
+
+  if ! submit_for_notarization; then
+    echo "error: notarization failed. The log above includes the submission id;" >&2
+    echo "error: notarytool log <id> with the same credentials shows Apple's rejection." >&2
+    exit 1
+  fi
+
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if xcrun stapler staple "$DMG"; then
+      xcrun stapler validate "$DMG"
+      SIGN_MODE="notarized"
+      echo "notarized and stapled $DMG"
+      return 0
+    fi
+    echo "warning: stapler attempt ${attempt} failed; waiting for the ticket" >&2
+    sleep 20
+  done
+  echo "error: notarization succeeded but stapling failed." >&2
+  exit 1
+}
+
+write_metadata() {
+  local sha hash
+  sha="${GITHUB_SHA:-}"
+  if [[ -z "$sha" ]]; then
+    sha="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
+  fi
+  (cd "$DIST" && shasum -a 256 "$(basename "$DMG")") > "${DMG}.sha256"
+  hash="$(awk '{print $1}' "${DMG}.sha256")"
+  printf '%s\n' "$SIGN_MODE" > "$DIST/signing-mode.txt"
+
+  local signing_text
+  case "$SIGN_MODE" in
+    notarized)
+      signing_text="签名：Developer ID，已公证并装订票据。下载后可以直接打开。"
+      ;;
+    developer-id)
+      signing_text="签名：Developer ID，尚未公证。Gatekeeper 仍可能拦截这次下载。"
+      ;;
+    *)
+      signing_text="$(cat <<EOF
+签名：临时签名（ad-hoc），未公证。
+
+从浏览器或 GitHub Release 下载后，Gatekeeper 会拦截这个安装包。确认来源后，可以在访达里按住 Control 点按应用并选择「打开」，或在拷进「应用程序」后执行：
+
+\`xattr -dr com.apple.quarantine /Applications/KingAgent.app\`
+EOF
+)"
+      ;;
+  esac
+
+  cat > "$DIST/RELEASE_NOTES.md" <<EOF
+KingAgent ${TAG}（build ${BUILD}）
+
+macOS 15 及以上。打开磁盘映像，把 KingAgent.app 拖到「应用程序」。
+
+${signing_text}
+
+SHA-256: \`${hash}\`
+提交: \`${sha}\`
+EOF
+
+  echo "signing-mode: $SIGN_MODE"
+  echo "dmg: $DMG"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    {
+      echo "## KingAgent ${TAG}"
+      echo "- Signing: ${SIGN_MODE}"
+      echo "- Installer: \`$(basename "$DMG")\`"
+      echo "- SHA-256: \`${hash}\`"
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+main() {
+  case "${1:-}" in
+    "") ;;
+    --plan) PLAN_ONLY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$#" -gt 1 ]]; then
+    echo "error: unexpected extra arguments" >&2
+    exit 1
+  fi
+
+  read_app_info
+  check_release_tag
+  decide_signing
+  if [[ "$PLAN_ONLY" -eq 1 ]]; then
+    print_plan
+    exit 0
+  fi
+
+  select_xcode
+  build_release
+  assemble_app
+  sign_app
+  make_dmg
+  notarize_dmg
+  write_metadata
+}
+
+main "$@"

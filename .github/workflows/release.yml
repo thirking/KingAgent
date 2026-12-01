@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Package and publish
+    # Tag deletion also matches the tag filter; there is nothing to build.
+    if: github.event.deleted != true
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "Expected Xcode at $DEVELOPER_DIR" >&2
+            ls -d /Applications/Xcode*.app >&2 || true
+            exit 1
+          fi
+          sudo xcode-select -s "$DEVELOPER_DIR"
+          xcodebuild -version
+          swift --version
+
+      - name: Refuse a tag that points at another commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' Sources/KingAgent/KingAgentApp.swift)"
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tag_sha="$(git rev-parse "${tag}^{commit}")"
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "error: ${tag} already points at ${tag_sha}, this run is ${GITHUB_SHA}." >&2
+              echo "Bump AppInfo.version, or run this workflow on the commit ${tag} already names." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Package installer
+        run: scripts/package_app.sh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' Sources/KingAgent/KingAgentApp.swift)"
+          tag="v${version}"
+          mode="$(cat dist/signing-mode.txt)"
+          dmg="dist/KingAgent-${version}-macos.dmg"
+          sum="${dmg}.sha256"
+          notes="dist/RELEASE_NOTES.md"
+          test -f "$dmg"
+          test -f "$sum"
+          test -f "$notes"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "$tag" ]]; then
+            echo "error: tag ${RELEASE_TAG} does not match ${tag}" >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tag_sha="$(git rev-parse "${tag}^{commit}")"
+            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "error: ${tag} points at ${tag_sha}, this build is ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$dmg" "$sum" --clobber
+            gh release edit "$tag" --notes-file "$notes"
+          else
+            gh release create "$tag" "$dmg" "$sum" \
+              --title "KingAgent ${tag}" \
+              --notes-file "$notes" \
+              --target "$GITHUB_SHA"
+          fi
+          echo "Published ${tag} (${mode})"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"

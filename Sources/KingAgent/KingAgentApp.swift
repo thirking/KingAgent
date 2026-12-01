@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 /// SPM 可执行文件没有 Info.plist，应用名与版本号只能自己维护。
+/// `scripts/package_app.sh` 会解析下面两行字面量写入安装包 Info.plist，请保持 `"x.y.z"` 和 `"整数"` 这种写法。
 enum AppInfo {
     static let name = "KingAgent"
     static let version = "1.0.0"
