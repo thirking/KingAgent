@@ -49,6 +49,7 @@ KEYCHAIN_PATH=""
 SIGN_DIR=""
 API_KEY_PATH=""
 STAGE_DIR=""
+ICON_SCRATCH=""
 
 usage() {
   sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
@@ -72,6 +73,9 @@ cleanup() {
   fi
   if [[ -n "$STAGE_DIR" ]]; then
     rm -rf "$STAGE_DIR"
+  fi
+  if [[ -n "$ICON_SCRATCH" ]]; then
+    rm -rf "$ICON_SCRATCH"
   fi
   exit "$status"
 }
@@ -206,26 +210,71 @@ build_release() {
 }
 
 make_icon() {
-  local iconset="$1"
-  local source="$ROOT/Sources/KingAgent/Resources/AppIcon.png"
+  local source scratch iconset
+  source="$ROOT/Sources/KingAgent/Resources/AppIcon.png"
   if [[ ! -f "$source" ]]; then
     echo "error: missing $source" >&2
     exit 1
   fi
+  # iconutil only accepts a directory whose name ends in .iconset.
+  # mktemp's suffix would turn "KingAgent.iconset.XXXX" into an invalid name.
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/kingagent-icon.XXXXXX")"
+  ICON_SCRATCH="$scratch"
+  iconset="$scratch/KingAgent.iconset"
   mkdir -p "$iconset"
-  # iconutil rejects any extra files, so only the standard sizes go in.
-  sips -z 16 16 "$source" --out "$iconset/icon_16x16.png" >/dev/null
-  sips -z 32 32 "$source" --out "$iconset/icon_16x16@2x.png" >/dev/null
-  sips -z 32 32 "$source" --out "$iconset/icon_32x32.png" >/dev/null
-  sips -z 64 64 "$source" --out "$iconset/icon_32x32@2x.png" >/dev/null
-  sips -z 128 128 "$source" --out "$iconset/icon_128x128.png" >/dev/null
-  sips -z 256 256 "$source" --out "$iconset/icon_128x128@2x.png" >/dev/null
-  sips -z 256 256 "$source" --out "$iconset/icon_256x256.png" >/dev/null
-  sips -z 512 512 "$source" --out "$iconset/icon_256x256@2x.png" >/dev/null
-  sips -z 512 512 "$source" --out "$iconset/icon_512x512.png" >/dev/null
-  sips -z 1024 1024 "$source" --out "$iconset/icon_512x512@2x.png" >/dev/null
+
+  render_icon() {
+    local pixels="$1" filename="$2"
+    sips -s format png -z "$pixels" "$pixels" "$source" --out "$iconset/$filename" >/dev/null
+  }
+  render_icon 16 icon_16x16.png
+  render_icon 32 icon_16x16@2x.png
+  render_icon 32 icon_32x32.png
+  render_icon 64 icon_32x32@2x.png
+  render_icon 128 icon_128x128.png
+  render_icon 256 icon_128x128@2x.png
+  render_icon 256 icon_256x256.png
+  render_icon 512 icon_256x256@2x.png
+  render_icon 512 icon_512x512.png
+  render_icon 1024 icon_512x512@2x.png
+
+  check_icon() {
+    local filename="$1" expect="$2" path width height fmt alpha
+    path="$iconset/$filename"
+    if [[ ! -f "$path" ]]; then
+      echo "error: iconset is missing $filename" >&2
+      exit 1
+    fi
+    width="$(sips -g pixelWidth "$path" | awk '/pixelWidth/ { print $2 }')"
+    height="$(sips -g pixelHeight "$path" | awk '/pixelHeight/ { print $2 }')"
+    fmt="$(sips -g format "$path" | awk '/format:/ { print $2 }')"
+    alpha="$(sips -g hasAlpha "$path" | awk '/hasAlpha/ { print $2 }')"
+    if [[ "$width" != "$expect" || "$height" != "$expect" || "$fmt" != "png" || "$alpha" != "yes" ]]; then
+      echo "error: $filename must be a ${expect}x${expect} PNG with alpha (got ${width}x${height} format=${fmt} alpha=${alpha})" >&2
+      exit 1
+    fi
+  }
+  check_icon icon_16x16.png 16
+  check_icon icon_16x16@2x.png 32
+  check_icon icon_32x32.png 32
+  check_icon icon_32x32@2x.png 64
+  check_icon icon_128x128.png 128
+  check_icon icon_128x128@2x.png 256
+  check_icon icon_256x256.png 256
+  check_icon icon_256x256@2x.png 512
+  check_icon icon_512x512.png 512
+  check_icon icon_512x512@2x.png 1024
+
+  case "$iconset" in
+    *.iconset) ;;
+    *)
+      echo "error: iconutil input must end in .iconset: $iconset" >&2
+      exit 1
+      ;;
+  esac
   iconutil -c icns "$iconset" -o "$APP/Contents/Resources/AppIcon.icns"
-  rm -rf "$iconset"
+  rm -rf "$scratch"
+  ICON_SCRATCH=""
 }
 
 write_info_plist() {
@@ -301,7 +350,7 @@ assemble_app() {
   fi
 
   write_info_plist
-  make_icon "${TMPDIR:-/tmp}/KingAgent.iconset.$$"
+  make_icon
   echo "assembled $APP"
 }
 
