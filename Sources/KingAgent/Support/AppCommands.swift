@@ -103,7 +103,7 @@ final class AppCommandCenter: ObservableObject {
 
     func stopAgent() {
         let session = AppRoot.shared.session
-        guard session.isAgentBusy, !session.isAgentStopping else { return }
+        guard session.canStopAgent else { return }
         dismissPalettes()
         Task { await session.stopAgent() }
     }
@@ -198,7 +198,7 @@ struct KingAgentCommands: Commands {
                 .keyboardShortcut("l", modifiers: .command)
             Button("停止 Agent") { commands.stopAgent() }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!session.isAgentBusy || session.isAgentStopping)
+                .disabled(!session.canStopAgent)
             Divider()
             Button(commands.sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏") {
                 commands.toggleSidebar()

@@ -1689,9 +1689,16 @@ actor AgentBridge {
             }
             return ParsedAgentLine()
         case "result":
+            // 自定义模型的 `[claude-code:unrecognized_model]` 有时被塞进 result。
+            // 这不是回合结束：CLI 仍会继续跑工具。当成失败会把界面打成「已停止」。
+            let resultText = (obj["result"] as? String) ?? ""
+            let err = (obj["error"] as? String) ?? ""
+            if AgentNotice.looksLikeNotice(err) || AgentNotice.looksLikeNotice(resultText) {
+                let notice = AgentNotice.looksLikeNotice(err) ? err : resultText
+                return ParsedAgentLine(events: [.system(notice)])
+            }
             if let subtype = obj["subtype"] as? String, subtype == "error" {
-                let err = (obj["error"] as? String) ?? "agent error"
-                return ParsedAgentLine(events: [.error(err)])
+                return ParsedAgentLine(events: [.error(err.isEmpty ? "agent error" : err)])
             }
             return ParsedAgentLine(events: [.done], contextWindow: contextWindow(from: obj), isProtocol: true)
         default:

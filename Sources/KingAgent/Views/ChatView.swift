@@ -730,7 +730,7 @@ struct ChatView: View {
     }
 
     private var agentRunning: Bool {
-        session.isAgentBusy || session.isAgentStopping || turnStillOpen
+        session.isAgentStopping || session.canStopAgent || turnStillOpen
     }
 
     private var canSend: Bool {
