@@ -352,38 +352,42 @@ struct ContextUsage: Equatable, Sendable {
     }
 }
 
-/// One option of an `AskUserQuestion` prompt.
+/// One option in an agent question.
 struct AgentAskOption: Hashable, Sendable {
     var label: String
     var description: String
 }
 
-/// One question of an `AskUserQuestion` call.
+/// One question in an agent request.
 struct AgentAskQuestion: Hashable, Sendable {
     var question: String
     var header: String
     var multiSelect: Bool
     var options: [AgentAskOption]
+    var id: String? = nil
+    var allowsCustomAnswer = true
+    var isSecret = false
 }
 
-/// An `AskUserQuestion` call the remote CLI is parked on, waiting for the user to answer.
+/// An agent request waiting for the user's answers.
 ///
 /// Transient by design: it exists only while the process that asked it is running and is never
 /// written to `tree.json`. It does live in the conversation workspace, so switching
 /// conversations and back does not lose a question the CLI is still blocked on.
 ///
-/// One of these covers one call. A single turn can park more than one (the model may issue two
-/// `AskUserQuestion` calls in parallel), and each needs its own answer.
+/// One turn can have several requests, each with its own reply.
 struct PendingAsk: Hashable, Sendable {
-    /// The `control_request` id, quoted back with the answer.
+    let id = UUID()
+    /// The CLI request ID.
     var requestID: String
-    /// The call's original input, echoed back untouched alongside the answers.
-    var inputJSON: String
+    /// Claude's original input, echoed back alongside the answers.
+    var inputJSON: String = ""
     var questions: [AgentAskQuestion]
+    var isBlocking = true
     /// Which question is on screen. One call may park several; they are asked one at a time.
     var index: Int = 0
-    /// Answers so far, keyed by question text — the exact string the CLI matches on.
-    var answers: [String: String] = [:]
+    /// Codex keys answers by question ID. Claude and Grok key them by question text.
+    var answers: [String: [String]] = [:]
 
     var current: AgentAskQuestion? {
         questions.indices.contains(index) ? questions[index] : nil

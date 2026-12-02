@@ -40,7 +40,7 @@ KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 
 
 Codex 读取 `codex debug models` 的 JSON 模型目录和档位，Grok Build 解析 `grok models` 的文本目录。Claude Code 提供官方别名，并合并 `$CLAUDE_CONFIG_DIR/cache/gateway-models.json`（默认配置目录是 `~/.claude`）。模型 ID 可手动输入，选择以 `modelID` 和 `thinkingEffort` 保存在对话中，无法迁移的旧选择会提示重新选择。
 
-Claude Code 和 Grok Build 切换时重启进程并恢复会话，Grok 的 ACP 切换沿用 CLI 模型 ID。Codex 将选择传给 `exec`。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。Git 提交信息由用户填写。
+Claude Code 和 Grok Build 切换时重启进程并恢复会话，Grok 的 ACP 切换沿用 CLI 模型 ID。Codex 将模型传给 app-server 的 `thread/start`，思考强度由启动参数设置。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。Git 提交信息由用户填写。
 
 ### 终端（`TerminalView`，顶栏 `terminal` 按钮在详情区底部展开 300pt）
 

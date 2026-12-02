@@ -232,7 +232,7 @@ enum ConversationFork {
                 binding: .replay,
                 pending: pending ? true : false,
                 note: """
-                Codex 官方支持 `codex exec fork <会话 id>`，但本应用每次都走 `codex exec` 且不保存会话 id，没有可分叉的远端会话。\
+                Codex 官方支持 `codex exec fork <会话 id>`。本应用每轮新建 Codex 会话，不保存会话 id。\
                 此分叉只复制本地记录，并在第一条消息前重放文字上下文；之后的调用仍是独立进程。\(sharedWorkdirNote)
                 """
             )

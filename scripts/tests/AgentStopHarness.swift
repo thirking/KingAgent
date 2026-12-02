@@ -162,13 +162,31 @@ struct AgentStopHarness {
             assert os.environ['CLAUDE_CODE_MODEL_CAPABILITIES'] == 'fixture-capabilities'
         with open(\(String(reflecting: fixture.path)) + '/' + kind + '.launch', 'w') as launch:
             json.dump(sys.argv[1:], launch)
-        if kind == 'codex' and '--model' in sys.argv:
-            unavailable = 'test/unavailable' in sys.argv
-            print('选定模型不可用' if unavailable else 'tokens used', file=sys.stderr, flush=True)
-            time.sleep(0.1)
-            if unavailable:
-                sys.exit(1)
-            sys.exit(0)
+        if kind == 'codex':
+            assert sys.argv[1:4] == ['app-server', '--listen', 'stdio://'], sys.argv
+            def receive(method):
+                frame = json.loads(sys.stdin.readline())
+                assert frame['method'] == method, frame
+                return frame
+            def reply(request, **result):
+                print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+            def notify(method, **params):
+                print(json.dumps({'method': method, 'params': params}), flush=True)
+            reply(receive('initialize'), userAgent='fixture')
+            receive('initialized')
+            thread = receive('thread/start')
+            reply(thread, thread={'id': 'fixture-thread'})
+            turn = receive('turn/start')
+            reply(turn, turn={'id': 'fixture-turn'})
+            if turn['params']['input'][0]['text'] == 'fixture':
+                model = thread['params']['model']
+                assert model in ('test/codex', 'test/unavailable'), model
+                result = {'id': 'fixture-turn', 'status': 'completed'}
+                if model == 'test/unavailable':
+                    result.update(status='failed', error={'message': '选定模型不可用'})
+                notify('turn/completed', threadId='fixture-thread', turn=result)
+                assert not sys.stdin.read()
+                sys.exit(0)
         open(\(String(reflecting: fixture.path)) + '/' + kind + '.starts', 'a').write('start\\n')
         failure = \(String(reflecting: fixture.path)) + '/claude-start-error'
         if kind == 'claude' and '--resume' in sys.argv and os.path.exists(failure):
@@ -186,7 +204,10 @@ struct AgentStopHarness {
         open(\(String(reflecting: fixture.path)) + '/' + kind + '.pids', 'w').write(json.dumps([os.getpid(), child.pid]))
         def emit():
             while True:
-                print('still running', flush=True)
+                if kind == 'codex':
+                    notify('item/completed', item={'type': 'agentMessage', 'text': 'still running'})
+                else:
+                    print('still running', flush=True)
                 time.sleep(0.03)
         if kind == 'codex':
             emit()
@@ -432,10 +453,27 @@ struct AgentStopHarness {
                     await bridge.answerApproval(id: command.id, option: command.options.count - 1)
                     try await waitForEvent { await events.resolved.count == count + 1 }
                 }
-                if kind != .codex {
-                    try await waitForEvent { await !events.asks.isEmpty }
-                    var ask = await events.asks[0]
-                    ask.answers = ["继续吗？": "继续"]
+                try await waitForEvent { await !events.asks.isEmpty }
+                var ask = await events.asks[0]
+                if kind == .codex {
+                    precondition(ask.requestID == "03" && ask.isBlocking)
+                    precondition(ask.questions.map(\.id) == ["confirm", "details"])
+                    precondition(ask.current?.header == "确认" && ask.current?.question == "继续吗？")
+                    precondition(ask.current?.options == [AgentAskOption(label: "继续", description: "继续处理")])
+                    precondition(ask.current?.allowsCustomAnswer == false && ask.current?.multiSelect == false)
+                    precondition(ask.questions[1].allowsCustomAnswer && ask.questions[1].isSecret)
+                    ask.answers = ["confirm": ["继续"], "details": ["继续", "补充, 原样"]]
+                    await bridge.answerAsk(ask)
+                    try await waitForEvent { await events.texts.contains("nonblocking fixture waiting") }
+                    var nonblocking = await events.asks[1]
+                    precondition(nonblocking.requestID == "4" && !nonblocking.isBlocking)
+                    precondition(nonblocking.questions.last?.options.isEmpty == true)
+                    let done = await events.done
+                    precondition(!done, "非阻塞提问在回合完成后仍可作答")
+                    nonblocking.answers["confirm"] = ["继续"]
+                    await bridge.skipAsk(nonblocking)
+                } else {
+                    ask.answers = ["继续吗？": ["继续"]]
                     await bridge.answerAsk(ask)
                 }
                 try await turn?.value
@@ -443,8 +481,10 @@ struct AgentStopHarness {
                 let errors = await events.errors
                 let texts = await events.texts
                 precondition(errors.isEmpty, "\(kind) \(mode): \(errors)")
-                if kind != .codex || mode != .fullAccess {
-                    precondition(texts.contains("approval fixture passed"), "\(kind) \(mode): \(texts)")
+                precondition(texts.contains("approval fixture passed"), "\(kind) \(mode): \(texts)")
+                if mode == .fullAccess {
+                    let approvals = await events.approvals
+                    precondition(approvals.isEmpty)
                 }
                 let args = try launchArguments(kind, in: root)
                 let full = mode == .fullAccess
@@ -464,15 +504,15 @@ struct AgentStopHarness {
                         precondition(args[index + 1] == flag && index < args.firstIndex(of: "agent")!)
                     }
                 case .codex:
+                    precondition(args.prefix(3) == ["app-server", "--listen", "stdio://"])
+                    precondition(args.contains("approvals_reviewer=user"))
+                    precondition(args.contains("features.default_mode_request_user_input=true"))
                     precondition(!args.contains("--ask-for-approval"))
                     precondition(!args.contains("approvals_reviewer=auto_review"))
                     if full {
-                        precondition(args.first == "exec" && args.contains("--json") && args.contains("approval_policy=never"))
-                        precondition(!args.contains("app-server"))
-                        let sandbox = args.firstIndex(of: "--sandbox")
-                        precondition(sandbox != nil && args[sandbox! + 1] == "danger-full-access")
+                        precondition(args.contains("approval_policy=never"))
+                        precondition(args.contains("sandbox_mode=\"danger-full-access\""))
                     } else {
-                        precondition(args.first == "app-server" && args.contains("approvals_reviewer=user"))
                         if mode == .supervised {
                             precondition(args.contains("approval_policy=untrusted"))
                             precondition(args.contains("sandbox_mode=\"read-only\""))
@@ -551,14 +591,33 @@ struct AgentStopHarness {
             preconditionFailure("同一轮应继续使用监督权限")
         }
         controller.answerApproval(id: command.id, option: command.options.count - 1)
+        try await answerCodexFixtureQuestions(controller)
         await turn.value
         precondition(controller.pendingPrompts.isEmpty)
-        precondition(controller.chatMessages.contains { $0.text == "approval fixture passed" })
+        precondition(controller.chatMessages.contains { $0.text.contains("approval fixture passed") })
+        precondition(!controller.chatMessages.contains { $0.isError && !$0.text.contains("解析 Codex 提问失败") })
 
-        await controller.sendPrompt("next turn")
+        let nextTurn = Task { await controller.sendPrompt("next turn") }
+        try await answerCodexFixtureQuestions(controller)
+        await nextTurn.value
         let args = try launchArguments(.codex, in: root)
-        precondition(args.first == "exec" && args.contains("approval_policy=never"))
-        precondition(args[args.firstIndex(of: "--sandbox")! + 1] == "danger-full-access")
+        precondition(args.first == "app-server" && args.contains("approval_policy=never"))
+        precondition(args.contains("sandbox_mode=\"danger-full-access\""))
+    }
+
+    @MainActor
+    static func answerCodexFixtureQuestions(_ controller: SessionController) async throws {
+        try await waitForEvent { controller.pendingAsk?.requestID == "03" }
+        precondition(controller.pendingAsk?.current?.id == "confirm")
+        controller.answerAsk(["继续"])
+        precondition(controller.pendingAsk?.current?.id == "details")
+        precondition(controller.pendingAsk?.answers == ["confirm": ["继续"]])
+        controller.answerAsk(["继续", "补充, 原样"])
+
+        try await waitForEvent { controller.pendingAsk?.requestID == "4" }
+        controller.answerAsk(["继续"])
+        precondition(controller.pendingAsk?.current?.id == "details")
+        controller.skipAsk()
     }
 
     static func verifyNativeCatalogs(ssh: SSHClient, fixture: URL) async throws {
@@ -600,10 +659,9 @@ struct AgentStopHarness {
         let successErrors = await events.errors
         precondition(successErrors.isEmpty)
         let args = try launchArguments(.codex, in: fixture)
-        precondition(args.contains("--model") && args.contains("test/codex"))
-        precondition(args.contains("--json"), "Codex 必须用 --json，否则工具调用只留在 stderr")
+        precondition(args.prefix(3) == ["app-server", "--listen", "stdio://"])
         precondition(args.contains("approval_policy=never"))
-        precondition(args[args.firstIndex(of: "--sandbox")! + 1] == "danger-full-access")
+        precondition(args.contains("sandbox_mode=\"danger-full-access\""))
         precondition(args.contains("model_reasoning_effort=\"high\""))
         precondition(!args.contains { $0.contains("model_provider") || $0.contains("bearer_token") })
         try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }
@@ -780,7 +838,7 @@ struct AgentStopHarness {
             try await Task.sleep(for: .milliseconds(20))
         }
         precondition(controller.pendingAsk?.current?.question == "继续吗？")
-        controller.answerAsk("暂不")
+        controller.answerAsk(["暂不"])
         for _ in 0..<100 {
             if controller.chatMessages.contains(where: { $0.text == "已继续处理" }) { break }
             try await Task.sleep(for: .milliseconds(20))

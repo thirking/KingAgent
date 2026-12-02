@@ -19,7 +19,7 @@ KingAgent (SwiftUI)
     │                           │
     ├─ AgentBridge ─────────────┼──► claude -p --stream-json
     │                           ├──► grok agent stdio
-    │                           └──► codex exec
+    │                           └──► codex app-server
     ├─ AgentModelCatalog ───────► 读取各 Agent 的原生模型目录
     ├─ RemoteFS ────────────────► 远程文件读写
     └─ TerminalSession ─────────► ssh -tt + openpty

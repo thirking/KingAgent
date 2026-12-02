@@ -1,17 +1,14 @@
 import SwiftUI
 
-/// Agent 提问时浮在输入框上方的面板（Claude `AskUserQuestion` / Grok `ask_user_question`）。
+/// Agent 提问时浮在输入框上方的面板。
 ///
-/// 它不进聊天记录，因为问题只对提出它的那个进程有效：CLI 正停在这个请求上，答完才继续。
-/// 同一调用里的多个问题逐个问，多选的那个要点「确定」才提交。
+/// 问题只对发出请求的进程有效。同一请求里的多个问题逐个作答。
 struct AskQuestionPanel: View {
     let ask: PendingAsk
-    /// 当前问题的答案。单选点一下就提交；多选由「确定」提交勾选项（外加自定义输入）。
-    let onAnswer: (String) -> Void
+    let onAnswer: ([String]) -> Void
     let onSkip: () -> Void
 
-    /// 当前问题的勾选项与自定义输入。这两项是「屏幕上这个问题」的状态，所以跟着 `ask.index`
-    /// 重置（见 body 末尾的 `id`）。
+    /// ChatView 按请求和题号重置当前问题的编辑状态。
     @State private var selected: [String] = []
     @State private var customText = ""
 
@@ -45,7 +42,6 @@ struct AskQuestionPanel: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .compositingGroup()
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        .id(ask.index)
     }
 
     @ViewBuilder
@@ -54,7 +50,9 @@ struct AskQuestionPanel: View {
             Text(question.question)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
-            options(question)
+            if !question.options.isEmpty {
+                options(question)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -80,7 +78,8 @@ struct AskQuestionPanel: View {
 
     /// 「单选 · 表头 · 1/2」——表头与进度都只在有时才出现。
     private var title: String {
-        var parts = [ask.current?.multiSelect == true ? "多选" : "单选"]
+        let mode = ask.current?.options.isEmpty == true ? "提问" : (ask.current?.multiSelect == true ? "多选" : "单选")
+        var parts = [mode]
         if let header = ask.current?.header, !header.isEmpty {
             parts.append(header)
         }
@@ -93,7 +92,7 @@ struct AskQuestionPanel: View {
     private func options(_ question: AgentAskQuestion) -> some View {
         VStack(spacing: 0) {
             ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
-                optionRow(index: index, option: option, multiSelect: question.multiSelect)
+                optionRow(index: index, option: option, question: question)
                 if index < question.options.count - 1 {
                     Divider().opacity(0.5)
                 }
@@ -109,17 +108,19 @@ struct AskQuestionPanel: View {
         )
     }
 
-    private func optionRow(index: Int, option: AgentAskOption, multiSelect: Bool) -> some View {
+    private func optionRow(index: Int, option: AgentAskOption, question: AgentAskQuestion) -> some View {
         let isSelected = selected.contains(option.label)
         return Button {
-            guard multiSelect else {
-                onAnswer(option.label)
+            guard requiresConfirmation(question) else {
+                onAnswer([option.label])
                 return
             }
             if let existing = selected.firstIndex(of: option.label) {
                 selected.remove(at: existing)
-            } else {
+            } else if question.multiSelect {
                 selected.append(option.label)
+            } else {
+                selected = [option.label]
             }
         } label: {
             HStack(alignment: .top, spacing: 10) {
@@ -127,7 +128,7 @@ struct AskQuestionPanel: View {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.06))
                         .frame(width: 22, height: 22)
-                    if multiSelect, isSelected {
+                    if isSelected {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.white)
@@ -161,14 +162,25 @@ struct AskQuestionPanel: View {
 
     private func footer(_ question: AgentAskQuestion) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "pencil")
-                .font(.system(size: 12))
-                .foregroundStyle(.tertiary)
-            TextField("或自定义输入…", text: $customText)
+            if question.allowsCustomAnswer {
+                Image(systemName: "pencil")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                let placeholder = question.options.isEmpty ? "输入答案…" : "或自定义输入…"
+                Group {
+                    if question.isSecret {
+                        SecureField(placeholder, text: $customText)
+                    } else {
+                        TextField(placeholder, text: $customText)
+                    }
+                }
                 .textFieldStyle(.plain)
                 .font(.body)
                 .onSubmit(submit)
-            if question.multiSelect {
+            } else {
+                Spacer()
+            }
+            if requiresConfirmation(question) {
                 AskActionButton(title: "确定", isProminent: true, isEnabled: hasAnswer, action: submit)
             }
             AskActionButton(title: "跳过", isProminent: false, isEnabled: true, action: onSkip)
@@ -176,16 +188,19 @@ struct AskQuestionPanel: View {
     }
 
     private var hasAnswer: Bool {
-        !selected.isEmpty || !customText.trimmingCharacters(in: .whitespaces).isEmpty
+        !selected.isEmpty || !customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// 多选把勾选项和自定义输入拼在一起；单选只取自定义输入那一段。
+    private func requiresConfirmation(_ question: AgentAskQuestion) -> Bool {
+        question.multiSelect || (question.id != nil && question.allowsCustomAnswer)
+    }
+
     private func submit() {
         let text = customText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var parts = ask.current?.multiSelect == true ? selected : []
+        var parts = selected
         if !text.isEmpty { parts.append(text) }
         guard !parts.isEmpty else { return }
-        onAnswer(parts.joined(separator: ", "))
+        onAnswer(parts)
     }
 }
 

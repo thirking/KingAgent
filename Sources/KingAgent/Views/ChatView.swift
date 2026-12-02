@@ -796,6 +796,8 @@ struct ChatView: View {
                             onAnswer: { session.answerAsk($0) },
                             onSkip: { session.skipAsk() }
                         )
+                        .id(ask.index)
+                        .id(ask.id)
                     case .approval(let approval):
                         ToolApprovalPanel(approval: approval) { option in
                             session.answerApproval(id: approval.id, option: option)
