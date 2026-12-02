@@ -315,8 +315,52 @@ private struct ComposerCircleHover: ViewModifier {
     }
 }
 
+/// Parent link and the remote-fork limitation for a conversation created by 分叉.
+private struct ForkOriginBanner: View {
+    let parentTitle: String?
+    let note: String
+    let pending: Bool
+    let onOpenParent: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                    .foregroundStyle(.secondary)
+                if let onOpenParent, let parentTitle {
+                    Button(action: onOpenParent) {
+                        Text(ConversationFork.parentLinkTitle(parentTitle))
+                            .underline()
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开父对话")
+                } else {
+                    Text(parentTitle.map { ConversationFork.parentLinkTitle($0) } ?? "父对话已删除")
+                }
+                if pending {
+                    Text("未绑定远端")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                }
+            }
+            .font(.callout)
+            Text(note)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
+}
+
 struct ChatView: View {
     @ObservedObject var session: SessionController
+    @ObservedObject var store: HostStore
     let projectName: String
     /// 右侧悬浮环境面板占掉的宽度。滚动条要贴着详情栏右缘，所以 ScrollView 仍铺满，
     /// 只把正文列、输入框在剩余轨道里居中（左右留白等宽）。
@@ -393,7 +437,41 @@ struct ChatView: View {
         slashIndex = ((slashIndex + delta) % count + count) % count
     }
 
+    private var forkEnabled: Bool {
+        guard let id = session.selectedConversationID else { return false }
+        return !session.busyConversationIDs.contains(id)
+    }
+
+    private var forkBanner: ConversationItem? {
+        guard let id = session.selectedConversationID,
+              let conv = store.conversation(id: id),
+              conv.forkParentID != nil else { return nil }
+        return conv
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+            if let conv = forkBanner {
+                ForkOriginBanner(
+                    parentTitle: conv.forkParentID.flatMap { store.conversation(id: $0)?.title },
+                    note: conv.forkNote ?? ConversationFork.sharedWorkdirNote,
+                    pending: conv.forkPending == true,
+                    onOpenParent: { () -> (() -> Void)? in
+                        guard let parentID = conv.forkParentID,
+                              store.conversation(id: parentID) != nil else { return nil }
+                        return { session.selectConversation(id: parentID, store: store) }
+                    }()
+                )
+                .frame(maxWidth: columnMaxWidth, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.trailing, trailingReserve)
+            }
+            chatBody
+        }
+    }
+
+    private var chatBody: some View {
         ZStack(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Group {
@@ -501,11 +579,16 @@ struct ChatView: View {
                     TranscriptRows(
                         messages: session.chatMessages,
                         columnMaxWidth: columnMaxWidth,
+                        forkEnabled: forkEnabled,
                         viewport: transcriptViewport,
                         onPreviewImage: { previewImage = $0 },
                         onOpenSubagent: { session.openSubagent(id: $0) },
                         onRewindFiles: { rewindFilesTarget = $0 },
                         onRewindConversation: { rewindConversationTarget = $0 },
+                        onForkMessage: { messageID in
+                            guard let conversationID = session.selectedConversationID else { return }
+                            session.forkConversation(id: conversationID, through: messageID, store: store)
+                        },
                         onRefreshRecap: { Task { await session.requestGrokRecap() } }
                     )
                     .equatable()
@@ -1098,16 +1181,20 @@ private struct ChatEffortPicker: View {
 private struct TranscriptRows: View, Equatable {
     let messages: [ChatMessage]
     let columnMaxWidth: CGFloat
+    let forkEnabled: Bool
     /// 不参与相等判断。滚动只推动这个对象，历史行不会因为滚轮重绘。
     var viewport: TranscriptViewport
     let onPreviewImage: (AttachedImage) -> Void
     let onOpenSubagent: (UUID) -> Void
     let onRewindFiles: (UUID) -> Void
     let onRewindConversation: (UUID) -> Void
+    let onForkMessage: (UUID) -> Void
     let onRefreshRecap: () -> Void
 
     nonisolated static func == (lhs: TranscriptRows, rhs: TranscriptRows) -> Bool {
-        lhs.columnMaxWidth == rhs.columnMaxWidth && lhs.messages == rhs.messages
+        lhs.columnMaxWidth == rhs.columnMaxWidth
+            && lhs.forkEnabled == rhs.forkEnabled
+            && lhs.messages == rhs.messages
     }
 
     static func containsVisible(_ messages: [ChatMessage]) -> Bool {
@@ -1126,6 +1213,8 @@ private struct TranscriptRows: View, Equatable {
             onOpenSubagent: onOpenSubagent,
             onRewindFiles: onRewindFiles,
             onRewindConversation: onRewindConversation,
+            onForkMessage: onForkMessage,
+            forkEnabled: forkEnabled,
             onRefreshRecap: onRefreshRecap
         )
     }
@@ -1238,6 +1327,8 @@ private struct TranscriptRows: View, Equatable {
         let onOpenSubagent: (UUID) -> Void
         let onRewindFiles: (UUID) -> Void
         let onRewindConversation: (UUID) -> Void
+        let onForkMessage: (UUID) -> Void
+        let forkEnabled: Bool
         let onRefreshRecap: () -> Void
 
         private static let rowSpacing: CGFloat = 24
@@ -1367,14 +1458,18 @@ private struct TranscriptRows: View, Equatable {
                     // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
                     onRewindConversation: message.claudeRewindAnchor != nil
                         ? { onRewindConversation(message.id) }
-                        : nil
+                        : nil,
+                    onFork: { onForkMessage(message.id) },
+                    forkEnabled: forkEnabled
                 )
                 .equatable()
             case .agentTurn(_, let messages):
                 AgentTurnBubble(
                     messages: messages,
                     onPreviewImage: onPreviewImage,
-                    onOpenSubagent: onOpenSubagent
+                    onOpenSubagent: onOpenSubagent,
+                    onFork: messages.last.map { id in { onForkMessage(id.id) } },
+                    forkEnabled: forkEnabled
                 )
                 .equatable()
             case .recap(let message):
@@ -1386,6 +1481,10 @@ private struct TranscriptRows: View, Equatable {
                     onRefresh: onRefreshRecap
                 )
                 .equatable()
+                .contextMenu {
+                    Button("从此处分叉") { onForkMessage(message.id) }
+                        .disabled(!forkEnabled)
+                }
             }
         }
     }
@@ -1664,15 +1763,27 @@ struct MessageBubble: View, Equatable {
     var onRewindFiles: (() -> Void)? = nil
     /// 非 nil 时才提供「回到此处（含对话）」。与文件回退分开，因为它不可逆。
     var onRewindConversation: (() -> Void)? = nil
+    /// 右键「从此处分叉」。nil 表示这条气泡不提供分叉。
+    var onFork: (() -> Void)? = nil
+    var forkEnabled: Bool = true
     /// 鼠标是否悬停在这条用户消息上。悬停才显示时间与按钮（见 `userFooter`）。
     @State private var isHovered = false
 
     /// 闭包每次都是新的，不参与比较，否则历史行会跟着整页刷新重绘。
     nonisolated static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
-        lhs.message == rhs.message
+        lhs.message == rhs.message && lhs.forkEnabled == rhs.forkEnabled
     }
 
     var body: some View {
+        messageBody
+            .contextMenu {
+                Button("从此处分叉") { onFork?() }
+                    .disabled(!forkEnabled || onFork == nil)
+            }
+    }
+
+    @ViewBuilder
+    private var messageBody: some View {
         if let card = message.subagent {
             SubagentCardView(card: card) { onOpenSubagent?(card.runID) }
         } else if message.isTip || message.isNotice == true {
@@ -1863,6 +1974,8 @@ struct AgentTurnBubble: View, Equatable {
     let messages: [ChatMessage]
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
+    var onFork: (() -> Void)? = nil
+    var forkEnabled: Bool = true
 
     /// 折叠区（工具卡、思考、中途正文）展开与否。处理中默认展开——用户要看着它干活；
     /// 一轮结束后自动收起，只把结案陈词留在外面。
@@ -1879,17 +1992,21 @@ struct AgentTurnBubble: View, Equatable {
 
     /// 闭包不参与比较。流式输出只改当前回合的消息，历史回合据此跳过重绘。
     nonisolated static func == (lhs: AgentTurnBubble, rhs: AgentTurnBubble) -> Bool {
-        lhs.messages == rhs.messages
+        lhs.messages == rhs.messages && lhs.forkEnabled == rhs.forkEnabled
     }
 
     init(
         messages: [ChatMessage],
         onPreviewImage: ((AttachedImage) -> Void)? = nil,
-        onOpenSubagent: ((UUID) -> Void)? = nil
+        onOpenSubagent: ((UUID) -> Void)? = nil,
+        onFork: (() -> Void)? = nil,
+        forkEnabled: Bool = true
     ) {
         self.messages = messages
         self.onPreviewImage = onPreviewImage
         self.onOpenSubagent = onOpenSubagent
+        self.onFork = onFork
+        self.forkEnabled = forkEnabled
         let running = Self.turnIsRunning(messages)
         _isProcessExpanded = State(initialValue: running)
         _holdsProcess = State(initialValue: running)
@@ -2006,6 +2123,10 @@ struct AgentTurnBubble: View, Equatable {
         }
         .onHover { isHovered = $0 }
         .contentShape(Rectangle())
+        .contextMenu {
+            Button("从此处分叉") { onFork?() }
+                .disabled(!forkEnabled || onFork == nil)
+        }
     }
 
     /// 结案陈词下方那行「复制 + 时间」。悬停整个回合才显形，平时留空占位。

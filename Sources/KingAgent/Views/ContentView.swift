@@ -226,6 +226,7 @@ struct ContentView: View {
 
                 ChatView(
                     session: session,
+                    store: store,
                     projectName: store.project(id: conv.projectID)?.name ?? "",
                     trailingReserve: envChrome.trailingReserve
                 )

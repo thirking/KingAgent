@@ -293,6 +293,21 @@ final class HostStore: ObservableObject {
         return item
     }
 
+    /// Forks are not blank conversations: they carry a copied transcript and fork metadata.
+    /// Kept off `createConversation` so the ordinary new-chat path stays free of those fields.
+    /// 正文在独立文件里。这里记下脏对话并同步写完，避免只把空壳写进 tree.json。
+    @discardableResult
+    func addForkedConversation(_ item: ConversationItem) -> ConversationItem {
+        conversations.append(item)
+        expandedHostIDs.insert(item.hostID)
+        expandedProjectIDs.insert(item.projectID)
+        if TranscriptArchive.hasBody(item) {
+            noteTranscriptChange(item.id)
+        }
+        flushPendingSave()
+        return item
+    }
+
     func updateConversation(_ item: ConversationItem, immediate: Bool = false) {
         guard let idx = conversations.firstIndex(where: { $0.id == item.id }) else { return }
         var next = item

@@ -229,6 +229,10 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button("分叉对话") {
+                session.forkConversation(id: conv.id, store: store)
+            }
+            .disabled(session.busyConversationIDs.contains(conv.id))
             Button("导出 Markdown…") { exportConversation(conv, format: .markdown) }
             Button("导出 JSON…") { exportConversation(conv, format: .json) }
             Divider()
@@ -366,6 +370,12 @@ struct SidebarView: View {
                 // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
                 // White is the system "on accent" contrast in both light and dark.
                 .foregroundStyle(selected ? Color.white : .secondary)
+            if conv.forkParentID != nil {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption)
+                    .foregroundStyle(selected ? Color.white.opacity(0.9) : Color.secondary)
+                    .help("从父对话分叉，与父对话共享工作目录")
+            }
             Text(conv.title)
                 .font(.callout)
                 .foregroundStyle(selected ? Color.white : Color.primary)

@@ -669,6 +669,50 @@ final class SessionController: ObservableObject {
         selectConversation(id: conv.id, store: store)
     }
 
+    /// Copy the transcript into a sibling conversation and remember how to fork the remote
+    /// session. The CLI fork itself waits for the first send (a blank process started here
+    /// would resume nothing and then ignore the fork). Refuses a busy conversation: the
+    /// copied history would not match the remote turn still in flight.
+    func forkConversation(id: UUID, through messageID: ChatMessage.ID? = nil, store: HostStore) {
+        self.store = store
+        guard !busyConversationIDs.contains(id) else {
+            if selectedConversationID == id {
+                appendSystem("对话正在进行，结束后才能分叉", isError: true)
+            }
+            return
+        }
+        guard let source = store.conversation(id: id) else { return }
+        let messages: [ChatMessage]
+        let runs: [SubagentRun]
+        if id == activeConversationID {
+            messages = chatMessages
+            runs = subagents
+        } else if let snap = workspaces[id] {
+            messages = snap.chatMessages
+            runs = snap.subagents
+        } else {
+            messages = source.messages.map { $0.asChatMessage() }
+            runs = (source.subagents ?? []).map { $0.asSubagentRun() }
+        }
+        let child: ConversationItem
+        do {
+            child = try ConversationFork.make(
+                source: source,
+                messages: messages,
+                subagents: runs,
+                through: messageID,
+                busy: false
+            )
+        } catch {
+            if selectedConversationID == id {
+                appendSystem("无法从这条消息分叉", isError: true)
+            }
+            return
+        }
+        store.addForkedConversation(child)
+        selectConversation(id: child.id, store: store)
+    }
+
     func renameActiveConversation(_ title: String, store: HostStore) {
         guard let id = selectedConversationID else { return }
         store.renameConversation(id: id, title: title)
@@ -1526,17 +1570,30 @@ final class SessionController: ObservableObject {
         let modelID = conversation?.magpieModelID
         let effort = conversation?.thinkingEffort
         let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
+        let nativeFork = conversation.flatMap { ConversationFork.nativeRequest(for: $0) }
+        let forkWasPending = conversation?.forkPending == true
+        // Captured before the first await. The user row and the empty turn buffer are already
+        // on screen; the replay text is everything before them.
+        let replayHistory = forkReplayHistory()
+        var agentPrompt = outboundText
+        if forkWasPending, nativeFork == nil {
+            agentPrompt = ConversationFork.replayPrompt(history: replayHistory, prompt: outboundText)
+        }
         do {
             if kind == .codex {
-                try await bridge.runOnce(prompt: outboundText, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                try await bridge.runOnce(prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                if forkWasPending { completeFork(conversationID: conversationID, sessionID: nil) }
             } else {
                 try Task.checkCancellation()
+                var fork = nativeFork
                 do {
                     try await bridge.start(
-                        workdir: workdir, resumeSessionID: resumeID, modelID: modelID, effort: effort,
-                        reloadMagpie: true, onEvent: onEvent
+                        workdir: workdir,
+                        resumeSessionID: fork == nil ? resumeID : nil,
+                        modelID: modelID, effort: effort,
+                        reloadMagpie: true, fork: fork, onEvent: onEvent
                     )
-                } catch AgentBridge.StartError.missingSession {
+                } catch AgentBridge.StartError.missingSession where fork == nil {
                     try Task.checkCancellation()
                     guard await bridge.stop() else {
                         throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
@@ -1548,11 +1605,25 @@ final class SessionController: ObservableObject {
                     }
                     try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
                     handle(.system("原 Claude 会话无法恢复，已开启新会话并重试"), conversationID: conversationID)
+                } catch {
+                    // A failed fork must not fall through to a blank session: the local
+                    // transcript would then be the only copy of the context.
+                    guard fork != nil, !Task.isCancelled, !(error is CancellationError) else { throw error }
+                    guard await bridge.stop() else { throw error }
+                    try Task.checkCancellation()
+                    let note = ConversationFork.failoverNote(kind: kind, detail: error.localizedDescription)
+                    markForkReplayed(conversationID: conversationID, note: note)
+                    noteFork(note, conversationID: conversationID, isError: true)
+                    agentPrompt = ConversationFork.replayPrompt(history: replayHistory, prompt: outboundText)
+                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
                 }
                 try Task.checkCancellation()
                 setBridgeStarted(true, conversationID: conversationID)
                 do {
-                    let userMessageID = try await bridge.send(outboundText, images: images)
+                    let userMessageID = try await bridge.send(agentPrompt, images: images)
+                    if forkWasPending {
+                        completeFork(conversationID: conversationID, sessionID: await bridge.activeSessionId)
+                    }
                     if selectedConversationID == conversationID {
                         attachClaudeUserMessageID(userMessageID)
                     } else if let userMessageID, var workspace = workspaces[conversationID],
@@ -1568,7 +1639,7 @@ final class SessionController: ObservableObject {
                     try Task.checkCancellation()
                     setBridgeStarted(false, conversationID: conversationID)
                     handle(.system("流式发送失败，改用单次调用：\(error.localizedDescription)"), conversationID: conversationID)
-                    try await bridge.runOnce(prompt: outboundText, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                    try await bridge.runOnce(prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
                 }
             }
         } catch {
@@ -1662,6 +1733,13 @@ final class SessionController: ObservableObject {
 
     func startPersistentClaude() async {
         guard agentKind == .claude, let bridge else { return }
+        // Scheme A: do not start a blank Claude process for a fork that has not bound yet.
+        // The first send launches with `--fork-session`. Starting here would make that send
+        // see a live process and skip the fork.
+        if let id = selectedConversationID, store?.conversation(id: id)?.forkPending == true {
+            bridgeIsStarted = false
+            return
+        }
         let convID = selectedConversationID
         let workdir = remotePath
         let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
@@ -1817,6 +1895,67 @@ final class SessionController: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
+    }
+
+    /// History to inline when the remote CLI cannot fork. Drops the user row and the empty
+    /// turn buffer that `performSendPrompt` just appended.
+    private func forkReplayHistory() -> [ChatMessage] {
+        var messages = chatMessages
+        if let last = messages.last,
+           last.role == .assistant,
+           last.text.isEmpty,
+           last.thinking.isEmpty,
+           last.toolCalls.isEmpty,
+           last.subagent == nil {
+            messages.removeLast()
+        }
+        if messages.last?.role == .user {
+            messages.removeLast()
+        }
+        return messages
+    }
+
+    private func noteFork(_ text: String, conversationID: UUID, isError: Bool) {
+        if selectedConversationID == conversationID {
+            appendSystem(text, isError: isError)
+        } else if var snap = workspaces[conversationID] {
+            snap.chatMessages.append(Self.makeSystemMessage(text, isError: isError))
+            workspaces[conversationID] = snap
+        }
+    }
+
+    /// Native fork failed. Keep the copied transcript and send it as text on a fresh session.
+    private func markForkReplayed(conversationID: UUID, note: String) {
+        guard var conv = store?.conversation(id: conversationID) else { return }
+        conv.forkRemoteBinding = .replay
+        conv.forkPending = true
+        conv.forkNote = note
+        conv.forkChildSessionID = nil
+        conv.forkResumeAnchor = nil
+        conv.forkSourceSessionID = nil
+        store?.updateConversation(conv)
+    }
+
+    /// The remote id is now the child's. Clearing `forkPending` is what stops the next send
+    /// from forking again. A missing id leaves the fork pending so the next send can retry.
+    private func completeFork(conversationID: UUID, sessionID: String?) {
+        guard var conv = store?.conversation(id: conversationID), conv.forkPending == true else { return }
+        if conv.agentKind != .codex {
+            guard let sessionID, !sessionID.isEmpty else { return }
+            switch conv.agentKind {
+            case .grok:
+                if conv.grokSessionID?.isEmpty != false { conv.grokSessionID = sessionID }
+            case .claude:
+                conv.claudeSessionID = sessionID
+            case .codex:
+                break
+            }
+        }
+        conv.forkPending = false
+        if let binding = conv.forkRemoteBinding, binding != .replay {
+            conv.forkNote = ConversationFork.settledNote(for: binding)
+        }
+        store?.updateConversation(conv)
     }
 
     /// Write the live Claude session id onto the conversation so a later restart can `--resume`.

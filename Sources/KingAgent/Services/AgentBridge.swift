@@ -17,6 +17,9 @@ actor AgentBridge {
     private var stdinHandle: FileHandle?
     private var onEvent: (@Sendable (RemoteAgentEvent) async -> Void)?
     private var sessionId: String?
+    /// Claude `--session-id` for an in-flight fork. Stream `session_id` values that disagree
+    /// with it are ignored so a parent id cannot be written onto the child conversation.
+    private var expectedForkSessionID: String?
     private var isRunning = false
     private var isPersistent = false
     private var generation = UUID()
@@ -112,12 +115,39 @@ actor AgentBridge {
         modelID: String? = nil,
         effort: ThinkingEffort? = nil,
         reloadMagpie: Bool = false,
+        fork: AgentForkRequest? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
         let magpie = Magpie(ssh: ssh)
         var resumeSessionID = resumeSessionID
+        var resumeAnchor = resumeAnchor
+        var fork = fork
+        if fork?.binding == .claudeFork, fork?.childSessionID?.isEmpty != false {
+            fork?.childSessionID = UUID().uuidString
+        }
+        if let fork {
+            // The fork request names the parent. Do not also resume that parent: Claude puts
+            // the parent on `--resume` and the child on `--session-id`; Grok forks and then
+            // resumes only the child.
+            if fork.binding == .claudeFork {
+                resumeSessionID = fork.sourceSessionID
+                if let anchor = fork.resumeAnchor, !anchor.isEmpty {
+                    resumeAnchor = anchor
+                }
+            } else if fork.binding == .grokFork {
+                resumeSessionID = nil
+                resumeAnchor = nil
+            }
+        }
         var defaults: Magpie.AgentDefaults?
+        if isRunning, fork != nil {
+            // A pending fork must not keep talking to a session that was started blank.
+            guard await stop() else {
+                throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
+            }
+            try Task.checkCancellation()
+        }
         if isRunning {
             let selectionChanged = modelID != launchedModelID || effort != launchedEffort
             guard isPersistent, reloadMagpie || selectionChanged else { return }
@@ -144,7 +174,17 @@ actor AgentBridge {
             defaults = try? await magpie.agentDefaults(for: agentKind)
             try checkRun(runID)
         }
-        sessionId = resumeSessionID.flatMap { $0.isEmpty ? nil : $0 }
+        if let child = fork?.childSessionID, fork?.binding == .claudeFork, !child.isEmpty {
+            sessionId = child
+            expectedForkSessionID = child
+        } else {
+            expectedForkSessionID = nil
+            // Grok's child id arrives from `_x.ai/session/fork`. Leave it unset until then
+            // so a parent id cannot be persisted onto the new conversation.
+            sessionId = fork?.binding == .grokFork
+                ? nil
+                : resumeSessionID.flatMap { $0.isEmpty ? nil : $0 }
+        }
 
         if modelID != nil, agentKind == .grok, defaults?.model.hasPrefix("magpie/") != true {
             throw SSHError.processFailed("请先在远端 Magpie 的 Agent 页面连接 Grok Build 并选一个网关模型")
@@ -156,7 +196,9 @@ actor AgentBridge {
             try checkRun(runID)
         }
         let remoteCommand = try await buildLaunchCommand(
-            resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor, modelID: modelID, effort: effort,
+            resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor,
+            forkChildSessionID: fork?.binding == .claudeFork ? fork?.childSessionID : nil,
+            modelID: modelID, effort: effort,
             claudeModel: claudeModel, claudeDefaultEffort: defaults?.effort
         )
         try checkRun(runID)
@@ -198,6 +240,7 @@ actor AgentBridge {
                 let selection = modelID.map { Magpie.AgentDefaults(model: "magpie/" + $0, effort: "") }
                 try await grokHandshake(
                     cwd: absoluteCwd, resumeSessionID: resumeSessionID,
+                    forkSourceSessionID: fork?.binding == .grokFork ? fork?.sourceSessionID : nil,
                     defaults: selection ?? defaults, effort: effort, generation: runID
                 )
             } catch {
@@ -396,6 +439,7 @@ actor AgentBridge {
         let runID = remoteRunID
         let oldProcess = process
         generation = UUID()
+        expectedForkSessionID = nil
         onEvent = nil
         pendingEvents.removeAll()
         process = nil
@@ -505,7 +549,8 @@ actor AgentBridge {
     // MARK: - Command builders
 
     private func buildLaunchCommand(
-        resumeSessionID: String?, resumeAnchor: String?, modelID: String?, effort: ThinkingEffort?,
+        resumeSessionID: String?, resumeAnchor: String?, forkChildSessionID: String?,
+        modelID: String?, effort: ThinkingEffort?,
         claudeModel: String?, claudeDefaultEffort: String?
     ) async throws -> String {
         let kind = await ssh.shellKind
@@ -527,8 +572,21 @@ actor AgentBridge {
             var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
                 + selection.arguments
             // Session ids are UUIDs — safe to interpolate without extra quoting.
+            // `--fork-session` is documented to require `--resume` / `--continue` and leaves the
+            // original session id unchanged. `--resume-session-at` (print mode) keeps the chain
+            // up to and including that entry. The suffix is built in one place so the harness
+            // asserts the same string the process is given.
+            let forking = forkChildSessionID?.isEmpty == false
             if let resumeSessionID, !resumeSessionID.isEmpty {
-                base += " --resume \(resumeSessionID)"
+                if forking, let child = forkChildSessionID {
+                    base += ConversationFork.claudeForkFlags(
+                        parentSessionID: resumeSessionID,
+                        childSessionID: child,
+                        anchor: resumeAnchor
+                    )
+                } else {
+                    base += " --resume \(resumeSessionID)"
+                }
                 let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
                 if let claudeModel { base += " --model \(quote(claudeModel))" }
                 if modelID == nil, effort == nil, let claudeDefaultEffort, !claudeDefaultEffort.isEmpty {
@@ -538,7 +596,9 @@ actor AgentBridge {
             // 对话回退：只加载到该 entry 为止，之后的消息（含模型记忆）不再进入上下文。
             // 依赖 `--resume`，没有它 CLI 直接报错。锚点取「目标用户消息之前最后一条 entry」，
             // 所以在目标消息处回退会连那一轮的助手回复一起丢掉。
-            if let resumeAnchor, !resumeAnchor.isEmpty, resumeSessionID?.isEmpty == false {
+            // Fork already folded the anchor into `claudeForkFlags`; adding it again would
+            // pass `--resume-session-at` twice.
+            if !forking, let resumeAnchor, !resumeAnchor.isEmpty, resumeSessionID?.isEmpty == false {
                 base += " --resume-session-at \(resumeAnchor)"
             }
             // `exec` is a POSIX shell builtin — PowerShell will reject it. It must sit
@@ -666,8 +726,12 @@ actor AgentBridge {
             }
             return
         }
-        if let sid = Self.firstJSONString(line, key: "session_id") {
-            sessionId = sid
+        if let sid = Self.firstJSONString(line, key: "session_id"), !sid.isEmpty {
+            if let expected = expectedForkSessionID, sid != expected {
+                sessionId = expected
+            } else {
+                sessionId = sid
+            }
         }
         for event in events {
             switch event {
@@ -809,8 +873,33 @@ actor AgentBridge {
         return path
     }
 
+    /// Copy the parent Grok session, then resume the child once in this process.
+    ///
+    /// `_x.ai/session/fork` is not in the `initialize` capability list and does not register
+    /// the child in the process session table — `session/prompt` on the new id returns
+    /// `unknown session id` until `session/resume`. Callers must not resume a second time.
+    /// `session/fork` without the `_x.ai/` prefix is `Method not found`.
+    private func forkGrokSession(
+        sourceSessionID: String, cwd: String, baseParams: [String: Any], generation: UUID
+    ) async throws -> (sessionID: String, resumed: [String: Any]) {
+        let fields = ConversationFork.grokForkParams(sourceSessionID: sourceSessionID, cwd: cwd)
+        let params = Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value as Any) })
+        let forked = try await grokRPC("_x.ai/session/fork", params: params, timeout: .seconds(60))
+        try checkRun(generation)
+        guard let newID = forked["newSessionId"] as? String, !newID.isEmpty else {
+            throw SSHError.processFailed("Grok 分叉没有返回 newSessionId")
+        }
+        var resumedParams = baseParams
+        resumedParams["sessionId"] = newID
+        let resumed = try await grokRPC("session/resume", params: resumedParams, timeout: .seconds(45))
+        try checkRun(generation)
+        sessionId = newID
+        return (newID, resumed)
+    }
+
     private func grokHandshake(
-        cwd: String, resumeSessionID: String?, defaults: Magpie.AgentDefaults?, effort: ThinkingEffort?, generation: UUID
+        cwd: String, resumeSessionID: String?, forkSourceSessionID: String?,
+        defaults: Magpie.AgentDefaults?, effort: ThinkingEffort?, generation: UUID
     ) async throws {
         grokRPCID = 1
         grokPromptRPCID = nil
@@ -839,6 +928,16 @@ actor AgentBridge {
             "mcpServers": [] as [Any],
             "_meta": ["yoloMode": true],
         ]
+        if let forkSourceSessionID, !forkSourceSessionID.isEmpty {
+            let (newID, resumed) = try await forkGrokSession(
+                sourceSessionID: forkSourceSessionID, cwd: cwd, baseParams: params, generation: generation
+            )
+            try await applyGrokDefaults(
+                defaults, effort: effort, models: models, resumed: resumed, sessionID: newID, generation: generation
+            )
+            emit(.system("会话已就绪 · 已从父会话分叉 · \(newID.prefix(8))"))
+            return
+        }
         // 优先 `session/resume`：它只把会话接回来，**不重放历史**（实测同一会话 load 会吐 34 条
         // 带 `_meta.isReplay` 的 update，resume 一条都没有）。界面自己就是历史，重放纯属噪声。
         // 老版本 CLI 没有 resume（`initialize` 的 sessionCapabilities 里才宣告），退回 `session/load`，

@@ -1,5 +1,27 @@
 # Fork（从当前对话分叉出新对话）实现计划
 
+## 实现记录（2026-12-01）
+
+阶段 0 的取舍按这次实现要求定死，不再等待单独拍板。和原文建议不一致的地方写在这里。
+
+1. **分叉点两者都做。** 侧边栏「分叉对话」复制整段记录。消息右键「从此处分叉」复制到该消息（含）。原文阶段 5 曾把按消息分叉标成先不做。
+2. **方案 A。** 点击只新建本地对话并标 `forkPending`。第一条消息才去调远端分叉。Claude 在这之前不会被 `startPersistentClaude` 拉起空进程，否则第一条发送会看到进程已在跑而跳过分叉。
+3. **同一个项目、同一种 Agent、标题加「（分叉）」。** 不建 worktree。横幅写明与父对话共享工作目录。
+4. **父链接。** `forkParentID` 落盘。分叉出的对话在侧边栏有分支图标，聊天区顶部是可点的「从「父标题」分叉」。父对话删了就显示「父对话已删除」。
+5. **正在跑的对话不能分叉。** 菜单禁用，`ConversationFork.make(busy:)` 也拒绝。
+
+远端能力按 2026-12-01 的文档核对，不靠猜：
+
+| Agent | 文档里的真分叉 | 本应用怎么用 |
+|---|---|---|
+| Claude Code | [`--fork-session`](https://code.claude.com/docs/en/cli-reference) 必须配 `--resume` / `--continue`，原会话 id 不变。`--session-id <uuid>` 指定子会话。`--resume-session-at <chain entry>`（print mode）保留到该 entry（含）。 | 整段：`--resume <父id> --fork-session --session-id <子uuid>`。按消息：再加 `--resume-session-at`。用户消息用本应用发出的 uuid；助手回合用**下一条**用户消息的 `claudeRewindAnchor`（该回合最后一条 chain entry）。没有锚点就改文字重放，并在横幅说明。 |
+| Grok | `_x.ai/session/fork` 的必填字段仍是 `sourceSessionId`、`sourceCwd`、`newCwd`。上游还有未在本应用验证的 `targetPromptIndex`。fork 不把子会话放进当前进程，必须再 `session/resume` 一次，不能 resume 两次。 | 整段（侧边栏，或截到当前末尾）走这三字段，`newCwd` 与 `sourceCwd` 相同，然后在同一进程 resume 子 id。按某条更早的消息分叉**不**传 `targetPromptIndex`，改为文字重放，横幅写明原因。 |
+| Codex | 官方有 [`codex exec fork <SESSION_ID>`](https://learn.chatgpt.com/docs/cli/reference.md)，会复制已保存会话并留下原 transcript。 | 本应用的 Codex 仍是 `runOnce` / `codex exec`，**不保存会话 id**，所以调不到 `codex exec fork`。分叉只复制本地记录，第一条消息前重放文字。横幅写明这个限制，以及之后的调用仍是独立进程。 |
+
+分叉 RPC / 启动失败时不静默开一个空上下文：改成重放，横幅改成失败说明，父会话 id 不动。
+
+验证落在 `scripts/verify_fork.py`（旧 `tree.json` 解码、截断、父子落盘、Claude/Grok 参数字符串）。不另加会连真主机的 `probe_agent_fork.py`：仓库里的探测脚本需要 `~/.ssh/id_rsa` 和可达主机，这次的参数断言以文档和上面的字符串为准。
+
 ## 一、现状核查结论
 
 **仓库里 fork 功能为零。** `Sources/` 全树没有 `fork` 相关代码，侧边栏对话右键菜单只有

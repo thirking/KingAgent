@@ -36,6 +36,19 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     /// 上下文」，不跨会话保存就失去了一半价值。可选，理由同 `subagents`。
     var recap: String? = nil
     var recapUpdatedAt: Date? = nil
+    /// 分叉来源。可选：合成 `init(from:)` 会忽略默认值，非可选字段会让旧 `tree.json` 解不开。
+    var forkParentID: UUID? = nil
+    /// 方案 A：本地记录已经复制，远端会话要等第一条消息才绑定。`nil` / `false` 都表示不用再分叉。
+    var forkPending: Bool? = nil
+    var forkRemoteBinding: ForkRemoteBinding? = nil
+    /// 父会话的 claude / grok id，在分叉执行时使用。父对话之后继续聊不会换这个 id。
+    var forkSourceSessionID: String? = nil
+    /// Claude `--session-id`。调用方生成，避免从 `system/init` 再抓一次。
+    var forkChildSessionID: String? = nil
+    /// Claude `--resume-session-at`。nil 表示分叉整段会话。
+    var forkResumeAnchor: String? = nil
+    /// 分叉说明，含共享工作目录和做不到的地方。界面直接显示。
+    var forkNote: String? = nil
 }
 
 struct StoredToolCall: Codable, Hashable, Sendable {
