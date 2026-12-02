@@ -17,6 +17,8 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var agentKind: AgentKind
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    var modelID: String? = nil
+    /// 旧目录里的模型 ID。无法直接迁移时保留，直到用户重新选择。
     var magpieModelID: String? = nil
     var thinkingEffort: ThinkingEffort? = nil
 
@@ -49,6 +51,28 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var forkResumeAnchor: String? = nil
     /// 分叉说明，含共享工作目录和做不到的地方。界面直接显示。
     var forkNote: String? = nil
+
+    mutating func migrateModelSelection() {
+        guard let legacyID = magpieModelID else { return }
+        if modelID != nil {
+            magpieModelID = nil
+            return
+        }
+        let prefix = "magpie/"
+        let id = legacyID.hasPrefix(prefix) ? String(legacyID.dropFirst(prefix.count)) : legacyID
+        guard AgentKind.isValidModelID(id) else { return }
+        switch agentKind {
+        case .claude:
+            guard AgentKind.claudeModelAliases.contains(id) || id.hasPrefix("claude-") else { return }
+        case .grok:
+            guard id.hasPrefix("grok-"), !id.contains("/") else { return }
+        case .codex:
+            guard !id.contains("/"),
+                  id.hasPrefix("gpt-") || id.range(of: #"^o[0-9]"#, options: .regularExpression) != nil else { return }
+        }
+        modelID = agentKind == .claude && id == "default" ? nil : id
+        magpieModelID = nil
+    }
 }
 
 struct StoredToolCall: Codable, Hashable, Sendable {

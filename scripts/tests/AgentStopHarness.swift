@@ -59,6 +59,8 @@ actor SSHClient {
     func uploadFile(localPath: String, remotePath: String) throws {}
 
     func makeExecProcess(_ command: String, cwd: String? = nil, forceTTY: Bool = false) async throws -> Process {
+        precondition(command.range(of: #"\bmagpie(?:\s|\)|\.exe)"#, options: .regularExpression) == nil)
+        precondition(!command.contains("/v1/chat/completions") && !command.contains("model_providers.magpie"))
         if launchDelay != .zero { try await Task.sleep(for: launchDelay) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: powershellInterpreter ?? "/bin/bash")
@@ -66,7 +68,12 @@ actor SSHClient {
         process.environment = ProcessInfo.processInfo.environment.merging([
             "PATH": fixture.path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? ""),
             "TMPDIR": fixture.path,
-            "CLAUDE_CONFIG_DIR": fixture.appendingPathComponent("claude-config").path,
+            "CLAUDE_CONFIG_DIR": fixture.appendingPathComponent("claude config").path,
+            "ANTHROPIC_BASE_URL": "https://gateway.example.test",
+            "ANTHROPIC_AUTH_TOKEN": "original-auth",
+            "ANTHROPIC_API_KEY": "original-key",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+            "CLAUDE_CODE_MODEL_CAPABILITIES": "fixture-capabilities",
         ]) { _, new in new }
         processes.append(process)
         return process
@@ -130,6 +137,20 @@ struct AgentStopHarness {
         #!/usr/bin/python3
         import json, os, signal, subprocess, sys, threading, time, uuid
         kind = os.path.basename(sys.argv[0])
+        if kind == 'codex' and sys.argv[1:] == ['debug', 'models']:
+            model = {'slug': 'test/codex', 'display_name': 'Fixture Codex', 'visibility': 'list',
+                     'supported_reasoning_levels': [{'effort': e} for e in ('none', 'low', 'high', 'ultra')]}
+            print(json.dumps({'models': [model, dict(model), dict(model, slug='hidden', visibility='hide')]}))
+            sys.exit(0)
+        if kind == 'grok' and sys.argv[1:] == ['--no-auto-update', 'models']:
+            print('Default model: test/default\\n\\nAvailable models:\\n  * test/default (default)\\n  - test/picked\\n  - test/picked\\n  - configured/prefix@grok')
+            sys.exit(0)
+        if kind == 'claude':
+            assert os.environ['ANTHROPIC_BASE_URL'] == 'https://gateway.example.test'
+            assert os.environ['ANTHROPIC_AUTH_TOKEN'] == 'original-auth'
+            assert os.environ['ANTHROPIC_API_KEY'] == 'original-key'
+            assert os.environ['CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY'] == '1'
+            assert os.environ['CLAUDE_CODE_MODEL_CAPABILITIES'] == 'fixture-capabilities'
         with open(\(String(reflecting: fixture.path)) + '/' + kind + '.launch', 'w') as launch:
             json.dump(sys.argv[1:], launch)
         if kind == 'codex' and '--model' in sys.argv:
@@ -212,24 +233,30 @@ struct AgentStopHarness {
                 result = {'sessionId': 'fixture-session'} if method == 'session/new' else {}
                 params = msg.get('params', {})
                 if method == 'initialize':
-                    result['_meta'] = {'modelState': {'availableModels': [
-                        {'modelId': 'magpie/test/picked', '_meta': {'reasoningEffort': 'low'}}
-                    ]}}
+                    result['_meta'] = {'modelState': {
+                        'currentModelId': 'test/default',
+                        'availableModels': [
+                            {'modelId': 'test/default', '_meta': {'reasoningEffort': 'low'}},
+                            {'modelId': 'test/picked', '_meta': {'reasoningEffort': 'low'}}
+                        ]
+                    }}
                 if method == 'session/resume':
-                    result = {'models': {'currentModelId': 'magpie/test/first'}}
+                    result = {'models': {'currentModelId': 'test/first'}}
                 if method in ('session/resume', 'session/set_config_option'):
                     result['configOptions'] = [
                         {'id': 'reasoning_effort', 'currentValue': 'medium', 'options': [{'value': 'low'}, {'value': 'high'}]},
                     ]
-                    if method == 'session/set_config_option':
-                        with open(\(String(reflecting: fixture.path)) + '/grok.settings', 'a') as settings:
-                            settings.write(json.dumps(params) + '\\n')
+                if method in ('session/set_config_option', 'session/set_model'):
+                    with open(\(String(reflecting: fixture.path)) + '/grok.settings', 'a') as settings:
+                        settings.write(json.dumps(params) + '\\n')
+                if method == 'session/set_config_option' and params['configId'] == 'model' and params['value'] == 'test/picked':
+                    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error': {'code': -32601, 'message': 'unsupported'}}), flush=True)
+                    continue
                 print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)
         while True:
             time.sleep(0.1)
         """
         for kind in AgentKind.allCases { try writeExecutable(kind.rawValue, script, in: fixture) }
-        try installMagpieFixtures(in: fixture)
         let ssh = SSHClient(fixture: fixture)
         let profile = HostProfile(name: "test", host: "unused", user: "test", remotePath: fixture.path)
         verifyCodexEventParsing()
@@ -283,9 +310,9 @@ struct AgentStopHarness {
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
         try await verifySlashCommandWorkspaces(ssh: ssh, profile: profile, fixture: fixture)
-        try await verifyGrokMagpieReload(ssh: ssh, profile: profile, fixture: fixture)
+        verifyModelSelection(profile: profile)
+        try await verifyNativeCatalogs(ssh: ssh, fixture: fixture)
         try await verifyChatModelLaunch(ssh: ssh, profile: profile, fixture: fixture)
-        try await verifyMagpieCommitMessage(ssh: ssh)
 
         try await verifyQuitStopsAgents(profile: profile, fixture: fixture)
         try await verifyStaleRunsBeforeResume(profile: profile, fixture: fixture)
@@ -299,7 +326,7 @@ struct AgentStopHarness {
             let powershellBridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
             try await verifyStop(bridge: powershellBridge, ssh: ssh, kind: .codex, fixture: fixture)
             try await verifyCodexModel(ssh: ssh, profile: profile, fixture: fixture)
-            try await verifyMagpieCommitMessage(ssh: ssh)
+            try await verifyNativeCatalogs(ssh: ssh, fixture: fixture)
             print("PASS: PowerShell 命令引用正确，跳过假 python 解释器")
         }
 
@@ -312,86 +339,45 @@ struct AgentStopHarness {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
     }
 
-    static func installMagpieFixtures(in fixture: URL) throws {
-        let claudeConfig = fixture.appendingPathComponent("claude-config")
-        try FileManager.default.createDirectory(at: claudeConfig, withIntermediateDirectories: false)
-        try Data(#"{"model":"sonnet"}"#.utf8).write(to: claudeConfig.appendingPathComponent("settings.json"))
-        try writeExecutable("magpie", """
-        #!/usr/bin/python3
-        import json, pathlib, sys
-        if sys.argv[1:4] == ['agent', 'config', 'claude']:
-            model = next(arg.removeprefix('--model=') for arg in sys.argv if arg.startswith('--model='))
-            print(json.dumps({'model': model, 'files': [
-                {'path': '.claude/settings.json', 'content': json.dumps({'model': model + '[1m]'})}
-            ]}))
-            raise SystemExit
-        agent, field = sys.argv[1:]
-        if agent == 'status':
-            print('{"running":true,"url":"http://127.0.0.1:47321"}')
-            raise SystemExit
-        names = {'claude': 'Claude Code', 'grok': 'Grok Build', 'codex': 'Codex'}
-        defaults = pathlib.Path(\(String(reflecting: fixture.path))) / (agent + '.magpie-' + field)
-        print(names[agent], field, defaults.read_text().strip() if defaults.exists() else 'default')
-        """, in: fixture)
-        let curl = """
-        #!/usr/bin/python3
-        import json, sys
-        args = sys.argv[1:]
-        if args[-1] == 'http://127.0.0.1:47321/v1/models':
-            agent = next(arg.removeprefix('Authorization: Bearer magpie-') for arg in args
-                         if arg.startswith('Authorization: Bearer magpie-'))
-            assert agent in ('claude', 'grok', 'codex')
-            model = {'id': 'test/' + agent, 'display_name': 'Fixture ' + agent}
-            if agent == 'grok':
-                model['supported_reasoning_levels'] = [{'effort': level} for level in ['none', 'low', 'ultra']]
-            else:
-                model['reasoning_levels'] = ['none', 'low', 'high', 'ultra', 'high']
-            print(json.dumps({'data': [model, {'id': 'test/' + agent}]}))
-            raise SystemExit
-        assert args[-1] == 'http://127.0.0.1:47321/v1/chat/completions', args[-1]
-        assert 'Authorization: Bearer magpie-kingagent' in args
-        assert args[args.index('--data-binary') + 1] == '@-'
-        body = json.load(sys.stdin)
-        assert "测试 '引号' 和 $(echo no)\\n第二行" in body['messages'][1]['content'], body
-        assert body['stream'] is False and 'tools' not in body
-        print(json.dumps({'choices': [{'message': {'content': 'fix: '+body['model']}}]}))
-        """
-        try writeExecutable("curl", curl, in: fixture)
-        try writeExecutable("curl.exe", curl, in: fixture)
-        for (agent, model) in [("claude", "test/claude[1m]"), ("grok", "magpie/test/first"), ("codex", "group/commit")] {
-            try model.write(to: fixture.appendingPathComponent(agent + ".magpie-model"), atomically: true, encoding: .utf8)
-        }
+    @MainActor
+    static func verifyModelSelection(profile: HostProfile) {
+        let store = isolatedStore()
+        var conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "模型", agentKind: .claude)
+        conversation.magpieModelID = "old/custom-id"
+        conversation.thinkingEffort = .high
+        store.conversations = [conversation]
+        let controller = SessionController()
+        controller.selectConversation(id: conversation.id, store: store)
+        precondition(controller.chatModelNeedsSelection)
+        controller.selectChatModel("custom/claude[1m]", for: conversation.id)
+        precondition(!controller.chatModelNeedsSelection && controller.chatModelID == "custom/claude[1m]")
+        precondition(controller.chatThinkingEffort == nil)
+        controller.selectChatModel(nil, for: conversation.id)
+        precondition(controller.chatModelID == nil && store.conversation(id: conversation.id)?.modelID == "default")
+        print("PASS: 旧模型可重新选择，自定义 ID 和默认项按对话保存")
     }
 
-    static func verifyMagpieCommitMessage(ssh: SSHClient) async throws {
-        let generator = CommitMessageGenerator(ssh: ssh)
-        let expected: [(AgentKind, String)] = [(.claude, "test/claude"), (.grok, "test/second"), (.codex, "group/commit")]
-        for (agent, model) in expected {
-            let title = try await generator.generate(digest: "测试 '引号' 和 $(echo no)\n第二行", agent: agent)
-            precondition(title == "fix: " + model)
-        }
-        print("PASS: 三种 Agent 的提交信息使用 Magpie 当前模型和网关")
-    }
-
-    static func verifyGrokMagpieReload(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
-        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .grok)
-        try await bridge.start(workdir: fixture.path) { _ in }
-        let started = await bridge.activeSessionId
-        precondition(started == "fixture-session")
-        try "magpie/test/second".write(to: fixture.appendingPathComponent("grok.magpie-model"), atomically: true, encoding: .utf8)
-        try "high".write(to: fixture.appendingPathComponent("grok.magpie-effort"), atomically: true, encoding: .utf8)
-        try await bridge.start(workdir: fixture.path, reloadMagpie: true) { _ in }
-        let resumed = await bridge.activeSessionId
-        precondition(resumed == started)
-        let settings = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
-        let updates = try settings.split(whereSeparator: \.isNewline).map {
-            try JSONDecoder().decode([String: String].self, from: Data($0.utf8))
-        }
-        precondition(updates.contains { $0["configId"] == "model" && $0["value"] == "magpie/test/second" })
-        precondition(updates.contains { $0["configId"] == "reasoning_effort" && $0["value"] == "high" })
-        let stopped = await bridge.stop()
-        precondition(stopped)
-        print("PASS: Grok 按 Magpie 新模型和推理强度恢复原会话")
+    static func verifyNativeCatalogs(ssh: SSHClient, fixture: URL) async throws {
+        let catalog = AgentModelCatalog(ssh: ssh, workdir: fixture.path)
+        let aliases = Array(AgentKind.claudeModelAliases.dropFirst())
+        let folder = fixture.appendingPathComponent("claude config/cache")
+        let cache = folder.appendingPathComponent("gateway-models.json")
+        try? FileManager.default.removeItem(at: cache)
+        let uncached = try await catalog.models(for: .claude)
+        precondition(uncached.map(\.id) == aliases)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let contents = #"{"fetchedAt":123,"models":[{"id":"fable"},{"id":"gateway/claude-test","display_name":"Gateway Claude"}]}"#
+        try contents.write(to: cache, atomically: true, encoding: .utf8)
+        let claude = try await catalog.models(for: .claude)
+        precondition(claude.map(\.id) == aliases + ["gateway/claude-test"])
+        precondition(claude.last?.title == "Gateway Claude")
+        let grok = try await catalog.models(for: .grok)
+        precondition(grok.map(\.id) == ["test/default", "test/picked", "configured/prefix@grok"])
+        let claudeEfforts = await catalog.thinkingEfforts(for: .claude, modelID: nil)
+        let grokEfforts = await catalog.thinkingEfforts(for: .grok, modelID: "test/picked")
+        precondition(claudeEfforts == [.low, .medium, .high, .xhigh, .max])
+        precondition(grokEfforts == [.none, .minimal, .low, .medium, .high, .xhigh, .max])
+        print("PASS: Claude 别名及缓存、Grok 文本模型列表和原生思考档位")
     }
 
     static func launchArguments(_ agent: AgentKind, in fixture: URL) throws -> [String] {
@@ -399,19 +385,21 @@ struct AgentStopHarness {
     }
 
     static func verifyCodexModel(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
-        let models = try await Magpie(ssh: ssh).models(for: .codex)
-        precondition(models.map(\.id) == ["test/codex"] && models.first?.title == "Fixture codex")
-        precondition(models.first?.efforts(for: .codex) == [.none, .low, .high, .ultra])
+        let catalog = AgentModelCatalog(ssh: ssh, workdir: fixture.path)
+        let models = try await catalog.models(for: .codex)
+        precondition(models.map(\.id) == ["test/codex"] && models.first?.title == "Fixture Codex")
+        let efforts = await catalog.thinkingEfforts(for: .codex, modelID: "test/codex")
+        precondition(efforts == [.none, .low, .high, .ultra])
         let codex = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
         let events = EventRecorder()
         try await codex.runOnce(prompt: "fixture", modelID: "test/codex", effort: .high) { await events.record($0) }
         let successErrors = await events.errors
         precondition(successErrors.isEmpty)
         let args = try launchArguments(.codex, in: fixture)
-        precondition(args.contains("test/codex") && args.contains(#"model_provider="magpie""#))
+        precondition(args.contains("--model") && args.contains("test/codex"))
         precondition(args.contains("--json"), "Codex 必须用 --json，否则工具调用只留在 stderr")
-        precondition(args.contains(#"model_reasoning_effort="high""#))
-        precondition(args.contains { $0.contains("http://127.0.0.1:47321/v1") })
+        precondition(args.contains("model_reasoning_effort=\"high\""))
+        precondition(!args.contains { $0.contains("model_provider") || $0.contains("bearer_token") })
         try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }
         let failureErrors = await events.errors
         precondition(failureErrors == ["选定模型不可用"])
@@ -419,38 +407,48 @@ struct AgentStopHarness {
 
     static func verifyChatModelLaunch(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
         try await verifyCodexModel(ssh: ssh, profile: profile, fixture: fixture)
-        let magpie = Magpie(ssh: ssh)
-        let claudeEfforts = try await magpie.thinkingEfforts(for: .claude, modelID: nil)
-        let grokEfforts = try await magpie.thinkingEfforts(for: .grok, modelID: "test/grok")
-        precondition(claudeEfforts == [.low, .high] && grokEfforts == [.none, .low])
         let claude = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
         try await claude.start(modelID: "test/first") { _ in }
         let sessionID = await claude.activeSessionId
-        try await claude.start(modelID: "test/next", effort: .low) { _ in }
+        let customID = "test/next'[1m]"
+        try await claude.start(modelID: customID, effort: .low) { _ in }
         let resumedID = await claude.activeSessionId
         precondition(sessionID != nil && sessionID == resumedID)
         let switched = try launchArguments(.claude, in: fixture)
-        precondition(switched.contains("test/next[1m]") && switched.contains("--resume"))
+        precondition(switched.contains(customID) && switched.contains("--resume"))
         precondition(switched.contains("--effort") && switched.contains("low"))
-        try await claude.start(modelID: "test/next", effort: .high) { _ in }
+        try await claude.start(modelID: customID, effort: .high) { _ in }
         let effortOnly = try launchArguments(.claude, in: fixture)
         precondition(effortOnly.contains("high") && effortOnly.contains("--resume"))
-        try await claude.start { _ in }
+        try await claude.start(modelID: "default") { _ in }
         let reset = try launchArguments(.claude, in: fixture)
-        precondition(reset.contains("sonnet") && reset.contains("--resume"))
+        precondition(reset.contains("default") && reset.contains("--resume") && !reset.contains("--effort"))
         await claude.stop()
 
         let grok = AgentBridge(ssh: ssh, profile: profile, agentKind: .grok)
         try await grok.start(workdir: fixture.path, modelID: "test/first") { _ in }
         try await grok.start(workdir: fixture.path, modelID: "test/picked", effort: .high) { _ in }
         let args = try launchArguments(.grok, in: fixture)
-        precondition(args.contains("magpie/test/picked") && args.contains("--reasoning-effort") && args.contains("high"))
+        precondition(args.contains("test/picked") && args.contains("--effort") && args.contains("high"))
+        precondition(args.contains("stdio") && !args.contains("--reasoning-effort"))
         try await grok.start(workdir: fixture.path, modelID: "test/picked") { _ in }
         let updates = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
-        let lastUpdate = try JSONDecoder().decode([String: String].self, from: Data(updates.split(whereSeparator: \.isNewline).last!.utf8))
-        precondition(lastUpdate["configId"] == "reasoning_effort" && lastUpdate["value"] == "low")
+        let applied = try updates.split(whereSeparator: \.isNewline).map {
+            try JSONDecoder().decode([String: String].self, from: Data($0.utf8))
+        }
+        precondition(applied.contains { $0["modelId"] == "test/picked" })
+        precondition(applied.contains { $0["configId"] == "reasoning_effort" && $0["value"] == "high" })
+        try await grok.start(workdir: fixture.path) { _ in }
+        let grokDefault = try launchArguments(.grok, in: fixture)
+        precondition(!grokDefault.contains("--model") && !grokDefault.contains("--effort"))
+        let restored = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
+        let last = try restored.split(whereSeparator: \.isNewline).suffix(2).map {
+            try JSONDecoder().decode([String: String].self, from: Data($0.utf8))
+        }
+        precondition(last.first?["value"] == "test/default")
+        precondition(last.last?["configId"] == "reasoning_effort" && last.last?["value"] == "low")
         await grok.stop()
-        print("PASS: 三种 Agent 应用聊天模型和思考强度，Grok 能恢复默认强度")
+        print("PASS: 三种 Agent 使用原生启动参数，保留 Claude 环境并同步 Grok ACP 选择")
     }
 
     /// `codex exec --json` 的线程事件。工具调用必须变成工具卡，协议行不能刷进聊天。
@@ -845,13 +843,12 @@ struct AgentStopHarness {
         let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
         try await bridge.start(resumeSessionID: sessionID) { _ in }
         let launch = try JSONDecoder().decode([String].self, from: Data(contentsOf: fixture.appendingPathComponent("claude.launch")))
-        let modelFlag = launch.indices.dropLast().first { launch[$0] == "--model" }
-        precondition(modelFlag.map { launch[$0 + 1] } == "sonnet", "恢复 Claude 时应使用 Magpie 写入的模型别名")
+        precondition(launch.contains("--resume") && !launch.contains("--model") && !launch.contains("--effort"))
         controller.bridge = bridge
         await controller.startPersistentClaude()
-        try "high".write(to: fixture.appendingPathComponent("claude.magpie-effort"), atomically: true, encoding: .utf8)
+        controller.selectThinkingEffort(.high, for: conversation.id)
         await ssh.setFailNextStop()
-        await controller.sendPrompt("Magpie 推理强度已更改")
+        await controller.sendPrompt("对话思考强度已更改")
         let preserved = store.conversation(id: conversation.id)?.claudeSessionID == sessionID
         let canRetry = controller.isAgentBusy
         await controller.stopAgent()

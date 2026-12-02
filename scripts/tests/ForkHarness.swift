@@ -293,7 +293,7 @@ struct ForkHarness {
     static func sample(kind: AgentKind, title: String, session: String?) -> ConversationItem {
         var item = ConversationItem(hostID: UUID(), projectID: UUID(), title: title, agentKind: kind)
         item.claudeSessionID = session
-        item.magpieModelID = "model-a"
+        item.modelID = "model-a"
         item.messages = [StoredChatMessage(from: user("已有", id: "stored"))]
         return item
     }

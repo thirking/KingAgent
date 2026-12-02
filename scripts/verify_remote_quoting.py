@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import os
+from pathlib import Path
 import subprocess
 
 SOCK = "/tmp/ka-path-test.sock"
 IDENTITY = os.path.expanduser("~/.ssh/id_rsa")
+CHECKOUT = Path(__file__).resolve().parents[1]
+WORKDIR = "~/" + CHECKOUT.relative_to(Path.home()).as_posix() if CHECKOUT.is_relative_to(Path.home()) else str(CHECKOUT)
 
 
 def quote(v: str) -> str:
@@ -32,7 +35,7 @@ def main() -> None:
     )
     script = (
         PATH_PREFIX
-        + cd_prefix("~/Source/KingAgent")
+        + cd_prefix(WORKDIR)
         + 'echo PATH=$PATH; command -v grok; command -v claude; command -v codex'
     )
     arg = "bash -lc " + quote(script)
@@ -51,7 +54,7 @@ def main() -> None:
     prompt = "你好"
     grok_script = (
         PATH_PREFIX
-        + cd_prefix("~/Source/KingAgent")
+        + cd_prefix(WORKDIR)
         + "grok --single "
         + quote(prompt)
         + " --output-format streaming-json"

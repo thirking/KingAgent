@@ -89,6 +89,9 @@ enum TranscriptArchive {
         let hosts = try readHosts(root: root)
         let tree = try readTree(root: root)
         var conversations = tree.conversations
+        for index in conversations.indices {
+            conversations[index].migrateModelSelection()
+        }
         let embedded = conversations.contains(where: hasBody)
         if embedded {
             // 旧 tree.json 里还嵌着正文。迁移完成前以它为准，避免半成品正文文件盖掉原文。

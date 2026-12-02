@@ -173,8 +173,6 @@ final class SessionController: ObservableObject {
     var pendingAsk: PendingAsk? { pendingAsks.first }
     /// 提交 / 推送进行中，面板据此禁用按钮。瞬态，不进 workspace——操作是几秒钟的事。
     @Published var gitActionInFlight = false
-    /// 进行中的长耗时说明（例如正在让 Agent 写提交信息）。瞬态，同上。
-    @Published var gitActionStatus: String?
     /// 上一次界面事件触发的 git 刷新时刻，见 `refreshGitThrottled()`。
     private var lastGitRefreshAt: ContinuousClock.Instant?
     /// 正在读远端 git 状态。挡住同时到达的重复请求，避免同一帧里问两趟。
@@ -249,7 +247,11 @@ final class SessionController: ObservableObject {
     private var agentKind: AgentKind = .claude
     var chatAgentKind: AgentKind { agentKind }
     var chatModelID: String? {
-        selectedConversationID.flatMap { store?.conversation(id: $0)?.magpieModelID }
+        let id = selectedConversationID.flatMap { store?.conversation(id: $0)?.modelID }
+        return agentKind == .claude && id == "default" ? nil : id
+    }
+    var chatModelNeedsSelection: Bool {
+        selectedConversationID.flatMap { store?.conversation(id: $0)?.magpieModelID } != nil
     }
     var chatThinkingEffort: ThinkingEffort? {
         selectedConversationID.flatMap { store?.conversation(id: $0)?.thinkingEffort }
@@ -258,9 +260,15 @@ final class SessionController: ObservableObject {
     func selectChatModel(_ modelID: String?, for conversationID: UUID) {
         guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
               let store, var conversation = store.conversation(id: conversationID),
-              conversation.magpieModelID != modelID else { return }
+              modelID.map(AgentKind.isValidModelID) != false else { return }
+        // Claude otherwise keeps the model saved in a resumed session.
+        let explicitReset = modelID == nil && conversation.agentKind == .claude
+            && (conversation.modelID != nil || conversation.magpieModelID != nil)
+        let storedID = explicitReset ? "default" : modelID
+        guard conversation.modelID != storedID || conversation.magpieModelID != nil else { return }
         objectWillChange.send()
-        conversation.magpieModelID = modelID
+        conversation.modelID = storedID
+        conversation.magpieModelID = nil
         conversation.thinkingEffort = nil
         store.updateConversation(conversation)
     }
@@ -1502,8 +1510,12 @@ final class SessionController: ObservableObject {
             switch command.lowercased() {
             case "/model": appendSystem("请从输入框旁选择模型")
             case "/effort": appendSystem("请从输入框旁选择思考强度")
-            default: appendSystem("请在 Magpie 中调整推理设置")
+            default: appendSystem("请在 Agent CLI 中调整此设置")
             }
+            return
+        }
+        guard !chatModelNeedsSelection else {
+            appendSystem("旧模型 ID 无法自动迁移，请重新选择模型", isError: true)
             return
         }
         guard let bridge, let ssh else {
@@ -1606,7 +1618,7 @@ final class SessionController: ObservableObject {
         let kind = agentKind
         let workdir = remotePath
         let conversation = store?.conversation(id: conversationID)
-        let modelID = conversation?.magpieModelID
+        let modelID = conversation?.modelID
         let effort = conversation?.thinkingEffort
         let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
         let nativeFork = conversation.flatMap { ConversationFork.nativeRequest(for: $0) }
@@ -1624,13 +1636,12 @@ final class SessionController: ObservableObject {
                 if forkWasPending { completeFork(conversationID: conversationID, sessionID: nil) }
             } else {
                 try Task.checkCancellation()
-                var fork = nativeFork
+                let fork = nativeFork
                 do {
                     try await bridge.start(
                         workdir: workdir,
                         resumeSessionID: fork == nil ? resumeID : nil,
-                        modelID: modelID, effort: effort,
-                        reloadMagpie: true, fork: fork, onEvent: onEvent
+                        modelID: modelID, effort: effort, fork: fork, onEvent: onEvent
                     )
                 } catch AgentBridge.StartError.missingSession where fork == nil {
                     try Task.checkCancellation()
@@ -1775,18 +1786,19 @@ final class SessionController: ObservableObject {
 
     func startPersistentClaude() async {
         guard agentKind == .claude, let bridge else { return }
+        let convID = selectedConversationID
+        let conversation = convID.flatMap { store?.conversation(id: $0) }
         // Scheme A: do not start a blank Claude process for a fork that has not bound yet.
         // The first send launches with `--fork-session`. Starting here would make that send
         // see a live process and skip the fork.
-        if let id = selectedConversationID, store?.conversation(id: id)?.forkPending == true {
+        if conversation?.magpieModelID != nil || conversation?.forkPending == true {
             bridgeIsStarted = false
             return
         }
-        let convID = selectedConversationID
         let workdir = remotePath
-        let resumeID = convID.flatMap { store?.conversation(id: $0)?.claudeSessionID }
-        let modelID = chatModelID
-        let effort = chatThinkingEffort
+        let resumeID = conversation?.claudeSessionID
+        let modelID = conversation?.modelID
+        let effort = conversation?.thinkingEffort
         // 对话回退用：一次性消费，只作用在这次拉起上。「回到某处」之后正常重启就回到
         // 普通 resume，否则每次重连都会把之后累积的对话再截掉一遍。
         let anchor = pendingResumeAnchor
@@ -2943,30 +2955,10 @@ final class SessionController: ObservableObject {
         return lines.prefix(3).joined(separator: " ")
     }
 
-    /// 提交（可选一并推送）远端项目目录。提交信息留空时自动生成一条。
+    /// 提交（可选一并推送）远端项目目录。
     func commitProject(message: String, includeUnstaged: Bool, alsoPush: Bool) async {
-        let kind = agentKind
-        guard let target = await beginGitAction() else { return }
-        var commitMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if commitMessage.isEmpty {
-            gitActionStatus = "正在总结改动…"
-            do {
-                let git = RemoteGit(ssh: target.ssh)
-                guard let digest = await git.changesDigest(at: target.path, includeUnstaged: includeUnstaged) else {
-                    throw SSHError.processFailed("没有读到可总结的改动")
-                }
-                commitMessage = try await CommitMessageGenerator(ssh: target.ssh).generate(digest: digest, agent: kind)
-            } catch {
-                gitActionStatus = nil
-                // 生成失败就不提交：宁可让用户回到「手动填写」，也不要再拿一条空信息占位。
-                let reason = Self.compactError(error.localizedDescription)
-                appendSystem("生成提交信息失败，请手动填写后重试（\(reason)）", isError: true)
-                await endGitAction()
-                return
-            }
-            gitActionStatus = nil
-        }
+        let commitMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commitMessage.isEmpty, let target = await beginGitAction() else { return }
 
         do {
             let git = RemoteGit(ssh: target.ssh)

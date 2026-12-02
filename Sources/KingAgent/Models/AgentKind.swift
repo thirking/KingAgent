@@ -41,4 +41,11 @@ enum AgentKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .codex: return "codex"
         }
     }
+
+    static let claudeModelAliases = ["default", "opus", "sonnet", "haiku", "fable", "opus[1m]", "sonnet[1m]"]
+
+    static func isValidModelID(_ id: String) -> Bool {
+        !id.isEmpty && !id.hasPrefix("-")
+            && id.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+    }
 }
