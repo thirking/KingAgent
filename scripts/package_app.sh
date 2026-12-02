@@ -33,7 +33,8 @@
 #   UPDATE_FEED_URL            public https URL baked into Info.plist as
 #                              KAUpdateFeedURL
 #   UPDATE_DOWNLOAD_BASE_URL   public https directory; the appcast links
-#                              <base>/KingAgent-<version>-macos.dmg
+#                              <base>/KingAgent-<version>-macos.dmg.
+#                              GitHub Release bases must end in the release tag.
 #   UPDATE_DMG_URL             full https URL of this DMG; overrides the base
 #   PUBLIC_RELEASE_REPO        owner/name of a public repo. When the URLs
 #                              above are empty, the feed and the DMG link
@@ -71,7 +72,7 @@ STAGE_DIR=""
 ICON_SCRATCH=""
 
 usage() {
-  sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 is_set() {
@@ -193,8 +194,8 @@ valid_https_url() {
   [[ "$1" =~ ^https://[^[:space:]]+$ ]]
 }
 
-# Public feed and DMG link used by the in-app updater. Invalid values are
-# ignored so a typo cannot fail the release; the app then shows "not configured".
+# Resolve the public update URLs. A GitHub Release download without the
+# current tag is a hard error because it would produce a broken appcast.
 resolve_update_urls() {
   FEED_URL=""
   DOWNLOAD_URL=""
@@ -227,6 +228,12 @@ resolve_update_urls() {
   fi
   if [[ -z "$DOWNLOAD_URL" && -n "$repo" ]]; then
     DOWNLOAD_URL="https://github.com/${repo}/releases/download/${TAG}/KingAgent-${VERSION}-macos.dmg"
+  fi
+  local download_path="${DOWNLOAD_URL%%[?#]*}"
+  local github_download='^https://([Ww][Ww][Ww]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm](:[0-9]+)?/[^/]+/[^/]+/releases/download'
+  if [[ "$download_path" =~ $github_download(/|$) && ! "$download_path" =~ $github_download/"$TAG"/[^/]+$ ]]; then
+    echo "error: GitHub Release downloadURL must use /releases/download/${TAG}/ before the filename. Check UPDATE_DMG_URL or UPDATE_DOWNLOAD_BASE_URL." >&2
+    exit 1
   fi
 
   candidate="$(trim_var "${UPDATE_FEED_URL:-}")"
