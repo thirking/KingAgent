@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Combine
 
 enum ConnectionStatus: Equatable {
@@ -150,8 +151,22 @@ final class SessionController: ObservableObject {
     private var gitRefreshInFlight = false
     /// 界面事件触发刷新的最小间隔。切对话、面板开合都很快，比这更密的读取只会白跑 SSH。
     private static let gitRefreshMinInterval: Duration = .seconds(10)
-    /// app 回到前台的观察者，见 `startObservingAppActivation()`。
+    /// app 回到前台、系统唤醒、传输失败，见 `startObservingAppActivation()`。
     private var appActivationObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var transportObserver: NSObjectProtocol?
+    /// 把休眠唤醒和紧随其后的激活合成一次探测。
+    private var connectionRecoveryRunning = false
+    private var connectionRecoveryQueued = false
+    /// 同一台主机上重叠的探测 / 重连共用一个任务，避免把活着的会话拆掉两次。
+    private var hostRecovery: [UUID: Task<Bool, Never>] = [:]
+    /// 正在替换 ControlMaster。这期间命令失败是重连自己造成的，不能再触发一轮。
+    private var reconnectingHostIDs: Set<UUID> = []
+    /// 未选中的主机也会失败。只看当前对话的 `status` 时，侧边栏会把它们画成灰色。
+    private var hostFailure: [UUID: String] = [:]
+    @Published private(set) var failedHostIDs: Set<UUID> = []
+    /// `Set.insert` 不会触发 `@Published`。连接状态变化时递增，侧边栏才会重画。
+    @Published private var hostLinkRevision = 0
 
     var openSubagent: SubagentRun? {
         guard let openSubagentID else { return nil }
@@ -282,14 +297,17 @@ final class SessionController: ObservableObject {
         self.store = store
     }
 
-    /// 应用重新回到前台时重读一次远端 git 状态。用户在别的终端提交、切分支、跑脚本
-    /// 改完工作区，再切回来时面板必须跟上——这期间发生的事这个应用完全看不到。
+    /// 回到前台、系统从睡眠唤醒时先确认 SSH 还活着，再重读远端 git。
+    ///
+    /// `ServerAliveInterval` 在睡眠期间不走，ControlMaster 进程和 `isConnected` 都会留下来，
+    /// 界面就一直绿着。探测在确认链路还通时什么都不拆——正在跑的 Agent 会话继续用原来的通道。
     ///
     /// 用 app 级激活而不是窗口 key 通知：这里只有一个窗口（`CommandGroup` 去掉了新建窗口），
-    /// 窗口切换与 app 激活是同一件事，挂两个钩子只会重复触发。
+    /// 窗口切换与 app 激活是同一件事，挂两个钩子只会重复触发。唤醒通知走
+    /// `NSWorkspace` 自己的通知中心，挂在默认中心上收不到。
     ///
-    /// 走 `refreshGitThrottled()` 与切回对话共用一个节流窗口：切出去再切回来时，
-    /// 焦点通知和对话切换通知撞在一起也只问远端一次。
+    /// 唤醒和激活常常接连到来，合成一次探测。git 刷新仍走 `refreshGitThrottled()`，
+    /// 并且只在这条链路确认还连着之后才跑，避免对一条已经死掉的连接再打一枪。
     func startObservingAppActivation() {
         guard appActivationObserver == nil else { return }
         appActivationObserver = NotificationCenter.default.addObserver(
@@ -298,9 +316,204 @@ final class SessionController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refreshGitThrottled()
+                self?.scheduleConnectionRecovery()
             }
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleConnectionRecovery()
+            }
+        }
+        transportObserver = NotificationCenter.default.addObserver(
+            forName: SSHLinkNotification.name,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let hostID = (note.userInfo?[SSHLinkNotification.hostID] as? String).flatMap(UUID.init(uuidString:))
+            let reason = note.userInfo?[SSHLinkNotification.reason] as? String ?? "连接已断开"
+            Task { @MainActor [weak self] in
+                guard let self, let hostID else { return }
+                await self.handleTransportFailure(hostID: hostID, reason: reason)
+            }
+        }
+    }
+
+    private func scheduleConnectionRecovery() {
+        if connectionRecoveryRunning {
+            connectionRecoveryQueued = true
+            return
+        }
+        connectionRecoveryRunning = true
+        Task { @MainActor in
+            // 合盖唤醒后系统会立刻再发一次激活，两次叠在一起只探一次。
+            try? await Task.sleep(for: .milliseconds(300))
+            repeat {
+                self.connectionRecoveryQueued = false
+                await self.recoverCachedHosts()
+            } while self.connectionRecoveryQueued
+            self.connectionRecoveryRunning = false
+            if let hid = self.selectedHostID, self.connectedHostIDs.contains(hid) {
+                await self.refreshGitThrottled()
+            }
+        }
+    }
+
+    private func recoverCachedHosts() async {
+        // 快照再等：探测会挂起，循环里不能拿着字典本身往下走。
+        let ids = Array(hostSSH.keys)
+        for id in ids where connectedHostIDs.contains(id) || failedHostIDs.contains(id) {
+            _ = await recoverHost(id, userInitiated: false)
+        }
+    }
+
+    /// 命令在传输层失败。重连进行中的失败是替换 master 的副作用，不能再开一轮。
+    private func handleTransportFailure(hostID: UUID, reason: String) async {
+        guard hostSSH[hostID] != nil, !reconnectingHostIDs.contains(hostID) else { return }
+        markHostLinkFailed(hostID, reason: reason)
+        _ = await recoverHost(hostID, userInitiated: false)
+    }
+
+    /// 侧边栏「重新连接」和顶栏按钮。主机还没有客户端时先建一个，再走和自动重连相同的探测。
+    func reconnect(hostID: UUID) async {
+        guard let host = store?.host(id: hostID) else { return }
+        if hostSSH[hostID] == nil {
+            hostSSH[hostID] = SSHClient(profile: host)
+        }
+        _ = await recoverHost(hostID, userInitiated: true, forceProbe: true)
+    }
+
+    /// 探测这台主机的 ControlMaster。还通就原样返回，不碰 Agent 进程；不通才拆掉 master 并重连。
+    /// 发送前传 `forceProbe`，不吃唤醒后那几秒的缓存。
+    private func recoverHost(_ hostID: UUID, userInitiated: Bool, forceProbe: Bool = false) async -> Bool {
+        if let existing = hostRecovery[hostID] {
+            return await existing.value
+        }
+        let task = Task { @MainActor in
+            await self.performRecoverHost(hostID, userInitiated: userInitiated, forceProbe: forceProbe)
+        }
+        hostRecovery[hostID] = task
+        let ok = await task.value
+        // 只有创建者会走到这里；后来的调用方在上面直接等同一个 task。
+        hostRecovery[hostID] = nil
+        return ok
+    }
+
+    private func performRecoverHost(_ hostID: UUID, userInitiated: Bool, forceProbe: Bool) async -> Bool {
+        guard let client = hostSSH[hostID] else { return false }
+        if !userInitiated, !forceProbe, await client.wasRecentlyAlive() {
+            return true
+        }
+        let alive = await client.confirmAlive()
+        guard hostSSH[hostID] != nil else { return false }
+        if alive {
+            if !connectedHostIDs.contains(hostID) || failedHostIDs.contains(hostID) {
+                markHostConnected(hostID, client: client)
+                restoreHostWorkspacesConnected(hostID)
+            }
+            return true
+        }
+        let reason = await client.disconnectReason ?? "连接已断开"
+        connectedHostIDs = connectedHostIDs.subtracting([hostID])
+        failedHostIDs = failedHostIDs.subtracting([hostID])
+        connectingHostIDs.insert(hostID)
+        hostFailure[hostID] = reason
+        if selectedHostID == hostID {
+            status = .connecting
+        }
+        touchHostLink()
+        reconnectingHostIDs.insert(hostID)
+        defer { reconnectingHostIDs.remove(hostID) }
+        do {
+            try await client.reestablish()
+            guard hostSSH[hostID] != nil else {
+                connectingHostIDs.remove(hostID)
+                touchHostLink()
+                return false
+            }
+            markHostConnected(hostID, client: client)
+            if selectedHostID == hostID {
+                ssh = client
+            }
+            restoreHostWorkspacesConnected(hostID)
+            // 只有探测失败后才会走到这里。活着的会话在上面的 `alive` 分支已经返回了。
+            await discardBridgesAfterReconnect(hostID)
+            return true
+        } catch {
+            let message = error.localizedDescription
+            markHostLinkFailed(hostID, reason: message)
+            if selectedHostID == hostID, userInitiated {
+                appendSystem("重新连接失败: \(message)", isError: true)
+            }
+            return false
+        }
+    }
+
+    private func restoreHostWorkspacesConnected(_ hostID: UUID) {
+        for (cid, var snap) in workspaces where snap.hostID == hostID {
+            snap.status = .connected
+            workspaces[cid] = snap
+        }
+        if selectedHostID == hostID {
+            status = .connected
+            saveWorkspaceIfNeeded()
+        }
+    }
+
+    /// 旧 master 已经退出。把还挂在它上面的本地 ssh 清掉，忙着的那一轮收个尾，
+    /// 否则界面会停在「运行中」，下一次发送又写进一条已经死掉的管道。
+    private func discardBridgesAfterReconnect(_ hostID: UUID) async {
+        if selectedHostID == hostID {
+            await bridge?.resetAfterConnectionLoss()
+            bridgeIsStarted = false
+            if let id = activeConversationID {
+                noteLinkDroppedDuringTurn(conversationID: id)
+            }
+        }
+        let background = workspaces.compactMap { cid, snap -> UUID? in
+            guard snap.hostID == hostID, cid != activeConversationID else { return nil }
+            return cid
+        }
+        for cid in background {
+            await workspaces[cid]?.bridge?.resetAfterConnectionLoss()
+            if var snap = workspaces[cid] {
+                snap.bridgeIsStarted = false
+                workspaces[cid] = snap
+            }
+            noteLinkDroppedDuringTurn(conversationID: cid)
+        }
+    }
+
+    private func noteLinkDroppedDuringTurn(conversationID: UUID) {
+        let text = "SSH 连接已断开，这一轮已中断"
+        if conversationID == activeConversationID {
+            guard isAgentBusy || isAgentStopping else { return }
+            isAgentStopping = false
+            isAgentBusy = false
+            pendingAsks = []
+            flushStreamBuffer()
+            Self.finishTurn(messages: &chatMessages)
+            turnStartedAt = nil
+            appendSystem(text, isError: true)
+            saveWorkspaceIfNeeded()
+        } else if var snap = workspaces[conversationID], snap.isAgentBusy || snap.isAgentStopping {
+            snap.isAgentStopping = false
+            snap.isAgentBusy = false
+            snap.pendingAsks = []
+            Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
+            Self.finishTurn(messages: &snap.chatMessages)
+            snap.turnStartedAt = nil
+            snap.chatMessages.append(Self.makeSystemMessage(text, isError: true))
+            workspaces[conversationID] = snap
+            setBusy(false, conversationID: conversationID)
+        }
+    }
+
+    private func touchHostLink() {
+        hostLinkRevision += 1
     }
 
     /// `isAgentBusy` describes whichever conversation is active *now*, so every write to it is
@@ -594,6 +807,14 @@ final class SessionController: ObservableObject {
                 break
             }
         }
+        // 快照里可能还写着「已连接」——那是休眠前存下来的。主机已经失败时以主机状态为准，
+        // 否则切回这段对话会把红灯盖回绿色。
+        if let hid = selectedHostID,
+           !connectedHostIDs.contains(hid),
+           !connectingHostIDs.contains(hid),
+           let reason = hostFailure[hid] {
+            status = .failed(reason)
+        }
         chatMessages = s.chatMessages
         composerText = s.composerText
         composerImages = s.composerImages
@@ -687,29 +908,68 @@ final class SessionController: ObservableObject {
     // MARK: - Connect (shared SSH per host)
 
     /// Sidebar/host indicator: real per-host SSH state, not just the active workspace.
+    /// A failure is remembered on the host, so a row that is not selected still turns red.
     func connectionStatus(hostID: UUID) -> ConnectionStatus {
-        // Prefer live SSH over "connecting" so post-connect work doesn't keep the dot yellow.
-        if connectedHostIDs.contains(hostID) {
-            return .connected
+        _ = hostLinkRevision
+        let failure = failedHostIDs.contains(hostID) ? (hostFailure[hostID] ?? "连接已断开") : nil
+        let phase = HostLinkStatus.resolve(
+            isSelected: hostID == selectedHostID,
+            isConnected: connectedHostIDs.contains(hostID),
+            isConnecting: connectingHostIDs.contains(hostID),
+            failure: failure,
+            selected: hostLinkPhase(status)
+        )
+        return connectionStatus(phase)
+    }
+
+    private func hostLinkPhase(_ status: ConnectionStatus) -> HostLinkPhase {
+        switch status {
+        case .idle: return .idle
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .failed(let message): return .failed(message)
         }
-        if connectingHostIDs.contains(hostID) {
-            return .connecting
+    }
+
+    private func connectionStatus(_ phase: HostLinkPhase) -> ConnectionStatus {
+        switch phase {
+        case .idle: return .idle
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .failed(let message): return .failed(message)
         }
-        if hostID == selectedHostID {
-            return status
-        }
-        return .idle
     }
 
     private func markHostConnected(_ hostID: UUID, client: SSHClient) {
         hostSSH[hostID] = client
         connectingHostIDs.remove(hostID)
-        connectedHostIDs.insert(hostID)
+        hostFailure.removeValue(forKey: hostID)
+        failedHostIDs = failedHostIDs.subtracting([hostID])
+        connectedHostIDs = connectedHostIDs.union([hostID])
+        touchHostLink()
     }
 
     private func markHostNotConnected(_ hostID: UUID) {
         connectingHostIDs.remove(hostID)
-        connectedHostIDs.remove(hostID)
+        connectedHostIDs = connectedHostIDs.subtracting([hostID])
+        touchHostLink()
+    }
+
+    private func markHostLinkFailed(_ hostID: UUID, reason: String) {
+        let brief = SSHTransportFailure.summary(reason)
+        hostFailure[hostID] = brief
+        failedHostIDs = failedHostIDs.union([hostID])
+        connectingHostIDs.remove(hostID)
+        connectedHostIDs = connectedHostIDs.subtracting([hostID])
+        for (cid, var snap) in workspaces where snap.hostID == hostID {
+            snap.status = .failed(brief)
+            workspaces[cid] = snap
+        }
+        if selectedHostID == hostID {
+            status = .failed(brief)
+            saveWorkspaceIfNeeded()
+        }
+        touchHostLink()
     }
 
     /// Cache the probed platform on the host so the sidebar can label it while offline.
@@ -729,7 +989,22 @@ final class SessionController: ObservableObject {
     /// `prepareToken`，切走再切回时旧任务不能替新一轮收尾。
     private func ensureConnected(host: HostProfile, conversationID: UUID, agentKind: AgentKind, projectPath: String, store: HostStore, prepareToken token: Int) async {
         defer { finishPreparing(token: token) }
-        if let client = hostSSH[host.id] {
+        if hostSSH[host.id] != nil {
+            // 缓存的客户端在睡眠之后仍报已连接。先探测；还通就走下面的快路径，不重读文件。
+            let recent: Bool
+            if let cached = hostSSH[host.id] {
+                recent = await cached.wasRecentlyAlive()
+            } else {
+                recent = false
+            }
+            if !recent {
+                let ok = await recoverHost(host.id, userInitiated: false)
+                guard ok, hostSSH[host.id] != nil else {
+                    guard activeConversationID == conversationID else { return }
+                    return
+                }
+            }
+            guard let client = hostSSH[host.id] else { return }
             // 已经有缓存的对话只需把引用接回来：文件列表、Git 状态和持久会话
             // 都在切走时随 workspace 保存了，重读一遍不会带来新信息，只是让切回时又等一遍
             // SSH 往返、界面再盖一次「正在准备会话」。只有真正缺东西时才去读（见 needsPrime）。
@@ -809,11 +1084,9 @@ final class SessionController: ObservableObject {
                 bridgeIsStarted = false
             }
         } catch {
-            markHostNotConnected(host.id)
-            guard activeConversationID == conversationID else {
-                return
-            }
-            status = .failed(error.localizedDescription)
+            // 用户可能已经切到别的对话。失败记在主机上，侧边栏未选中的那一行也要变红。
+            markHostLinkFailed(host.id, reason: error.localizedDescription)
+            guard activeConversationID == conversationID else { return }
             appendSystem("连接失败: \(error.localizedDescription)", isError: true)
         }
         saveWorkspaceIfNeeded()
@@ -839,6 +1112,8 @@ final class SessionController: ObservableObject {
         }
         await hostSSH[hid]?.disconnect()
         hostSSH[hid] = nil
+        hostFailure.removeValue(forKey: hid)
+        failedHostIDs = failedHostIDs.subtracting([hid])
         markHostNotConnected(hid)
         if selectedHostID == hid {
             bridge = nil
@@ -1133,6 +1408,15 @@ final class SessionController: ObservableObject {
         guard let bridge, let ssh else {
             appendSystem("尚未连接 Agent，请先连接主机", isError: true)
             return
+        }
+        // 发送前再探一次。链路还在时 `recoverHost` 直接返回，不停止正在用的 Agent 进程。
+        if let hostID = store?.conversation(id: conversationID)?.hostID, hostSSH[hostID] != nil {
+            let ok = await recoverHost(hostID, userInitiated: false, forceProbe: true)
+            guard !Task.isCancelled, selectedConversationID == conversationID else { return }
+            if !ok {
+                appendSystem("连接已断开，自动重连失败。请点「重新连接」后再试", isError: true)
+                return
+            }
         }
         isAgentBusy = true
         var turnStarted = false

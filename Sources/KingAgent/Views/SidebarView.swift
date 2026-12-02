@@ -219,6 +219,7 @@ struct SidebarView: View {
             }
             SidebarStatusOrMenu(
                 statusColor: hostStatusColor(host),
+                help: session.connectionStatus(hostID: host.id).label,
                 isHovered: session.hoveredHostID == host.id,
                 onHoverChange: { hovering in
                     if hovering {
@@ -229,6 +230,11 @@ struct SidebarView: View {
                 }
             ) {
                 SidebarRowMenu {
+                    if case .failed = session.connectionStatus(hostID: host.id) {
+                        Button("重新连接") {
+                            Task { await session.reconnect(hostID: host.id) }
+                        }
+                    }
                     Button("新建对话") {
                         session.openNewConversationSheet(hostID: host.id)
                     }
@@ -364,6 +370,7 @@ struct SidebarView: View {
 /// Host trailing slot: status dot by default, menu on hover.
 private struct SidebarStatusOrMenu<MenuContent: View>: View {
     let statusColor: Color
+    let help: String
     let isHovered: Bool
     let onHoverChange: (Bool) -> Void
     @ViewBuilder var menu: MenuContent
@@ -374,6 +381,7 @@ private struct SidebarStatusOrMenu<MenuContent: View>: View {
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
                 .opacity(isHovered ? 0 : 1)
+                .help(help)
             menu
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)

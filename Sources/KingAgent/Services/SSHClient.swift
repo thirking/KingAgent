@@ -1,6 +1,29 @@
 import Foundation
 import Darwin
 
+/// `Pipe` is not `Sendable`. Draining off the SSH actor keeps a full stdout buffer from
+/// stalling the remote command, and leaves the actor free to probe the ControlMaster.
+private final class PipeDrain: @unchecked Sendable {
+    private let pipe: Pipe
+    private let lock = NSLock()
+    private var data = Data()
+
+    init(_ pipe: Pipe) { self.pipe = pipe }
+
+    func readToEnd() {
+        let chunk = pipe.fileHandleForReading.readDataToEndOfFile()
+        lock.lock()
+        data = chunk
+        lock.unlock()
+    }
+
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
+
 enum SSHError: Error, LocalizedError {
     case notConnected(String)
     case commandFailed(exit: Int32, stderr: String)
@@ -31,6 +54,19 @@ actor SSHClient {
     private(set) var shellKind: RemoteShellKind = .unix
     /// Remote platform, probed alongside the shell on connect. Nil when the probe failed.
     private(set) var osKind: RemoteOSKind?
+    /// Wall clock, not a monotonic clock: laptop sleep does not move a monotonic clock,
+    /// so a session that looked fresh before the lid closed would skip the wake probe.
+    private var lastAliveAt: Date?
+    /// The ControlMaster is known dead. The next `connect` must retire it; `ControlMaster=auto`
+    /// would otherwise attach to the wedged socket and report success.
+    private var needsNewMaster = false
+    private var reestablishTask: Task<Void, Error>?
+    private(set) var disconnectReason: String?
+    /// Test seam. Production stays `/usr/bin/ssh`.
+    var sshExecutable = "/usr/bin/ssh"
+    /// Project browsing uses another socket on the same host id. Only the long-lived
+    /// client may change the sidebar; the short-lived one dies with its sheet.
+    private let reportsLinkState: Bool
 
     /// `controlPathSuffix` gives a short-lived client its own ControlMaster socket.
     /// `deinit` unlinks whatever socket it owns, so a client that is thrown away after
@@ -39,6 +75,11 @@ actor SSHClient {
         self.profile = profile
         let suffix = controlPathSuffix.isEmpty ? "" : "-\(controlPathSuffix)"
         self.controlPath = NSTemporaryDirectory() + "kingagent-\(profile.id.uuidString.prefix(8))\(suffix).sock"
+        self.reportsLinkState = controlPathSuffix.isEmpty
+    }
+
+    func setSSHExecutable(_ path: String) {
+        sshExecutable = path
     }
 
     deinit {
@@ -71,17 +112,201 @@ actor SSHClient {
     }
 
     /// Establish multiplexed master connection, then detect remote shell and platform.
+    ///
+    /// Returns immediately when `isConnected` is still set. That flag is cleared by
+    /// `confirmAlive()` and by a transport failure, not by sleep — call `confirmAlive()`
+    /// before trusting it. Probing inside every `connect` would put a multi-second timeout
+    /// on git status and file listings, and on the actor the agent session also uses.
     func connect(timeout: TimeInterval = 20) async throws {
         if isConnected { return }
+        if needsNewMaster {
+            await retireStaleMaster()
+            needsNewMaster = false
+        }
         try await startMaster(timeout: timeout)
         isConnected = true
+        disconnectReason = nil
         shellKind = try await detectShellKind()
         osKind = await detectOSKind()
+        lastAliveAt = Date()
+    }
+
+    /// True when a successful probe happened recently. `Date` moves during sleep, so this
+    /// is false after the lid opens even if the clock used for animation did not advance.
+    func wasRecentlyAlive(within seconds: TimeInterval = 3) -> Bool {
+        guard isConnected, let lastAliveAt else { return false }
+        return Date().timeIntervalSince(lastAliveAt) < seconds
+    }
+
+    /// `ssh -O check` plus a trivial command. Does not send `-O exit` and does not signal
+    /// other multiplexed sessions — a live agent keeps its channel.
+    /// A failed probe only clears the cached flag; `reestablish()` is what replaces the master.
+    func confirmAlive(timeout: TimeInterval = 8) async -> Bool {
+        guard isConnected || FileManager.default.fileExists(atPath: controlPath) else {
+            isConnected = false
+            needsNewMaster = true
+            if disconnectReason == nil { disconnectReason = "连接已断开" }
+            return false
+        }
+        let check = await launchSSH(extra: ["-O", "check"], remoteCommand: nil, timeout: min(3, timeout))
+        if check.timedOut || check.exit != 0 {
+            let reason = check.stderr.isEmpty ? "ControlMaster 已断开" : check.stderr
+            noteDead(reason, notify: false)
+            return false
+        }
+        let ping = await launchSSH(extra: [], remoteCommand: livenessCommand(), timeout: timeout)
+        if ping.timedOut {
+            noteDead("主机无响应", notify: false)
+            return false
+        }
+        let message = ping.stderr.isEmpty ? ping.stdout : ping.stderr
+        if ping.exit == 0 {
+            markAlive()
+            return true
+        }
+        // Exit 255 is ssh itself. Any other non-zero exit means the host ran the command,
+        // so the session is up — tearing it down would kill a live agent over a shell typo.
+        if ping.exit == 255 || SSHTransportFailure.matches(exit: ping.exit, stderr: message) {
+            noteDead(message.isEmpty ? "连接已断开" : message, notify: false)
+            return false
+        }
+        markAlive()
+        return true
+    }
+
+    /// Drop a dead ControlMaster and open a new one. No-op when `connect` finds the flag
+    /// already cleared and the new master comes up. Concurrent callers share one attempt.
+    func reestablish(timeout: TimeInterval = 20) async throws {
+        if let reestablishTask {
+            try await reestablishTask.value
+            return
+        }
+        let task = Task { try await self.performReestablish(timeout: timeout) }
+        reestablishTask = task
+        defer { reestablishTask = nil }
+        try await task.value
+    }
+
+    private func performReestablish(timeout: TimeInterval) async throws {
+        isConnected = false
+        needsNewMaster = true
+        lastAliveAt = nil
+        try await connect(timeout: timeout)
+    }
+
+    private func waitForReestablish() async throws {
+        if let reestablishTask {
+            try await reestablishTask.value
+        }
+    }
+
+    private func markAlive() {
+        isConnected = true
+        needsNewMaster = false
+        disconnectReason = nil
+        lastAliveAt = Date()
+    }
+
+    private func livenessCommand() -> String {
+        shellKind == .powershell ? "Write-Output 'KA_OK'" : "printf 'KA_OK'"
+    }
+
+    private func noteDead(_ reason: String, notify: Bool) {
+        let brief = SSHTransportFailure.summary(reason)
+        isConnected = false
+        needsNewMaster = true
+        lastAliveAt = nil
+        disconnectReason = brief
+        guard notify, reportsLinkState else { return }
+        NotificationCenter.default.post(
+            name: SSHLinkNotification.name,
+            object: nil,
+            userInfo: [
+                SSHLinkNotification.hostID: profile.id.uuidString,
+                SSHLinkNotification.reason: brief,
+            ]
+        )
+    }
+
+    /// Ask the local master to exit, then delete a socket it left behind so the next
+    /// `ssh -N -f` cannot attach to it. Only call this after a probe said the link is dead.
+    private func retireStaleMaster() async {
+        if FileManager.default.fileExists(atPath: controlPath) {
+            _ = await launchSSH(extra: ["-O", "exit"], remoteCommand: nil, timeout: 3)
+        }
+        if FileManager.default.fileExists(atPath: controlPath) {
+            try? FileManager.default.removeItem(atPath: controlPath)
+        }
+    }
+
+    private struct SSHLaunchResult {
+        var exit: Int32
+        var stdout: String
+        var stderr: String
+        var timedOut: Bool
+    }
+
+    /// Yields while the process runs so a liveness probe is not stuck behind `waitUntilExit`.
+    private func launchSSH(extra: [String], remoteCommand: String?, timeout: TimeInterval) async -> SSHLaunchResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: sshExecutable)
+        var args = baseSSHArgs(extra: extra)
+        if remoteCommand != nil {
+            args += ["-o", "ConnectTimeout=10"]
+        }
+        args.append(profile.sshTarget)
+        if let remoteCommand {
+            args.append(remoteCommand)
+        }
+        process.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return SSHLaunchResult(
+                exit: -1,
+                stdout: "",
+                stderr: "无法启动 ssh: \(error.localizedDescription)",
+                timedOut: false
+            )
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if process.isRunning {
+            process.terminate()
+            let killAfter = Date().addingTimeInterval(1)
+            while process.isRunning, Date() < killAfter {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            while process.isRunning {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let stdout = Self.readPipe(outPipe)
+            let stderr = Self.readPipe(errPipe)
+            return SSHLaunchResult(exit: -1, stdout: stdout, stderr: stderr, timedOut: true)
+        }
+        let stdout = Self.readPipe(outPipe)
+        let stderr = Self.readPipe(errPipe)
+        return SSHLaunchResult(exit: process.terminationStatus, stdout: stdout, stderr: stderr, timedOut: false)
+    }
+
+    private static func readPipe(_ pipe: Pipe) -> String {
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private func startMaster(timeout: TimeInterval) async throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: sshExecutable)
         var args = baseSSHArgs(extra: ["-N", "-f", "-o", "ConnectTimeout=10"])
         args.append(profile.sshTarget)
         process.arguments = args
@@ -151,30 +376,19 @@ actor SSHClient {
     }
 
     /// Run a command through the remote default shell with no extra wrapper (probe helper).
-    private func execRaw(_ remoteCommand: String) async throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        var args = baseSSHArgs()
-        args += ["-o", "ConnectTimeout=10"]
-        args.append(profile.sshTarget)
-        args.append(remoteCommand)
-        process.arguments = args
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-        try process.run()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let stdout = String(data: outData, encoding: .utf8) ?? ""
-        let stderr = String(data: errData, encoding: .utf8) ?? ""
-        if process.terminationStatus != 0 {
-            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: stderr.isEmpty ? stdout : stderr)
+    /// Times out so a dead master cannot pin shell detection for a full ServerAlive cycle.
+    private func execRaw(_ remoteCommand: String, timeout: TimeInterval = 15) async throws -> String {
+        let result = await launchSSH(
+            extra: ["-o", "ConnectTimeout=10"],
+            remoteCommand: remoteCommand,
+            timeout: timeout
+        )
+        if result.timedOut { throw SSHError.timeout }
+        if result.exit != 0 {
+            let message = result.stderr.isEmpty ? result.stdout : result.stderr
+            throw SSHError.commandFailed(exit: result.exit, stderr: message)
         }
-        return stdout
+        return result.stdout
     }
 
     func disconnect() {
@@ -183,11 +397,14 @@ actor SSHClient {
         }
         masterProcess = nil
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: sshExecutable)
         process.arguments = baseSSHArgs(extra: ["-O", "exit"]) + [profile.sshTarget]
         try? process.run()
         process.waitUntilExit()
         isConnected = false
+        needsNewMaster = false
+        lastAliveAt = nil
+        disconnectReason = nil
         try? FileManager.default.removeItem(atPath: controlPath)
     }
 
@@ -209,9 +426,10 @@ actor SSHClient {
         timeout: TimeInterval? = 60,
         input: Data? = nil
     ) async throws -> String {
+        try await waitForReestablish()
         try await connect()
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: sshExecutable)
         var args = baseSSHArgs()
         args += ["-o", "ConnectTimeout=10"]
         args.append(profile.sshTarget)
@@ -235,20 +453,62 @@ actor SSHClient {
             }
         }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let stdout = String(data: outData, encoding: .utf8) ?? ""
-        let stderr = String(data: errData, encoding: .utf8) ?? ""
-        if process.terminationStatus != 0 {
-            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: stderr.isEmpty ? stdout : stderr)
+        let (stdout, stderr, exit) = try await waitForExit(process, outPipe: outPipe, errPipe: errPipe, timeout: timeout)
+        if exit != 0 {
+            let message = stderr.isEmpty ? stdout : stderr
+            // A remote program's non-zero exit is not a dead link. Only ssh's own
+            // transport errors clear the cached session; the agent channel stays up.
+            if SSHTransportFailure.matches(exit: exit, stderr: message) {
+                noteDead(message, notify: true)
+            }
+            throw SSHError.commandFailed(exit: exit, stderr: message)
         }
         return stdout
     }
 
+    /// Polls instead of `waitUntilExit` so a liveness probe can run on this actor while a
+    /// command is still in flight. Stdout is drained on another thread: reading it here
+    /// would pin the actor, and not reading it would stall the remote once the pipe fills.
+    /// The timeout was already part of the call; honoring it stops a dead TCP session from
+    /// pinning every later probe for a full keepalive cycle.
+    private func waitForExit(
+        _ process: Process,
+        outPipe: Pipe,
+        errPipe: Pipe,
+        timeout: TimeInterval?
+    ) async throws -> (stdout: String, stderr: String, exit: Int32) {
+        let stdoutBox = PipeDrain(outPipe)
+        let stderrBox = PipeDrain(errPipe)
+        let outTask = Task.detached { stdoutBox.readToEnd() }
+        let errTask = Task.detached { stderrBox.readToEnd() }
+
+        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        var timedOut = false
+        while process.isRunning {
+            if let deadline, Date() >= deadline {
+                timedOut = true
+                process.terminate()
+                let killAfter = Date().addingTimeInterval(1)
+                while process.isRunning, Date() < killAfter {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                while process.isRunning {
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = await outTask.value
+        _ = await errTask.value
+        if timedOut { throw SSHError.timeout }
+        return (stdoutBox.text, stderrBox.text, process.terminationStatus)
+    }
+
     /// Upload a local file via scp over the multiplexed ControlMaster socket.
     func uploadFile(localPath: String, remotePath: String) async throws {
+        try await waitForReestablish()
         try await connect()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
@@ -269,17 +529,20 @@ actor SSHClient {
         args += [localPath, "\(profile.sshTarget):\(remotePath)"]
         process.arguments = args
 
+        let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardError = errPipe
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = outPipe
         process.standardInput = FileHandle.nullDevice
 
         try process.run()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            let err = String(data: errData, encoding: .utf8) ?? ""
-            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: err.isEmpty ? "scp 上传失败" : err)
+        let (_, stderr, exit) = try await waitForExit(process, outPipe: outPipe, errPipe: errPipe, timeout: 300)
+        if exit != 0 {
+            let err = stderr.isEmpty ? "scp 上传失败" : stderr
+            if SSHTransportFailure.matches(exit: exit, stderr: err) {
+                noteDead(err, notify: true)
+            }
+            throw SSHError.commandFailed(exit: exit, stderr: err)
         }
     }
 
@@ -288,12 +551,13 @@ actor SSHClient {
         _ remoteCommand: String,
         cwd: String? = nil,
         forceTTY: Bool = false
-    ) throws -> Process {
+    ) async throws -> Process {
+        try await waitForReestablish()
         guard isConnected || FileManager.default.fileExists(atPath: controlPath) else {
             throw SSHError.notConnected(profile.displayTarget)
         }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: sshExecutable)
         var args = baseSSHArgs()
         if forceTTY {
             args += ["-tt"]

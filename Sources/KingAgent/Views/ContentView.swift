@@ -308,19 +308,49 @@ struct HeaderView: View {
     /// 顶栏高度。顶栏自己 `.frame(height: 56)`；判定点击落点用同一个常量。
     static let titleBarHeight: CGFloat = 56
 
+    private var statusIsFailed: Bool {
+        if case .failed = session.status { return true }
+        return false
+    }
+
+    /// 连接正常时仍显示主机名。断开或正在重连时把状态接在后面，避免只靠侧边栏圆点。
+    private var statusLine: String {
+        switch session.status {
+        case .connected, .idle:
+            return subtitle
+        case .connecting:
+            return "\(subtitle) · 正在重新连接…"
+        case .failed:
+            return "\(subtitle) · \(session.status.label)"
+        }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 titleRow
 
-                Text(subtitle)
+                Text(statusLine)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(statusIsFailed ? Color.red : Color.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Spacer(minLength: 12)
+
+            if case .connecting = session.status {
+                ProgressView()
+                    .controlSize(.small)
+                    .help("正在重新连接")
+            }
+            if case .failed = session.status, let hostID = session.selectedHostID {
+                Button("重新连接") {
+                    Task { await session.reconnect(hostID: hostID) }
+                }
+                .controlSize(.small)
+                .help("重新连接这台主机")
+            }
 
             if isEnvironmentCollapsed {
                 HeaderIconButton(systemImage: "sidebar.right", help: "环境信息") {

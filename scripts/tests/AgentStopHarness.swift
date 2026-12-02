@@ -23,6 +23,10 @@ actor SSHClient {
     init(profile: HostProfile) { self.fixture = URL(fileURLWithPath: profile.remotePath) }
     func connect() throws {}
     func disconnect() {}
+    var disconnectReason: String? { nil }
+    func wasRecentlyAlive() -> Bool { true }
+    func confirmAlive() async -> Bool { true }
+    func reestablish() async throws {}
     func uploadFile(localPath: String, remotePath: String) throws {}
 
     func makeExecProcess(_ command: String, cwd: String? = nil, forceTTY: Bool = false) async throws -> Process {

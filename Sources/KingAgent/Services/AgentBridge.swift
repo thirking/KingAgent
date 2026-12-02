@@ -412,6 +412,28 @@ actor AgentBridge {
         return stopped
     }
 
+    /// The shared ControlMaster was replaced because a probe already found it dead.
+    /// Forget a local ssh that has exited, or stop one that has not noticed yet, so the
+    /// next `start` opens a session instead of writing into the old pipe.
+    /// A probe that finds the link alive must not call this — that process is the live agent.
+    func resetAfterConnectionLoss() async {
+        if process?.isRunning == true {
+            _ = await stop()
+            return
+        }
+        generation = UUID()
+        process = nil
+        remoteRunID = nil
+        isRunning = false
+        isPersistent = false
+        if let stdinHandle {
+            try? stdinHandle.close()
+        }
+        stdinHandle = nil
+        onEvent = nil
+        pendingEvents.removeAll()
+    }
+
     private func finishStop(runID: UUID?, process: Process?) async -> Bool {
         stopError = nil
         if let runID {
