@@ -68,5 +68,8 @@ jobs:
       - name: Verify fork
         run: python3 scripts/verify_fork.py
 
+      - name: Verify sidebar order
+        run: python3 scripts/verify_sidebar_order.py
+
       - name: Package and verify resource bundles
         run: scripts/package_app.sh
