@@ -2317,14 +2317,14 @@ final class SessionController: ObservableObject {
                 streamBuffer: &streamBuffer,
                 messages: &chatMessages
             )
-        case .toolEnd(let id, _, _, let output, _, let images):
+        case .toolEnd(let id, let name, let input, let output, _, let images):
             if !Self.applyToolEnd(id: id, output: output, images: images, to: &chatMessages) {
                 var msg = ChatMessage(role: .assistant, text: "")
                 msg.toolCalls = [
                     ToolCallRecord(
                         toolUseID: id,
-                        name: "tool",
-                        input: "",
+                        name: name.isEmpty ? "tool" : name,
+                        input: input,
                         output: String(output.prefix(4000)),
                         isRunning: false,
                         outputImages: images
@@ -2472,6 +2472,11 @@ final class SessionController: ObservableObject {
         turnStartedAt: Date?,
         to messages: inout [ChatMessage]
     ) {
+        if !id.isEmpty {
+            for message in messages where message.role == .assistant && message.toolCalls.contains(where: { $0.toolUseID == id }) {
+                return
+            }
+        }
         let record = ToolCallRecord(toolUseID: id, name: name, input: input, output: "", isRunning: true)
         if let last = messages.last, last.role == .assistant {
             messages[messages.count - 1].toolCalls.append(record)
