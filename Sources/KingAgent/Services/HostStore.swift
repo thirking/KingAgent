@@ -308,17 +308,28 @@ final class HostStore: ObservableObject {
         return item
     }
 
+    /// Float this conversation to the top of its project. Called when the user
+    /// sends, while the composer has just been cleared — not when assistant
+    /// output arrives. Streaming used to restamp `updatedAt` on every persist,
+    /// and that reorder re-rendered the sidebar under the caret.
+    func bringConversationToFront(id: UUID) {
+        guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        var item = conversations[idx]
+        item.updatedAt = Date()
+        conversations[idx] = item
+        scheduleSave(immediate: false)
+    }
+
     func updateConversation(_ item: ConversationItem, immediate: Bool = false) {
         guard let idx = conversations.firstIndex(where: { $0.id == item.id }) else { return }
         var next = item
         let old = conversations[idx]
-        // Sidebar order is driven by updatedAt; only re-stamp on real content
-        // changes so switch-away persists / claudeSessionID syncs don't reorder.
-        if next.messages == old.messages && next.title == old.title {
-            next.updatedAt = old.updatedAt
-        } else {
-            next.updatedAt = Date()
-        }
+        // Sidebar order is `updatedAt`. Never restamp it here: a streaming persist
+        // rewrites the open turn on every flush, and a delayed save of the user
+        // row would otherwise jump the list while the next draft is being typed.
+        // Send time is recorded by `bringConversationToFront`. Switch-away
+        // persists and session-id syncs stay put for the same reason.
+        next.updatedAt = old.updatedAt
         if next.messages != old.messages
             || next.subagents != old.subagents
             || next.recap != old.recap

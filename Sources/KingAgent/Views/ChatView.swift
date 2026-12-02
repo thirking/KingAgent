@@ -111,10 +111,12 @@ struct ComposerEditor: NSViewRepresentable {
         textView.onPasteImages = { [weak coordinator = context.coordinator] images in
             coordinator?.parent.onPasteImages(images)
         }
-        if textView.string != text {
-            // External replace (slash confirm, clear): keep caret at end.
-            textView.string = text
-            textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        // 流式输出会让父视图每个 token 都重绘。组字（中文输入法）时 string 里有未上屏的
+        // 标记文本，绑定里还是上次提交的内容；绑定没变就不要回写，否则会取消组字并把光标
+        // 甩到末尾。绑定变了（发送、切换对话、斜杠命令）仍以绑定为准。
+        let composing = textView.hasMarkedText() && context.coordinator.bindingMatches(text)
+        if !composing {
+            context.coordinator.applyBinding(text, to: textView)
         }
         context.coordinator.reportContentHeight(of: textView)
         textView.isEditable = isEditable
@@ -132,6 +134,9 @@ struct ComposerEditor: NSViewRepresentable {
         var parent: ComposerEditor
         private var lastReportedHeight: CGFloat = 0
         var appliedFocusNonce = 0
+        /// Last binding value applied or published. A parent refresh that echoes
+        /// this value must not touch the caret.
+        private var observedBinding: String?
 
         init(_ parent: ComposerEditor) {
             self.parent = parent
@@ -139,8 +144,33 @@ struct ComposerEditor: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            // 组字期间不要把未上屏文本写进绑定，否则紧接着的 updateNSView 会整段替换。
+            if textView.hasMarkedText() {
+                reportContentHeight(of: textView)
+                return
+            }
+            observedBinding = textView.string
             parent.text = textView.string
             reportContentHeight(of: textView)
+        }
+
+        func bindingMatches(_ binding: String) -> Bool {
+            observedBinding == binding
+        }
+
+        /// Write `binding` into the text view only when it changed outside the editor.
+        /// Slash confirm, send, and conversation switch replace the whole string and
+        /// put the caret at the end. Keystrokes and IME keep the insertion point.
+        func applyBinding(_ binding: String, to textView: NSTextView) {
+            let bindingChanged = observedBinding != binding
+            observedBinding = binding
+            guard textView.string != binding else { return }
+            if textView.window?.firstResponder === textView, !bindingChanged {
+                return
+            }
+            textView.string = binding
+            let end = (binding as NSString).length
+            textView.setSelectedRange(NSRange(location: end, length: 0))
         }
 
         /// 输入框要贴着文字长高，所以把排版后的实际高度报给 SwiftUI；超出的部分仍由内部

@@ -234,7 +234,7 @@ selectConversation(id: A)
 `HostStore.save()` 仍会把主机和目录树一起写，但正文只写脏了的那几段，编码和落盘不在主线程。旧文件（正文还在 `tree.json` 里）启动时自动拆走，拆之前先把原文件复制到 `backups/premigration/`。写失败记在 `saveError`，界面上有一条可重试的提示。三个易咬人的点：
 
 - `ConversationItem.subagents` 是**可选的**（`[StoredSubagentRun]?`）。合成的 `init(from:)` 忽略属性默认值，非可选字段会让**所有**旧 `tree.json` 整体解码失败——加新字段请保持这个习惯。
-- `updateConversation` 只在 `messages` 或 `title` 真变了才重盖 `updatedAt`；侧边栏顺序由 `updatedAt` 驱动，所以「切走时落盘」「同步 claudeSessionID」这类非内容更新不该重排列表。图片字节**不写进 JSON**，只存 `imageCount`，恢复后显示「N 张图片（未随会话持久化）」。
+- 侧边栏顺序由 `updatedAt` 驱动，但 `updateConversation` **不再**重盖它。流式输出每次落盘都会改 `messages`，若跟着改时间，这一行会反复顶到最上，SwiftUI 重排侧边栏时会丢掉输入框的焦点和光标。只有用户按下发送（`bringConversationToFront`，此时输入框刚清空）才把对话顶上去。切走落盘、同步 session id、回合结束都不重排。图片字节**不写进 JSON**，只存 `imageCount`，恢复后显示「N 张图片（未随会话持久化）」。
 
 没有 `hosts.json`，或文件里是空数组时，不再写入示例主机。详情栏改走连接向导（地址、`~/.ssh` 私钥或 `~/.ssh/config` 别名、真实 SSH 测试、远端 claude/grok/codex，然后创建第一个项目）。已经存在的 `hosts.json` 原样加载，启动时不改写、不删除。
 

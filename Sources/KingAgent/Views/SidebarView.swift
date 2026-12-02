@@ -14,7 +14,7 @@ struct SidebarView: View {
     @State private var hostsSectionExpanded = true
     @State private var searchText = ""
     private static let expandAnimation = Animation.easeInOut(duration: 0.22)
-    private static let rowHeight: CGFloat = 32
+    fileprivate static let rowHeight: CGFloat = 32
     /// Matches the「主机」header's 12pt inset minus the 4pt label pad, so icons
     /// sit on the same column as the section title. Extra List insets stacked
     /// on this and made every row look over-padded.
@@ -195,21 +195,6 @@ struct SidebarView: View {
         }
     }
 
-    private func exportConversation(_ conversation: ConversationItem, format: ConversationExport.Format) {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.allowedContentTypes = [format.contentType]
-        panel.nameFieldStringValue = ConversationExport.suggestedFilename(for: conversation, format: format)
-        panel.title = format == .markdown ? "导出 Markdown" : "导出 JSON"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try ConversationExport.write(conversation, format: format, to: url)
-        } catch {
-            store.saveError = "导出失败：\(error.localizedDescription)"
-        }
-    }
-
     private func newConversationButton(leading: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text("新建对话")
@@ -224,43 +209,22 @@ struct SidebarView: View {
     }
 
     private func conversationItem(_ conv: ConversationItem, snippet: String?) -> some View {
-        let selected = session.selectedConversationID == conv.id
-        return Button {
-            if isSearching {
-                store.expandedHostIDs.insert(conv.hostID)
-                store.expandedProjectIDs.insert(conv.projectID)
-            }
-            session.selectConversation(id: conv.id, store: store)
-        } label: {
-            conversationRow(conv, selected: selected, snippet: snippet)
-                .padding(.leading, 48)
-                .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
-                .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(nsColor: .selectedContentBackgroundColor))
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("分叉对话") {
-                session.forkConversation(id: conv.id, store: store)
-            }
-            .disabled(session.busyConversationIDs.contains(conv.id))
-            Button("导出 Markdown…") { exportConversation(conv, format: .markdown) }
-            Button("导出 JSON…") { exportConversation(conv, format: .json) }
-            Divider()
-            Button("重命名") {
-                session.renamingConversationID = conv.id
-                session.renameConversationTitle = conv.title
-                session.showRenameConversation = true
-            }
-            Button("删除对话", role: .destructive) {
-                session.removeConversation(id: conv.id, store: store)
-            }
-        }
+        SidebarConversationRow(
+            conversationID: conv.id,
+            hostID: conv.hostID,
+            projectID: conv.projectID,
+            title: conv.title,
+            agentKind: conv.agentKind,
+            isFork: conv.forkParentID != nil,
+            selected: session.selectedConversationID == conv.id,
+            snippet: snippet,
+            attention: session.sidebarAttention(for: conv.id),
+            busy: session.busyConversationIDs.contains(conv.id),
+            expandsOnSelect: isSearching,
+            store: store,
+            session: session
+        )
+        .equatable()
     }
 
     @ViewBuilder
@@ -379,44 +343,6 @@ struct SidebarView: View {
         }
     }
 
-    @ViewBuilder
-    private func conversationRow(_ conv: ConversationItem, selected: Bool, snippet: String?) -> some View {
-        HStack(alignment: .center, spacing: 6) {
-            AgentKindIcon(kind: conv.agentKind)
-                // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
-                // White is the system "on accent" contrast in both light and dark.
-                .foregroundStyle(selected ? Color.white : .secondary)
-            if conv.forkParentID != nil {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.caption)
-                    .foregroundStyle(selected ? Color.white.opacity(0.9) : Color.secondary)
-                    .help("从父对话分叉，与父对话共享工作目录")
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(conv.title)
-                    .font(.callout)
-                    .foregroundStyle(selected ? Color.white : Color.primary)
-                    .padding(.horizontal, 4)
-                    .lineLimit(1)
-                if let snippet, !snippet.isEmpty {
-                    Text(snippet)
-                        .font(.caption2)
-                        .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
-                        .padding(.horizontal, 4)
-                        .lineLimit(1)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let attention = session.sidebarAttention(for: conv.id) {
-                ConversationAttentionMark(attention: attention)
-            }
-            if session.busyConversationIDs.contains(conv.id) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 28)
-            }
-        }
-    }
 
     private func toggleHost(_ id: UUID) {
         withAnimation(Self.expandAnimation) {
@@ -533,6 +459,135 @@ struct SidebarView: View {
         case .connecting: return .yellow
         case .failed: return .red
         case .idle: return Color.secondary.opacity(0.4)
+        }
+    }
+}
+
+/// 对话行只在标题、选中、忙、角标这些侧边栏看得见的字段变化时重绘。
+/// 流式输出会不断改 `messages`，父视图因此每个 token 都重跑；若按钮跟着重建，
+/// 键盘焦点会从输入框被拽走。动作里按 id 现查对话，不把整段正文放进视图相等判断。
+private struct SidebarConversationRow: View, Equatable {
+    let conversationID: UUID
+    let hostID: UUID
+    let projectID: UUID
+    let title: String
+    let agentKind: AgentKind
+    let isFork: Bool
+    let selected: Bool
+    let snippet: String?
+    let attention: ConversationAttention?
+    let busy: Bool
+    let expandsOnSelect: Bool
+    /// 不参与相等判断。同一个对象，点击时再读最新正文。
+    var store: HostStore
+    var session: SessionController
+
+    nonisolated static func == (lhs: SidebarConversationRow, rhs: SidebarConversationRow) -> Bool {
+        lhs.conversationID == rhs.conversationID
+            && lhs.hostID == rhs.hostID
+            && lhs.projectID == rhs.projectID
+            && lhs.title == rhs.title
+            && lhs.agentKind.rawValue == rhs.agentKind.rawValue
+            && lhs.isFork == rhs.isFork
+            && lhs.selected == rhs.selected
+            && lhs.snippet == rhs.snippet
+            && lhs.attention == rhs.attention
+            && lhs.busy == rhs.busy
+            && lhs.expandsOnSelect == rhs.expandsOnSelect
+    }
+
+    var body: some View {
+        Button {
+            if expandsOnSelect {
+                store.expandedHostIDs.insert(hostID)
+                store.expandedProjectIDs.insert(projectID)
+            }
+            session.selectConversation(id: conversationID, store: store)
+        } label: {
+            label
+                .padding(.leading, 48)
+                .frame(maxWidth: .infinity, minHeight: SidebarView.rowHeight, alignment: .leading)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .selectedContentBackgroundColor))
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // 列表重排时这颗按钮不能变成第一响应者，否则正在输入的字会打到侧边栏上。
+        .focusable(false)
+        .contextMenu {
+            Button("分叉对话") {
+                session.forkConversation(id: conversationID, store: store)
+            }
+            .disabled(busy)
+            Button("导出 Markdown…") { export(.markdown) }
+            Button("导出 JSON…") { export(.json) }
+            Divider()
+            Button("重命名") {
+                session.renamingConversationID = conversationID
+                session.renameConversationTitle = store.conversation(id: conversationID)?.title ?? title
+                session.showRenameConversation = true
+            }
+            Button("删除对话", role: .destructive) {
+                session.removeConversation(id: conversationID, store: store)
+            }
+        }
+    }
+
+    private var label: some View {
+        HStack(alignment: .center, spacing: 6) {
+            AgentKindIcon(kind: agentKind)
+                // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
+                // White is the system "on accent" contrast in both light and dark.
+                .foregroundStyle(selected ? Color.white : .secondary)
+            if isFork {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption)
+                    .foregroundStyle(selected ? Color.white.opacity(0.9) : Color.secondary)
+                    .help("从父对话分叉，与父对话共享工作目录")
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .padding(.horizontal, 4)
+                    .lineLimit(1)
+                if let snippet, !snippet.isEmpty {
+                    Text(snippet)
+                        .font(.caption2)
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                        .padding(.horizontal, 4)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let attention {
+                ConversationAttentionMark(attention: attention)
+            }
+            if busy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 28)
+            }
+        }
+    }
+
+    private func export(_ format: ConversationExport.Format) {
+        guard let conversation = store.conversation(id: conversationID) else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [format.contentType]
+        panel.nameFieldStringValue = ConversationExport.suggestedFilename(for: conversation, format: format)
+        panel.title = format == .markdown ? "导出 Markdown" : "导出 JSON"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ConversationExport.write(conversation, format: format, to: url)
+        } catch {
+            store.saveError = "导出失败：\(error.localizedDescription)"
         }
     }
 }

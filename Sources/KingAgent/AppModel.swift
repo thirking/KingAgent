@@ -1543,6 +1543,9 @@ final class SessionController: ObservableObject {
         guard !Task.isCancelled, selectedConversationID == conversationID else { return }
         composerText = ""
         composerImages = []
+        // 输入框刚清空时就把这行顶上去。等流式落盘再改 updatedAt 的话，用户往往已经开始
+        // 打下一句，侧边栏一重排就会冲掉焦点和光标。
+        store?.bringConversationToFront(id: conversationID)
 
         // Always scp first so remote agents can Read the files by path.
         var remotePaths: [String] = []
@@ -1906,9 +1909,9 @@ final class SessionController: ObservableObject {
         // 摘要比最后一条消息旧，说明它反映的是切走之前的状态，该重新生成；从没生成过
         // （updatedAt == nil）也算过期。
         //
-        // 用 < 而不是 <=：`updateConversation` 在切走时落盘，而它只在 messages / title 真变了
-        // 时才重盖 updatedAt。于是「切走 → 切回」这一来一回里两个时间戳可能精确相等，<= 会把
-        // 没动过的对话判成过期，每次切回都白请求一次。
+        // 用 < 而不是 <=：`updateConversation` 落盘时不重盖 updatedAt（发送时已经记过一次）。
+        // 于是「切走 → 切回」这一来一回里两个时间戳可能精确相等，<= 会把没动过的对话判成过期，
+        // 每次切回都白请求一次。
         guard let updatedAt = conv.recapUpdatedAt else {
             requestRecapWhenReady(conversationID: conversationID)
             return
