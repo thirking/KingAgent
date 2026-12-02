@@ -104,6 +104,9 @@ struct Magpie {
     }
 
     /// Magpie supplies the CLI model spelling and the capabilities Claude uses to send effort.
+    ///
+    /// The first argument is the agent name. `magpie agent …` fails with
+    /// `unknown agent "agent"`; Claude's command is `magpie claude config`.
     func claudeSettings(for id: String, gateway: URL) async throws -> ClaudeSettings {
         struct GeneratedConfig: Decodable {
             struct File: Decodable { let path: String; let content: String }
@@ -113,7 +116,7 @@ struct Magpie {
         let output = try await run { cli, kind in
             let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
             let exitCode = kind == .powershell ? "; exit $LASTEXITCODE" : ""
-            return "\(cli) agent config claude --gateway \(quote(gateway.absoluteString))"
+            return "\(cli) claude config --gateway \(quote(gateway.absoluteString))"
                 + " --key magpie-claude \(quote("--model=" + id)) --json" + exitCode
         }
         let config = try JSONDecoder().decode(GeneratedConfig.self, from: Data(output.utf8))

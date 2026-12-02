@@ -319,13 +319,23 @@ struct AgentStopHarness {
         try writeExecutable("magpie", """
         #!/usr/bin/python3
         import json, pathlib, sys
-        if sys.argv[1:4] == ['agent', 'config', 'claude']:
-            model = next(arg.removeprefix('--model=') for arg in sys.argv if arg.startswith('--model='))
+        argv = sys.argv[1:]
+        log = pathlib.Path(\(String(reflecting: fixture.path))) / 'magpie.invocations'
+        with log.open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(argv) + '\\n')
+        # Magpie treats argv[1] as the agent. "agent" is not one of them.
+        if argv[:1] == ['agent']:
+            print('magpie: unknown agent "agent"', file=sys.stderr)
+            raise SystemExit(2)
+        if argv[:2] == ['claude', 'config']:
+            model = next(arg.removeprefix('--model=') for arg in argv if arg.startswith('--model='))
+            assert argv[argv.index('--key') + 1] == 'magpie-claude', argv
+            assert '--json' in argv and '--gateway' in argv, argv
             print(json.dumps({'model': model, 'files': [
                 {'path': '.claude/settings.json', 'content': json.dumps({'model': model + '[1m]'})}
             ]}))
             raise SystemExit
-        agent, field = sys.argv[1:]
+        agent, field = argv
         if agent == 'status':
             print('{"running":true,"url":"http://127.0.0.1:47321"}')
             raise SystemExit
@@ -398,6 +408,21 @@ struct AgentStopHarness {
         try JSONDecoder().decode([String].self, from: Data(contentsOf: fixture.appendingPathComponent(agent.rawValue + ".launch")))
     }
 
+    /// Claude's model launch must call `magpie claude config`, never `magpie agent …`.
+    static func assertClaudeMagpieConfig(in fixture: URL, model: String) throws {
+        let log = try String(contentsOf: fixture.appendingPathComponent("magpie.invocations"), encoding: .utf8)
+        let invocations = try log.split(whereSeparator: \.isNewline).map {
+            try JSONDecoder().decode([String].self, from: Data($0.utf8))
+        }
+        precondition(invocations.allSatisfy { $0.first != "agent" }, "不能再调用 magpie agent …：\(invocations)")
+        let configs = invocations.filter { $0.starts(with: ["claude", "config"]) }
+        precondition(!configs.isEmpty, "Claude 选模型时必须执行 magpie claude config")
+        let config = configs.last!
+        precondition(config.contains("--model=\(model)"), config.joined(separator: " "))
+        precondition(config.contains("--json") && config.contains("--gateway") && config.contains("--key"))
+        precondition(config[config.firstIndex(of: "--key")! + 1] == "magpie-claude")
+    }
+
     static func verifyCodexModel(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
         let models = try await Magpie(ssh: ssh).models(for: .codex)
         precondition(models.map(\.id) == ["test/codex"] && models.first?.title == "Fixture codex")
@@ -432,6 +457,7 @@ struct AgentStopHarness {
         let switched = try launchArguments(.claude, in: fixture)
         precondition(switched.contains("test/next[1m]") && switched.contains("--resume"))
         precondition(switched.contains("--effort") && switched.contains("low"))
+        try assertClaudeMagpieConfig(in: fixture, model: "test/next")
         try await claude.start(modelID: "test/next", effort: .high) { _ in }
         let effortOnly = try launchArguments(.claude, in: fixture)
         precondition(effortOnly.contains("high") && effortOnly.contains("--resume"))
