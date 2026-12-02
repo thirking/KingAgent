@@ -155,6 +155,7 @@ enum ConversationFork {
         )
         child.magpieModelID = source.magpieModelID
         child.thinkingEffort = source.thinkingEffort
+        child.codexSandbox = source.codexSandbox
         child.messages = keptMessages.filter(shouldPersist).map { StoredChatMessage(from: $0) }
         let keptRunIDs = Set(keptMessages.compactMap { $0.subagent?.runID })
         let keptRuns = messageID == nil

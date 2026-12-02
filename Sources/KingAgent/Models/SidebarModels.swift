@@ -19,6 +19,9 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     var updatedAt: Date = Date()
     var magpieModelID: String? = nil
     var thinkingEffort: ThinkingEffort? = nil
+    /// Codex 沙箱档位。可选：合成 `init(from:)` 会忽略默认值，非可选字段会让旧 `tree.json` 解不开。
+    /// nil 表示还没选过，发送时按「项目内可写（含网络）」处理。
+    var codexSandbox: CodexSandboxPolicy? = nil
 
     /// Lightweight chat persistence (no tools binary payloads beyond text)
     var messages: [StoredChatMessage] = []

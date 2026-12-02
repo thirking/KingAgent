@@ -56,6 +56,43 @@ enum ThinkingEffort: String, Codable, Hashable, Sendable {
     }
 }
 
+/// Codex `exec` 的沙箱档位。三档都带 `--ask-for-approval never`，不写远端
+/// `~/.codex/config.toml`，也不走 `--trust`、`--yolo` 或审批面板。
+/// 缺省（旧 tree.json、字段还没写上）按「项目内可写（含网络）」处理。
+enum CodexSandboxPolicy: String, Codable, Hashable, Sendable, CaseIterable {
+    /// 新 Codex 对话，以及还没写入档位的旧对话。
+    static let defaultPolicy: CodexSandboxPolicy = .workspaceWrite
+
+    case workspaceWrite = "workspace-write"
+    case fullAccess = "danger-full-access"
+    case readOnly = "read-only"
+
+    var title: String {
+        switch self {
+        case .workspaceWrite: return "项目内可写（含网络）"
+        case .fullAccess: return "完全放开"
+        case .readOnly: return "只读查看"
+        }
+    }
+
+    /// 选择器里的说明：工作区外和受保护路径默认只读。
+    static let explanation = "项目工作区以外的路径，以及 .git、.aws、.codex、.agents 等受保护路径，保持只读。只有切换到「完全放开」才会取消这些限制。"
+
+    /// 拼进 `codex exec` 的参数。`quote` 用 `ShellQuoting.quote` 或 `psQuote`，
+    /// 让 `-c` 的值在 POSIX 和 PowerShell 里都是一个词。
+    func execArguments(quote: (String) -> String) -> String {
+        switch self {
+        case .workspaceWrite:
+            return " --sandbox workspace-write --ask-for-approval never -c "
+                + quote("sandbox_workspace_write.network_access=true")
+        case .fullAccess:
+            return " --sandbox danger-full-access --ask-for-approval never"
+        case .readOnly:
+            return " --sandbox read-only --ask-for-approval never"
+        }
+    }
+}
+
 struct ToolCallRecord: Identifiable, Hashable, Sendable {
     var id = UUID()
     /// Claude's `tool_use` id, so a `tool_result` lands on the call that issued it

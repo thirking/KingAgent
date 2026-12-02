@@ -409,6 +409,7 @@ struct ChatView: View {
     @State private var previewImage: AttachedImage?
     @State private var showModelPicker = false
     @State private var showEffortPicker = false
+    @State private var showSandboxPicker = false
     @State private var modelQuery = ""
     /// 点了「回退文件到此处」的那条用户消息，确认后才真正执行——它会改远端文件并重启会话。
     @State private var rewindFilesTarget: ChatMessage.ID?
@@ -918,6 +919,9 @@ struct ChatView: View {
 
                     chatModelButton
                     thinkingEffortButton
+                    if session.chatAgentKind == .codex {
+                        codexSandboxButton
+                    }
                     sendButton
                 }
                 .padding(.horizontal, 10)
@@ -1009,6 +1013,34 @@ struct ChatView: View {
             }
         }
         .onChange(of: session.selectedConversationID) { _, _ in showEffortPicker = false }
+    }
+
+    private var codexSandboxButton: some View {
+        Button {
+            showSandboxPicker.toggle()
+        } label: {
+            Label(session.chatCodexSandbox.title, systemImage: "shield")
+                .font(.callout)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 28)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help(CodexSandboxPolicy.explanation)
+        .accessibilityLabel("沙箱")
+        .accessibilityValue(session.chatCodexSandbox.title)
+        .disabled(agentRunning || session.isPreparingConversation)
+        .popover(isPresented: $showSandboxPicker, arrowEdge: .bottom) {
+            if let conversationID = session.selectedConversationID {
+                ChatSandboxPicker(selection: session.chatCodexSandbox) { policy in
+                    session.selectCodexSandbox(policy, for: conversationID)
+                    showSandboxPicker = false
+                }
+                .id(conversationID)
+            }
+        }
+        .onChange(of: session.selectedConversationID) { _, _ in showSandboxPicker = false }
     }
 
     private func chooseImageFiles() {
@@ -1145,6 +1177,40 @@ private struct ChatModelPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct ChatSandboxPicker: View {
+    let selection: CodexSandboxPolicy
+    let choose: (CodexSandboxPolicy) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(CodexSandboxPolicy.allCases, id: \.self) { policy in
+                Button {
+                    choose(policy)
+                } label: {
+                    HStack {
+                        Text(policy.title)
+                        Spacer()
+                        if selection == policy {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
+            Text(CodexSandboxPolicy.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: 320, alignment: .leading)
     }
 }
 

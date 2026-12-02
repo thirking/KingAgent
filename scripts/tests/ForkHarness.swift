@@ -189,7 +189,9 @@ struct ForkHarness {
         precondition(partial.messages.map(\.text) == ["早"])
         precondition(partial.forkNote?.contains("targetPromptIndex") == true, "未验证的按点裁剪必须写明")
 
-        let codex = sample(kind: .codex, title: "Codex", session: nil)
+        var codex = sample(kind: .codex, title: "Codex", session: nil)
+        codex.codexSandbox = .readOnly
+        codex.thinkingEffort = .low
         let forked = try ConversationFork.make(
             source: codex,
             messages: [user("记住暗号", id: nil), ChatMessage(role: .assistant, text: "青鸟")],
@@ -202,6 +204,8 @@ struct ForkHarness {
         precondition(forked.forkSourceSessionID == nil)
         precondition(forked.forkNote?.contains("codex exec fork") == true)
         precondition(forked.forkNote?.contains("不保存会话 id") == true)
+        precondition(forked.codexSandbox == .readOnly, "分叉应保留 Codex 沙箱档位")
+        precondition(forked.thinkingEffort == .low)
 
         let empty = try ConversationFork.make(
             source: codex, messages: [], subagents: [], through: nil, busy: false

@@ -280,12 +280,15 @@ final class HostStore: ObservableObject {
 
     @discardableResult
     func createConversation(hostID: UUID, projectID: UUID, agentKind: AgentKind, title: String = "新对话") -> ConversationItem {
-        let item = ConversationItem(
+        var item = ConversationItem(
             hostID: hostID,
             projectID: projectID,
             title: title,
             agentKind: agentKind
         )
+        if agentKind == .codex {
+            item.codexSandbox = .defaultPolicy
+        }
         conversations.append(item)
         expandedHostIDs.insert(hostID)
         expandedProjectIDs.insert(projectID)

@@ -45,6 +45,10 @@ enum ConversationExport {
         if let effort = conversation.thinkingEffort {
             lines.append("- 思考：\(effort.title)")
         }
+        if conversation.agentKind == .codex {
+            let policy = conversation.codexSandbox ?? .defaultPolicy
+            lines.append("- 沙箱：\(policy.title)")
+        }
         lines.append("- 创建：\(stamp(conversation.createdAt))")
         lines.append("- 更新：\(stamp(conversation.updatedAt))")
         if let recap = conversation.recap, !recap.isEmpty {

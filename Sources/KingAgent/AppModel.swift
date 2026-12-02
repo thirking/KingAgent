@@ -254,6 +254,11 @@ final class SessionController: ObservableObject {
     var chatThinkingEffort: ThinkingEffort? {
         selectedConversationID.flatMap { store?.conversation(id: $0)?.thinkingEffort }
     }
+    /// 当前对话的 Codex 沙箱。没写过的旧对话显示默认档「项目内可写（含网络）」。
+    var chatCodexSandbox: CodexSandboxPolicy {
+        let stored = selectedConversationID.flatMap { store?.conversation(id: $0)?.codexSandbox }
+        return stored ?? .defaultPolicy
+    }
 
     func selectChatModel(_ modelID: String?, for conversationID: UUID) {
         guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
@@ -274,6 +279,18 @@ final class SessionController: ObservableObject {
         conversation.thinkingEffort = effort
         store.updateConversation(conversation)
     }
+
+    func selectCodexSandbox(_ policy: CodexSandboxPolicy, for conversationID: UUID) {
+        guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
+              agentKind == .codex,
+              let store, var conversation = store.conversation(id: conversationID),
+              conversation.agentKind == .codex,
+              conversation.codexSandbox != policy else { return }
+        objectWillChange.send()
+        conversation.codexSandbox = policy
+        store.updateConversation(conversation)
+    }
+
     /// 当前这一轮处理的开始时刻。`streamBuffer` 会在回合中途被替换、落后台又重建，
     /// 不能靠它携带计时起点，所以单独存一份；回合结束时按它给首条消息打上完成时刻。
     private var turnStartedAt: Date?
@@ -1608,6 +1625,7 @@ final class SessionController: ObservableObject {
         let conversation = store?.conversation(id: conversationID)
         let modelID = conversation?.magpieModelID
         let effort = conversation?.thinkingEffort
+        let sandbox = kind == .codex ? conversation?.codexSandbox : nil
         let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
         let nativeFork = conversation.flatMap { ConversationFork.nativeRequest(for: $0) }
         let forkWasPending = conversation?.forkPending == true
@@ -1620,7 +1638,10 @@ final class SessionController: ObservableObject {
         }
         do {
             if kind == .codex {
-                try await bridge.runOnce(prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                try await bridge.runOnce(
+                    prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort,
+                    sandbox: sandbox, onEvent: onEvent
+                )
                 if forkWasPending { completeFork(conversationID: conversationID, sessionID: nil) }
             } else {
                 try Task.checkCancellation()

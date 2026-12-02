@@ -346,6 +346,7 @@ actor AgentBridge {
         workdir: String? = nil,
         modelID: String? = nil,
         effort: ThinkingEffort? = nil,
+        sandbox: CodexSandboxPolicy? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -357,7 +358,7 @@ actor AgentBridge {
         unmeasuredChars = 0
         codexDiagnostics.removeAll()
         codexReportedFailure = false
-        let cmd = try await buildOneShotCommand(prompt: prompt, modelID: modelID, effort: effort)
+        let cmd = try await buildOneShotCommand(prompt: prompt, modelID: modelID, effort: effort, sandbox: sandbox)
         try checkRun(runID)
         let command = RemoteAgentProcess.launchCommand(cmd, id: runID, kind: await ssh.shellKind)
         let proc = try await ssh.makeExecProcess(command, cwd: resolveWorkdir(workdir), forceTTY: false)
@@ -366,6 +367,7 @@ actor AgentBridge {
         let stderr = Pipe()
         proc.standardOutput = stdout
         proc.standardError = stderr
+        // 单次调用不读 stdin。Codex 三档都是 `--ask-for-approval never`，没有确认可读。
         proc.standardInput = FileHandle.nullDevice
         try proc.run()
         process = proc
@@ -620,10 +622,12 @@ actor AgentBridge {
         }
     }
 
-    private func buildOneShotCommand(prompt: String, modelID: String?, effort: ThinkingEffort?) async throws -> String {
+    private func buildOneShotCommand(
+        prompt: String, modelID: String?, effort: ThinkingEffort?, sandbox: CodexSandboxPolicy? = nil
+    ) async throws -> String {
         let kind = await ssh.shellKind
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
-        let selection = try await launchOptions(modelID: modelID, effort: effort, kind: kind)
+        let selection = try await launchOptions(modelID: modelID, effort: effort, sandbox: sandbox, kind: kind)
         switch agentKind {
         case .claude:
             return selection.environment + "claude -p --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
@@ -633,18 +637,24 @@ actor AgentBridge {
         case .codex:
             // Without `--json`, exec writes only the final message to stdout and hides
             // command, patch, and MCP activity on stderr. The UI then looks like a model
-            // that never calls tools.
+            // that never calls tools. Sandbox flags ride in `selection.arguments`.
             return "codex exec --json --skip-git-repo-check" + selection.arguments + " -- " + q
         }
     }
 
     private func launchOptions(
-        modelID: String?, effort: ThinkingEffort?, kind: RemoteShellKind
+        modelID: String?, effort: ThinkingEffort?, sandbox: CodexSandboxPolicy? = nil, kind: RemoteShellKind
     ) async throws -> (environment: String, arguments: String) {
         guard effort?.isSupported(by: agentKind) != false else {
             throw SSHError.processFailed("\(agentKind.displayName) 不支持所选思考强度")
         }
         let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
+        // Codex 才附加沙箱。nil 用默认档，避免旧对话漏掉 `--sandbox` 而落到远端 config.toml。
+        func finish(_ environment: String, _ arguments: String) -> (environment: String, arguments: String) {
+            guard agentKind == .codex else { return (environment, arguments) }
+            let policy = sandbox ?? .defaultPolicy
+            return (environment, arguments + policy.execArguments(quote: quote))
+        }
         var environment = ""
         var arguments = ""
         if let effort {
@@ -658,8 +668,8 @@ actor AgentBridge {
                 arguments = " -c " + quote("model_reasoning_effort=\"\(effort.rawValue)\"")
             }
         }
-        guard let id = modelID else { return (environment, arguments) }
-        if agentKind == .grok { return ("", arguments + " --model " + quote("magpie/" + id)) }
+        guard let id = modelID else { return finish(environment, arguments) }
+        if agentKind == .grok { return finish("", arguments + " --model " + quote("magpie/" + id)) }
         let magpie = Magpie(ssh: ssh)
         let gateway = try await magpie.localGateway()
         if agentKind == .claude {
@@ -673,7 +683,7 @@ actor AgentBridge {
                     ? "$env:CLAUDE_CODE_MODEL_CAPABILITIES = \(quote(capabilities)); "
                     : "export CLAUDE_CODE_MODEL_CAPABILITIES=\(quote(capabilities)); "
             }
-            return (environment, arguments + " --model " + quote(settings.model))
+            return finish(environment, arguments + " --model " + quote(settings.model))
         }
         let base = gateway.appending(path: "v1").absoluteString
         let catalog = gateway.appending(path: "v1/codex/models").absoluteString
@@ -681,7 +691,7 @@ actor AgentBridge {
         model_providers.magpie={name="magpie",base_url="\(base)",model_catalog_url="\(catalog)",wire_api="responses",supports_websockets=false,experimental_bearer_token="magpie-codex",http_headers={"x-openai-actor-authorization"="magpie"}}
         """
         arguments += " -c " + quote("model_provider=\"magpie\"") + " -c " + quote(provider) + " --model " + quote(id)
-        return ("", arguments)
+        return finish("", arguments)
     }
 
     // MARK: - Output handling

@@ -285,6 +285,7 @@ struct AgentStopHarness {
         try await verifySlashCommandWorkspaces(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyGrokMagpieReload(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyChatModelLaunch(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyCodexSandboxModes(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyMagpieCommitMessage(ssh: ssh)
 
         try await verifyQuitStopsAgents(profile: profile, fixture: fixture)
@@ -299,10 +300,12 @@ struct AgentStopHarness {
             let powershellBridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
             try await verifyStop(bridge: powershellBridge, ssh: ssh, kind: .codex, fixture: fixture)
             try await verifyCodexModel(ssh: ssh, profile: profile, fixture: fixture)
+            try await verifyCodexSandboxModes(ssh: ssh, profile: profile, fixture: fixture)
             try await verifyMagpieCommitMessage(ssh: ssh)
             print("PASS: PowerShell 命令引用正确，跳过假 python 解释器")
         }
 
+        try await verifyCodexSandboxPersistence()
         await ssh.cleanup()
     }
 
@@ -412,6 +415,10 @@ struct AgentStopHarness {
         precondition(args.contains("--json"), "Codex 必须用 --json，否则工具调用只留在 stderr")
         precondition(args.contains(#"model_reasoning_effort="high""#))
         precondition(args.contains { $0.contains("http://127.0.0.1:47321/v1") })
+        precondition(containsSequence(args, [
+            "--sandbox", "workspace-write", "--ask-for-approval", "never", "-c",
+            "sandbox_workspace_write.network_access=true",
+        ]), "未指定档位时应使用项目内可写")
         try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }
         let failureErrors = await events.errors
         precondition(failureErrors == ["选定模型不可用"])
@@ -432,6 +439,7 @@ struct AgentStopHarness {
         let switched = try launchArguments(.claude, in: fixture)
         precondition(switched.contains("test/next[1m]") && switched.contains("--resume"))
         precondition(switched.contains("--effort") && switched.contains("low"))
+        precondition(!switched.contains("--sandbox"), "Claude 不应带上 Codex 沙箱参数")
         try await claude.start(modelID: "test/next", effort: .high) { _ in }
         let effortOnly = try launchArguments(.claude, in: fixture)
         precondition(effortOnly.contains("high") && effortOnly.contains("--resume"))
@@ -445,12 +453,176 @@ struct AgentStopHarness {
         try await grok.start(workdir: fixture.path, modelID: "test/picked", effort: .high) { _ in }
         let args = try launchArguments(.grok, in: fixture)
         precondition(args.contains("magpie/test/picked") && args.contains("--reasoning-effort") && args.contains("high"))
+        precondition(!args.contains("--sandbox"), "Grok 不应带上 Codex 沙箱参数")
         try await grok.start(workdir: fixture.path, modelID: "test/picked") { _ in }
         let updates = try String(contentsOf: fixture.appendingPathComponent("grok.settings"), encoding: .utf8)
         let lastUpdate = try JSONDecoder().decode([String: String].self, from: Data(updates.split(whereSeparator: \.isNewline).last!.utf8))
         precondition(lastUpdate["configId"] == "reasoning_effort" && lastUpdate["value"] == "low")
         await grok.stop()
         print("PASS: 三种 Agent 应用聊天模型和思考强度，Grok 能恢复默认强度")
+    }
+
+    static func containsSequence(_ args: [String], _ expected: [String]) -> Bool {
+        guard !expected.isEmpty, args.count >= expected.count else { return false }
+        for start in 0...(args.count - expected.count) {
+            if Array(args[start..<(start + expected.count)]) == expected { return true }
+        }
+        return false
+    }
+
+    /// 三种沙箱都走 `codex exec`，并和 Magpie 的 `-c` / `--model`、推理强度叠在一起。
+    static func verifyCodexSandboxModes(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        precondition(
+            CodexSandboxPolicy.workspaceWrite.execArguments(quote: ShellQuoting.quote)
+                == " --sandbox workspace-write --ask-for-approval never -c 'sandbox_workspace_write.network_access=true'"
+        )
+        precondition(
+            CodexSandboxPolicy.workspaceWrite.execArguments(quote: ShellQuoting.psQuote)
+                == " --sandbox workspace-write --ask-for-approval never -c 'sandbox_workspace_write.network_access=true'"
+        )
+        precondition(
+            CodexSandboxPolicy.fullAccess.execArguments(quote: ShellQuoting.psQuote)
+                == " --sandbox danger-full-access --ask-for-approval never"
+        )
+        precondition(
+            CodexSandboxPolicy.readOnly.execArguments(quote: ShellQuoting.quote)
+                == " --sandbox read-only --ask-for-approval never"
+        )
+        precondition(!CodexSandboxPolicy.fullAccess.execArguments(quote: ShellQuoting.quote).contains("--yolo"))
+        precondition(!CodexSandboxPolicy.fullAccess.execArguments(quote: ShellQuoting.quote).contains("--trust"))
+        let note = CodexSandboxPolicy.explanation
+        for token in [".git", ".aws", ".codex", ".agents", "完全放开"] {
+            precondition(note.contains(token), "沙箱说明缺少 \(token)")
+        }
+
+        let modes: [(CodexSandboxPolicy, [String], String)] = [
+            (.workspaceWrite, [
+                "--sandbox", "workspace-write", "--ask-for-approval", "never", "-c",
+                "sandbox_workspace_write.network_access=true",
+            ], "workspace"),
+            (.fullAccess, [
+                "--sandbox", "danger-full-access", "--ask-for-approval", "never",
+            ], "full"),
+            (.readOnly, [
+                "--sandbox", "read-only", "--ask-for-approval", "never",
+            ], "read-only"),
+        ]
+        let codex = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
+        for (policy, expected, label) in modes {
+            try await codex.runOnce(
+                prompt: "sandbox-\(label)", modelID: "test/codex", effort: .high, sandbox: policy
+            ) { _ in }
+            let args = try launchArguments(.codex, in: fixture)
+            precondition(args.first == "exec", args.joined(separator: " "))
+            precondition(args.contains("--json") && args.contains("--skip-git-repo-check"))
+            precondition(containsSequence(args, expected), "\(label) 参数不完整: \(args)")
+            precondition(args.contains(#"model_reasoning_effort="high""#), "思考强度应和沙箱一起保留")
+            precondition(args.contains(#"model_provider="magpie""#"))
+            precondition(args.contains("--model") && args.contains("test/codex"))
+            precondition(args.contains { $0.contains("model_providers.magpie=") && $0.contains("http://127.0.0.1:47321/v1") })
+            let sandboxAt = args.firstIndex(of: "--sandbox")
+            let modelAt = args.firstIndex(of: "--model")
+            let effortAt = args.firstIndex(where: { $0.contains("model_reasoning_effort=") })
+            precondition(sandboxAt != nil && modelAt != nil && effortAt != nil && sandboxAt! > modelAt! && sandboxAt! > effortAt!,
+                         "沙箱参数应接在 Magpie 和思考强度之后")
+            for banned in ["--trust", "--yolo", "on-request", "untrusted", "--add-dir"] {
+                precondition(!args.contains(banned), "不应出现 \(banned)")
+            }
+            precondition(args.filter { $0 == "--ask-for-approval" }.count == 1)
+            precondition(args.filter { $0 == "never" }.count == 1)
+            precondition(args.contains("sandbox-\(label)"))
+            if policy != .workspaceWrite {
+                precondition(!args.contains("workspace-write"))
+                precondition(!args.contains { $0.contains("network_access") })
+            }
+            if policy != .fullAccess {
+                precondition(!args.contains("danger-full-access"))
+                precondition(!args.contains("--yolo"))
+            }
+            if policy != .readOnly {
+                precondition(!args.contains("read-only"))
+            }
+        }
+
+        // 不传档位时仍是默认的项目内可写，并且没有模型时不带 Magpie 的 -c。
+        let bare = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
+        let pidsURL = fixture.appendingPathComponent("codex.pids")
+        try? FileManager.default.removeItem(at: pidsURL)
+        let task = Task { try await bare.runOnce(prompt: "bare-sandbox") { _ in } }
+        var bareArgs: [String] = []
+        for _ in 0..<150 {
+            if let args = try? launchArguments(.codex, in: fixture),
+               args.contains("bare-sandbox"),
+               FileManager.default.fileExists(atPath: pidsURL.path) {
+                bareArgs = args
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        _ = await bare.stop()
+        _ = try? await task.value
+        try await Task.sleep(for: .milliseconds(180))
+        precondition(bareArgs.contains("bare-sandbox"), "未写上默认沙箱的启动参数")
+        precondition(containsSequence(bareArgs, modes[0].1))
+        precondition(!bareArgs.contains("--model"))
+        precondition(!bareArgs.contains { $0.contains("model_provider=") })
+        try assertNoProcesses(kind: .codex, fixture: fixture)
+        print("PASS: Codex 三种沙箱与 Magpie -c 同时生效")
+    }
+
+    @MainActor
+    static func verifyCodexSandboxPersistence() throws {
+        let store = isolatedStore()
+        // 不用验收夹具的目录：打开对话会在后台连一次 SSH，不能去碰还在用的 fixture。
+        let host = HostProfile(
+            name: "sandbox", host: "unused", user: "test",
+            remotePath: "/tmp/kingagent-sandbox-\(UUID().uuidString)"
+        )
+        store.upsert(host)
+        let project = store.upsertProject(ProjectItem(hostID: host.id, name: "sandbox", remotePath: host.remotePath))
+        let created = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex, title: "Codex")
+        let other = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex, title: "另一个")
+        let claude = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .claude, title: "Claude")
+        precondition(created.codexSandbox == .workspaceWrite, "新 Codex 对话默认项目内可写")
+        precondition(other.codexSandbox == .workspaceWrite)
+        precondition(claude.codexSandbox == nil, "非 Codex 对话不写沙箱档位")
+
+        let old = """
+        {"id":"55555555-5555-4555-8555-555555555555","hostID":"\(host.id.uuidString)","projectID":"\(project.id.uuidString)","title":"旧 Codex","agentKind":"codex","createdAt":750000000,"updatedAt":750000000,"messages":[]}
+        """
+        let legacy = try JSONDecoder().decode(ConversationItem.self, from: Data(old.utf8))
+        precondition(legacy.codexSandbox == nil, "旧 tree.json 缺字段时必须解成 nil")
+        precondition(legacy.agentKind == .codex)
+
+        store.conversations.append(legacy)
+        let controller = SessionController()
+        controller.selectConversation(id: created.id, store: store)
+        precondition(controller.chatAgentKind == .codex)
+        precondition(controller.chatCodexSandbox == .workspaceWrite, "未改过的对话显示默认档")
+        controller.selectCodexSandbox(.readOnly, for: other.id)
+        precondition(store.conversation(id: other.id)?.codexSandbox == .workspaceWrite, "不能改到没选中的对话")
+        controller.selectCodexSandbox(.fullAccess, for: created.id)
+        precondition(controller.chatCodexSandbox == .fullAccess)
+        controller.selectChatModel("test/codex", for: created.id)
+        precondition(controller.chatModelID == "test/codex")
+        precondition(controller.chatThinkingEffort == nil, "换模型仍应清掉思考强度")
+        precondition(controller.chatCodexSandbox == .fullAccess, "换模型不应清掉沙箱")
+        let saved = try ConversationExport.jsonData(store.conversation(id: created.id)!)
+        let roundTrip = try JSONDecoder().decode(ConversationItem.self, from: saved)
+        precondition(roundTrip.codexSandbox == .fullAccess)
+        precondition(ConversationExport.markdown(roundTrip).contains("沙箱：完全放开"))
+
+        controller.selectConversation(id: other.id, store: store)
+        precondition(controller.chatCodexSandbox == .workspaceWrite, "对话之间不能串用沙箱")
+        controller.selectCodexSandbox(.readOnly, for: other.id)
+        controller.selectConversation(id: created.id, store: store)
+        precondition(controller.chatCodexSandbox == .fullAccess, "切回应恢复这则对话自己的沙箱")
+        precondition(store.conversation(id: other.id)?.codexSandbox == .readOnly)
+        controller.selectConversation(id: legacy.id, store: store)
+        precondition(controller.chatAgentKind == .codex, "旧记录应能作为 Codex 对话打开")
+        precondition(store.conversation(id: legacy.id)?.codexSandbox == nil)
+        precondition(controller.chatCodexSandbox == .workspaceWrite, "旧对话没写档位时界面按默认档显示")
+        print("PASS: Codex 沙箱按对话保存，旧记录仍可解码")
     }
 
     /// `codex exec --json` 的线程事件。工具调用必须变成工具卡，协议行不能刷进聊天。

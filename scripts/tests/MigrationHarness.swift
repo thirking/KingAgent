@@ -33,6 +33,7 @@ struct MigrationHarness {
         precondition(original.conversations[0].messages.contains { $0.text.contains("LEGACY_BODY_TOKEN") })
         precondition(original.conversations[1].id == minimalID)
         precondition(original.conversations[1].messages.contains { $0.text == "LEGACY_MINIMAL_TOKEN" })
+        precondition(original.conversations.allSatisfy { $0.codexSandbox == nil }, "旧 tree.json 没有沙箱字段，解出来必须是 nil")
 
         let store = HostStore(directory: root)
         try require(store.saveError == nil, "迁移不应报错：\(store.saveError ?? "")")
