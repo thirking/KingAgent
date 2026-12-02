@@ -5,8 +5,8 @@ import AppKit
 /// `scripts/package_app.sh` 会解析下面两行字面量写入安装包 Info.plist，请保持 `"x.y.z"` 和 `"整数"` 这种写法。
 enum AppInfo {
     static let name = "KingAgent"
-    static let version = "1.1.1"
-    static let build = "3"
+    static let version = "1.1.2"
+    static let build = "4"
     static var versionString: String { "v\(version) (\(build))" }
 }
 
