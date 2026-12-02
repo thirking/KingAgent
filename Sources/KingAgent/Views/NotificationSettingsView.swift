@@ -24,7 +24,6 @@ struct NotificationSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(24)
-        .frame(width: 380, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

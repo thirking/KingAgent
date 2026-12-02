@@ -157,7 +157,7 @@ private final class TerminalEmulatorStore {
             existing.terminalDelegate = delegate
             return existing
         }
-        let view = STTerminalView(
+        let view = AppTerminalView(
             frame: .zero,
             font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         )
@@ -258,5 +258,29 @@ private struct TerminalEmulator: NSViewRepresentable {
         nonisolated func scrolled(source: STTerminalView, position: Double) {}
 
         nonisolated func rangeChanged(source: STTerminalView, startY: Int, endY: Int) {}
+    }
+}
+
+/// 带 Command 的键先走窗口的 `performKeyEquivalent`，然后才到菜单。SwiftTerm 1.20 不拦截这些键，
+/// 所以菜单会抢走。只有这个视图自己是第一响应者、且远端协商了键盘增强协议时，才把键交给
+/// `keyDown` 并拦下菜单。没协商时 Command 组合键本来就不会送进 shell，菜单命令保持可用。
+final class AppTerminalView: STTerminalView {
+    private static var routing = false
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if Self.routing { return super.performKeyEquivalent(with: event) }
+        guard yieldsToTerminal(event) else { return super.performKeyEquivalent(with: event) }
+        Self.routing = true
+        keyDown(with: event)
+        Self.routing = false
+        return true
+    }
+
+    private func yieldsToTerminal(_ event: NSEvent) -> Bool {
+        guard AppCommandShortcuts.matches(event) else { return false }
+        guard let responder = window?.firstResponder else { return false }
+        let focused = responder === self || (responder as? NSView)?.isDescendant(of: self) == true
+        guard focused, let model = terminal, !model.keyboardEnhancementFlags.isEmpty else { return false }
+        return true
     }
 }

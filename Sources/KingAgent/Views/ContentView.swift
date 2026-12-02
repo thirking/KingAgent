@@ -97,6 +97,7 @@ struct ContentView: View {
     @ObservedObject private var root = AppRoot.shared
     @ObservedObject private var store = AppRoot.shared.store
     @ObservedObject private var session = AppRoot.shared.session
+    @ObservedObject private var commands = AppCommandCenter.shared
     @State private var showTerminal = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     /// 环境信息展示档。默认按「很宽 / 旧布局」处理，避免首帧先闪收起按钮或把正文往左推。
@@ -177,6 +178,22 @@ struct ContentView: View {
             session.bind(store: store)
             // 从别的应用切回来时远端可能已经被改过，面板要跟上。
             session.startObservingAppActivation()
+            commands.sidebarCollapsed = columnVisibility == .detailOnly
+        }
+        .onChange(of: columnVisibility) { _, value in
+            commands.sidebarCollapsed = value == .detailOnly
+        }
+        .onChange(of: commands.sidebarToggleNonce) { _, _ in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+            }
+        }
+        .overlay {
+            if commands.quickSwitcherPresented {
+                QuickSwitcher(store: store, session: session)
+            } else if commands.cheatSheetPresented {
+                ShortcutCheatSheet()
+            }
         }
         // 窗口宽度（含侧栏、inspector）：>1800 走旧布局，缩到 1800 起走剩余轨道。
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -228,7 +245,8 @@ struct ContentView: View {
                     session: session,
                     store: store,
                     projectName: store.project(id: conv.projectID)?.name ?? "",
-                    trailingReserve: envChrome.trailingReserve
+                    trailingReserve: envChrome.trailingReserve,
+                    focusComposerNonce: commands.focusComposerNonce
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // 悬浮在滚动层之上：ScrollView 仍铺满详情栏，滚动条贴右缘。

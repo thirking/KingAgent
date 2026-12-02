@@ -55,12 +55,10 @@ struct KingAgentApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
-        }
+        .commands { KingAgentCommands() }
 
         Settings {
-            NotificationSettingsView()
+            SettingsView()
         }
     }
 }

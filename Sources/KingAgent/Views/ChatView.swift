@@ -59,6 +59,7 @@ struct ComposerEditor: NSViewRepresentable {
     var onSlashMoveDown: () -> Void = {}
     var onSlashConfirm: () -> Void = {}
     var onSlashCancel: () -> Void = {}
+    var focusNonce: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -117,12 +118,20 @@ struct ComposerEditor: NSViewRepresentable {
         }
         context.coordinator.reportContentHeight(of: textView)
         textView.isEditable = isEditable
+        guard context.coordinator.appliedFocusNonce != focusNonce else { return }
+        context.coordinator.appliedFocusNonce = focusNonce
+        guard focusNonce > 0 else { return }
+        DispatchQueue.main.async { [weak scrollView] in
+            guard let scrollView, let textView = scrollView.documentView as? NSTextView else { return }
+            scrollView.window?.makeFirstResponder(textView)
+        }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerEditor
         private var lastReportedHeight: CGFloat = 0
+        var appliedFocusNonce = 0
 
         init(_ parent: ComposerEditor) {
             self.parent = parent
@@ -365,6 +374,8 @@ struct ChatView: View {
     /// 右侧悬浮环境面板占掉的宽度。滚动条要贴着详情栏右缘，所以 ScrollView 仍铺满，
     /// 只把正文列、输入框在剩余轨道里居中（左右留白等宽）。
     var trailingReserve: CGFloat = 0
+    /// 命令菜单「聚焦输入框」每次加一。0 表示还没人要求聚焦，避免一出现就抢走终端焦点。
+    var focusComposerNonce: Int = 0
     @State private var previewImage: AttachedImage?
     @State private var showModelPicker = false
     @State private var showEffortPicker = false
@@ -832,7 +843,8 @@ struct ChatView: View {
                     onSlashMoveUp: { moveSlashSelection(-1) },
                     onSlashMoveDown: { moveSlashSelection(1) },
                     onSlashConfirm: { confirmSlashCommand() },
-                    onSlashCancel: { session.composerText = "" }
+                    onSlashCancel: { session.composerText = "" },
+                    focusNonce: focusComposerNonce
                 )
                 .font(.body)
                 // 空框只占一行的高度，随文字长到 120pt 为止；附件条在框内另占高度。

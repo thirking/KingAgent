@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
 /// Nested tree so expand can height-clip; conversation rows are the only selection.
+/// 搜索按标题和消息内容过滤全部项目；查询非空时强制展开命中路径，不改用户自己的折叠状态。
 struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
@@ -11,6 +12,7 @@ struct SidebarView: View {
 
     /// Collapses the whole host section from the「主机」header row.
     @State private var hostsSectionExpanded = true
+    @State private var searchText = ""
     private static let expandAnimation = Animation.easeInOut(duration: 0.22)
     private static let rowHeight: CGFloat = 32
     /// Matches the「主机」header's 12pt inset minus the 4pt label pad, so icons
@@ -19,12 +21,21 @@ struct SidebarView: View {
     private static let edgeInset: CGFloat = 8
 
     var body: some View {
+        let matching = searchHits
         VStack(spacing: 0) {
             brandHeader
+            searchField(matching: matching)
             hostsSectionHeader
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if store.hosts.isEmpty {
+                    if isSearching, matching.isEmpty {
+                        Text("没有匹配的对话")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 8)
+                    } else if store.hosts.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("还没有主机")
                                 .font(.callout)
@@ -35,15 +46,16 @@ struct SidebarView: View {
                         .padding(.horizontal, 8)
                         .padding(.top, 12)
                         .padding(.bottom, 4)
-                    }
-                    ForEach(store.hosts) { host in
-                        hostSubtree(host)
+                    } else {
+                        ForEach(visibleHosts(matching: matching)) { host in
+                            hostSubtree(host, matching: matching)
+                        }
                     }
                 }
                 .padding(.horizontal, Self.edgeInset)
                 .padding(.bottom, 8)
                 .containerRelativeFrame(.horizontal, alignment: .topLeading)
-                .clipReveal(isExpanded: hostsSectionExpanded)
+                .clipReveal(isExpanded: hostsSectionExpanded || isSearching)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -114,7 +126,7 @@ struct SidebarView: View {
                         .padding(.horizontal, 4)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10))
-                        .rotationEffect(.degrees(hostsSectionExpanded ? 90 : 0))
+                        .rotationEffect(.degrees((hostsSectionExpanded || isSearching) ? 90 : 0))
                 }
                 .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
@@ -142,44 +154,44 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func hostSubtree(_ host: HostProfile) -> some View {
+    private func hostSubtree(_ host: HostProfile, matching: [UUID: ConversationSearch.Hit]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             hostLabel(host)
             VStack(alignment: .leading, spacing: 0) {
-                let projects = store.projects(hostID: host.id)
+                let projects = visibleProjects(hostID: host.id, matching: matching)
                 if projects.isEmpty {
                     newConversationButton(leading: 28) {
                         session.openNewConversationSheet(hostID: host.id)
                     }
                 } else {
                     ForEach(projects) { project in
-                        projectSubtree(project)
+                        projectSubtree(project, matching: matching)
                     }
                 }
             }
-            .clipReveal(isExpanded: store.expandedHostIDs.contains(host.id))
+            .clipReveal(isExpanded: hostIsOpen(host.id))
         }
         .padding(.horizontal, 8)
     }
 
     @ViewBuilder
-    private func projectSubtree(_ project: ProjectItem) -> some View {
+    private func projectSubtree(_ project: ProjectItem, matching: [UUID: ConversationSearch.Hit]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             projectLabel(project)
                 .padding(.leading, 24)
             VStack(alignment: .leading, spacing: 0) {
-                let convs = store.conversations(projectID: project.id)
+                let convs = visibleConversations(projectID: project.id, matching: matching)
                 if convs.isEmpty {
                     newConversationButton(leading: 28) {
                         session.openNewConversationSheet(hostID: project.hostID, projectID: project.id)
                     }
                 } else {
                     ForEach(convs) { conv in
-                        conversationItem(conv)
+                        conversationItem(conv, snippet: isSearching ? matching[conv.id]?.snippet : nil)
                     }
                 }
             }
-            .clipReveal(isExpanded: store.expandedProjectIDs.contains(project.id))
+            .clipReveal(isExpanded: projectIsOpen(project.id))
         }
     }
 
@@ -211,12 +223,16 @@ struct SidebarView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func conversationItem(_ conv: ConversationItem) -> some View {
+    private func conversationItem(_ conv: ConversationItem, snippet: String?) -> some View {
         let selected = session.selectedConversationID == conv.id
         return Button {
+            if isSearching {
+                store.expandedHostIDs.insert(conv.hostID)
+                store.expandedProjectIDs.insert(conv.projectID)
+            }
             session.selectConversation(id: conv.id, store: store)
         } label: {
-            conversationRow(conv, selected: selected)
+            conversationRow(conv, selected: selected, snippet: snippet)
                 .padding(.leading, 48)
                 .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
                 .background {
@@ -364,7 +380,7 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func conversationRow(_ conv: ConversationItem, selected: Bool) -> some View {
+    private func conversationRow(_ conv: ConversationItem, selected: Bool, snippet: String?) -> some View {
         HStack(alignment: .center, spacing: 6) {
             AgentKindIcon(kind: conv.agentKind)
                 // Selected sidebar rows are accent-filled; blue-on-blue vanishes.
@@ -376,12 +392,21 @@ struct SidebarView: View {
                     .foregroundStyle(selected ? Color.white.opacity(0.9) : Color.secondary)
                     .help("从父对话分叉，与父对话共享工作目录")
             }
-            Text(conv.title)
-                .font(.callout)
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .padding(.horizontal, 4)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(conv.title)
+                    .font(.callout)
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .padding(.horizontal, 4)
+                    .lineLimit(1)
+                if let snippet, !snippet.isEmpty {
+                    Text(snippet)
+                        .font(.caption2)
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                        .padding(.horizontal, 4)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let attention = session.sidebarAttention(for: conv.id) {
                 ConversationAttentionMark(attention: attention)
             }
@@ -409,6 +434,95 @@ struct SidebarView: View {
                 store.expandedProjectIDs.remove(id)
             } else {
                 store.expandedProjectIDs.insert(id)
+            }
+        }
+    }
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool { !trimmedQuery.isEmpty }
+
+    private var searchHits: [UUID: ConversationSearch.Hit] {
+        guard isSearching else { return [:] }
+        let hits = ConversationSearch.hits(
+            conversations: store.conversations,
+            hosts: store.hosts,
+            projects: store.projects,
+            query: trimmedQuery,
+            live: ConversationSearch.liveCorpus(from: session)
+        )
+        return Dictionary(uniqueKeysWithValues: hits.map { ($0.id, $0) })
+    }
+
+    private func searchField(matching: [UUID: ConversationSearch.Hit]) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            TextField("搜索对话", text: $searchText)
+                .textFieldStyle(.plain)
+                .onSubmit { selectFirstMatch(matching: matching) }
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("清除搜索")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .help("按标题或消息内容搜索全部分对话")
+    }
+
+    private func visibleHosts(matching: [UUID: ConversationSearch.Hit]) -> [HostProfile] {
+        guard isSearching else { return store.hosts }
+        let projectIDs = Set(store.conversations.compactMap { matching[$0.id] != nil ? $0.projectID : nil })
+        let hostIDs = Set(store.projects.filter { projectIDs.contains($0.id) }.map(\.hostID))
+        return store.hosts.filter { hostIDs.contains($0.id) }
+    }
+
+    private func visibleProjects(hostID: UUID, matching: [UUID: ConversationSearch.Hit]) -> [ProjectItem] {
+        let projects = store.projects(hostID: hostID)
+        guard isSearching else { return projects }
+        return projects.filter { project in
+            store.conversations(projectID: project.id).contains { matching[$0.id] != nil }
+        }
+    }
+
+    private func visibleConversations(projectID: UUID, matching: [UUID: ConversationSearch.Hit]) -> [ConversationItem] {
+        let conversations = store.conversations(projectID: projectID)
+        guard isSearching else { return conversations }
+        return conversations.filter { matching[$0.id] != nil }
+    }
+
+    private func hostIsOpen(_ id: UUID) -> Bool {
+        isSearching || store.expandedHostIDs.contains(id)
+    }
+
+    private func projectIsOpen(_ id: UUID) -> Bool {
+        isSearching || store.expandedProjectIDs.contains(id)
+    }
+
+    private func selectFirstMatch(matching: [UUID: ConversationSearch.Hit]) {
+        for host in store.hosts {
+            for project in store.projects(hostID: host.id) {
+                guard let conv = store.conversations(projectID: project.id).first(where: { matching[$0.id] != nil }) else { continue }
+                store.expandedHostIDs.insert(host.id)
+                store.expandedProjectIDs.insert(project.id)
+                session.selectConversation(id: conv.id, store: store)
+                return
             }
         }
     }
