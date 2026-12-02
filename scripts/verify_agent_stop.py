@@ -17,8 +17,10 @@ def main():
         env["KINGAGENT_TEST_POWERSHELL"] = powershell
     source_root = ROOT / "Sources/KingAgent"
     sources = sorted((source_root / "Models").glob("*.swift"))
+    # UpdateChecker reads AppInfo from KingAgentApp.swift. That file is @main,
+    # so this harness cannot compile it; the stop test does not exercise updates.
     sources += sorted(p for p in (source_root / "Services").glob("*.swift")
-                      if p.name != "SSHClient.swift")
+                      if p.name not in {"SSHClient.swift", "UpdateChecker.swift"})
     sources += [source_root / p for p in [
         "AppModel.swift", "Support/ShellQuoting.swift", "Support/ImagePayload.swift",
     ]]

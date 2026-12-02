@@ -64,6 +64,11 @@ jobs:
           fi
 
       - name: Package installer
+        env:
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+          UPDATE_DOWNLOAD_BASE_URL: ${{ vars.UPDATE_DOWNLOAD_BASE_URL }}
+          UPDATE_DMG_URL: ${{ vars.UPDATE_DMG_URL }}
+          PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
         run: scripts/package_app.sh
 
       - name: Publish GitHub Release
@@ -77,9 +82,11 @@ jobs:
           dmg="dist/KingAgent-${version}-macos.dmg"
           sum="${dmg}.sha256"
           notes="dist/RELEASE_NOTES.md"
+          appcast="dist/appcast.json"
           test -f "$dmg"
           test -f "$sum"
           test -f "$notes"
+          test -f "$appcast"
           if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "$tag" ]]; then
             echo "error: tag ${RELEASE_TAG} does not match ${tag}" >&2
             exit 1
@@ -92,13 +99,64 @@ jobs:
             fi
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$dmg" "$sum" --clobber
+            gh release upload "$tag" "$dmg" "$sum" "$appcast" --clobber
             gh release edit "$tag" --notes-file "$notes"
           else
-            gh release create "$tag" "$dmg" "$sum" \
+            gh release create "$tag" "$dmg" "$sum" "$appcast" \
               --title "KingAgent ${tag}" \
               --notes-file "$notes" \
               --target "$GITHUB_SHA"
           fi
           echo "Published ${tag} (${mode})"
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+
+      - name: Publish public update feed
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
+        run: |
+          set -euo pipefail
+          repo="${PUBLIC_RELEASE_REPO:-}"
+          repo="${repo#"${repo%%[![:space:]]*}"}"
+          repo="${repo%"${repo##*[![:space:]]}"}"
+          if [[ -z "$repo" ]]; then
+            echo "note: PUBLIC_RELEASE_REPO is not set; appcast.json stays on the private release."
+            exit 0
+          fi
+          if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "error: PUBLIC_RELEASE_REPO must look like owner/name, found '${repo}'." >&2
+            exit 1
+          fi
+          # A pasted token often carries a trailing newline. Do not print GH_TOKEN.
+          token="${GH_TOKEN:-}"
+          token="${token//$'\r'/}"
+          token="${token//$'\n'/}"
+          export GH_TOKEN="$token"
+          unset token
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "error: PUBLIC_RELEASE_REPO is set but PUBLIC_RELEASE_TOKEN is empty." >&2
+            echo "error: the private release was published; the public feed was not." >&2
+            exit 1
+          fi
+          version="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' Sources/KingAgent/KingAgentApp.swift)"
+          tag="v${version}"
+          dmg="dist/KingAgent-${version}-macos.dmg"
+          sum="${dmg}.sha256"
+          notes="dist/RELEASE_NOTES.md"
+          appcast="dist/appcast.json"
+          test -f "$dmg"
+          test -f "$sum"
+          test -f "$notes"
+          test -f "$appcast"
+          # No --target: the commit exists in this private repo, not in the public one.
+          # The public repo needs a default branch (one commit is enough).
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release upload "$tag" "$dmg" "$sum" "$appcast" --repo "$repo" --clobber
+            gh release edit "$tag" --repo "$repo" --notes-file "$notes"
+          else
+            gh release create "$tag" "$dmg" "$sum" "$appcast" \
+              --repo "$repo" \
+              --title "KingAgent ${tag}" \
+              --notes-file "$notes"
+          fi
+          echo "Public feed: https://github.com/${repo}/releases/latest/download/appcast.json"

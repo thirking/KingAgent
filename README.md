@@ -118,7 +118,7 @@ scripts/package_app.sh
 
 版本号和 build 只读 `Sources/KingAgent/KingAgentApp.swift` 里的 `AppInfo.version` / `AppInfo.build`。产物架构跟编译机一致；GitHub 的 `macos-15` runner 是 Apple Silicon，所以 Release 里的 DMG 是 arm64。
 
-应用不开 App Sandbox，因为它要拉起系统 `ssh` 和伪终端。Bundle ID 是 `com.thirking.KingAgent`，改 `scripts/package_app.sh` 顶部的 `BUNDLE_ID` 即可。`scripts/package_app.sh --plan` 只打印版本和将使用的签名方式，不编译。
+应用不开 App Sandbox，因为它要拉起系统 `ssh` 和伪终端。Bundle ID 是 `com.thirking.KingAgent`，改 `scripts/package_app.sh` 顶部的 `BUNDLE_ID` 即可。`scripts/package_app.sh --plan` 只打印版本、签名方式和更新地址，不编译。
 
 ## 发布
 
@@ -137,7 +137,78 @@ scripts/package_app.sh
 
 重新跑同一个标签会覆盖同名附件。发布说明里会写明这次是临时签名、仅 Developer ID，还是已经公证。
 
-仓库还没配置签名 Secret 时，工作流仍会打出 **ad-hoc 签名** 的 DMG 并完成 Release，不会因为「证书还没配」而失败。
+仓库还没配置签名 Secret 时，工作流仍会打出 **ad-hoc 签名** 的 DMG 并完成 Release，不会因为「证书还没配」而失败。同一次发布还会附上 `appcast.json`，给应用内更新用。私有 Release 上的这个文件不能给未登录的应用直接读，见下一节。
+
+## 应用内更新
+
+应用菜单（「KingAgent」）里，「关于 KingAgent」下面有 **检查更新…**。启动大约 30 秒后会在后台查一次，之后每 24 小时最多一次。有新版本时，若应用不在前台，先记下，等回到前台再打开面板。没有配置更新地址时，后台**不会**联网。手动检查不受这个间隔限制。只要请求发出去了（包括失败和取消），后台 24 小时内不再自动请求。
+
+检查只下载一份 JSON（15 秒超时，超过 512 KB 就停），不下载 DMG，也不在应用内替换安装包。查到新版本时，面板用中文写明当前版本、新版本、发布说明和 SHA-256，并给出下载链接。下载后打开磁盘映像，把 KingAgent 拖到「应用程序」覆盖原应用。「稍后」会记住这个版本号，后台不再为同一版本弹窗；菜单里仍可以手动打开。
+
+不使用 Sparkle 自动安装。Sparkle 替换应用需要 Developer ID 签名，以及单独的 EdDSA 私钥（放在 Actions Secret 里，给 appcast 签名）。没有 Apple 证书时，这条流水线只做 ad-hoc 签名，这种包做不了应用内替换。所以这里只打开下载链接。**不配置任何 Apple Secret，检查更新也能用**；缺的是下面的公开地址，不是签名。
+
+### 为什么不能直接问 GitHub
+
+仓库 `thirking/KingAgent` 是私有的。未登录请求 `https://api.github.com/repos/thirking/KingAgent/releases/latest`，以及私有 Release 的附件，都会得到 **404**。应用里不放 token。更新源必须是公网 HTTPS 上的 `appcast.json`。
+
+地址按这个顺序读取，用第一个合法的：
+
+1. 环境变量 `KA_UPDATE_FEED_URL`（`swift run` / `./run` 时临时指定）
+2. 本机 `defaults write com.thirking.KingAgent KAUpdateFeedURL -string 'https://…/appcast.json'`（只对打好包的应用生效，Bundle ID 是 `com.thirking.KingAgent`）
+3. 安装包 `Info.plist` 的 `KAUpdateFeedURL`，由 `scripts/package_app.sh` 在打包时写入
+
+### 维护者要配置的
+
+选一条。都放在仓库 **Settings → Secrets and variables → Actions**。地址是公开的，用 **Variables**。Token 才用 **Secrets**。一项都不填时，发布照常完成，应用里点「检查更新…」会说明尚未配置。
+
+**公开的 GitHub 仓库（配一次即可，之后随 Release 自动更新）**
+
+1. 新建一个**公开**仓库，并至少提交一次（空仓库没有默认分支，创建不了 Release）。
+2. Variable `PUBLIC_RELEASE_REPO` = `owner/name`。
+3. Secret `PUBLIC_RELEASE_TOKEN`：fine-grained token，只勾这个公开仓库的 Contents 读写。不要用本仓库的 `GITHUB_TOKEN`，它写不了别的仓库。也不要把这个 token 放进 Variables。
+
+打包时应用会写入：
+
+`https://github.com/owner/name/releases/latest/download/appcast.json`
+
+DMG 链接指向同一次公开 Release 的 `KingAgent-<版本>-macos.dmg`。工作流在私有 Release 创建成功之后，把 DMG、`.sha256` 和 `appcast.json` 上传到这个公开仓库。Token 没配或仓库名不合法时，私有 Release 已经发出，公开这一步会失败，日志里写明原因。
+
+**自己的静态地址**
+
+1. Variable `UPDATE_FEED_URL`：`appcast.json` 的公网 HTTPS 地址（可以是另一座公开仓库的 GitHub Pages，流水线**不会**自动推 Pages）。
+2. Variable `UPDATE_DOWNLOAD_BASE_URL`：DMG 所在目录的公网 HTTPS 地址，不要以文件名结尾。appcast 里的链接是 `<目录>/KingAgent-<版本>-macos.dmg`。
+3. 每次发布后，从私有 Release 下载 `appcast.json` 和 DMG，放到这两个地址。覆盖同名的 `appcast.json` 即可。
+
+`UPDATE_DMG_URL` 可选，是这一次 DMG 的完整 HTTPS 地址，用来盖过上面的目录。`UPDATE_FEED_URL` 优先于 `PUBLIC_RELEASE_REPO` 推导出的地址；两个都填时，应用读 `UPDATE_FEED_URL`，公开仓库仍会上传。
+
+本机可以先看解析结果，不编译：
+
+```bash
+UPDATE_FEED_URL=https://example.com/appcast.json \
+UPDATE_DOWNLOAD_BASE_URL=https://example.com/kingagent \
+scripts/package_app.sh --plan
+```
+
+### appcast.json
+
+`scripts/package_app.sh` 写到 `dist/appcast.json`，并随私有 Release 上传。`version` 是这份格式的版本，目前只认 `1`。`items` 里只放本次发布；应用在其中选比当前 `AppInfo.version` / `AppInfo.build` 更新的一条。版本号必须是 `MAJOR.MINOR.PATCH`，`build` 是整数字符串（写成数字也可以）。
+
+```json
+{
+  "version": 1,
+  "items": [
+    {
+      "version": "1.2.0",
+      "build": "1",
+      "title": "KingAgent 1.2.0",
+      "notes": "发布说明",
+      "downloadURL": "https://example.com/kingagent/KingAgent-1.2.0-macos.dmg",
+      "sha256": "…",
+      "pubDate": "2026-12-01T00:00:00Z"
+    }
+  ]
+}
+```
 
 ## 签名与公证
 
@@ -213,7 +284,7 @@ Sources/KingAgent/
   KingAgentApp.swift
   AppModel.swift
   Models/          # HostProfile / Chat / FS 模型
-  Services/        # SSH、AgentBridge、RemoteFS、Magpie、Terminal
+  Services/        # SSH、AgentBridge、RemoteFS、Magpie、Terminal、UpdateChecker
   Views/           # SwiftUI 界面
   Support/         # Shell 引用、ANSI 处理
 ```

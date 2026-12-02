@@ -162,6 +162,13 @@ struct KingAgentCommands: Commands {
     @ObservedObject private var commands = AppCommandCenter.shared
 
     var body: some Commands {
+        // 「关于」后面，和系统应用的「检查更新」同一位置。
+        CommandGroup(after: .appInfo) {
+            Button("检查更新…") {
+                UpdateChecker.shared.checkNow()
+            }
+        }
+
         // 系统「新建窗口」会再开一个 WindowGroup，但 SessionController 只有一份活动工作区，
         // 两个窗口选中不同对话会互相覆盖。这里改成新建对话，不提供新窗口。
         CommandGroup(replacing: .newItem) {

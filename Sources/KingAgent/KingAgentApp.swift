@@ -47,12 +47,7 @@ struct KingAgentApp: App {
 
     var body: some Scene {
         WindowGroup("KingAgent") {
-            ContentView()
-                .frame(minWidth: 1100, minHeight: 700)
-                .onAppear {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first?.makeKeyAndOrderFront(nil)
-                }
+            KingAgentRoot()
         }
         .windowStyle(.hiddenTitleBar)
         .commands { KingAgentCommands() }
@@ -60,6 +55,23 @@ struct KingAgentApp: App {
         Settings {
             SettingsView()
         }
+    }
+}
+
+private struct KingAgentRoot: View {
+    @ObservedObject private var updates = UpdateChecker.shared
+
+    var body: some View {
+        ContentView()
+            .frame(minWidth: 1100, minHeight: 700)
+            .onAppear {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first?.makeKeyAndOrderFront(nil)
+                updates.startBackgroundChecks()
+            }
+            .sheet(isPresented: $updates.presentSheet) {
+                UpdateSheet(checker: updates)
+            }
     }
 }
 

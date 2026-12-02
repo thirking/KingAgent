@@ -27,6 +27,20 @@
 #   APPLE_APP_SPECIFIC_PASSWORD
 #   APPLE_TEAM_ID
 #
+# In-app updates read a public appcast.json. These are optional; an empty
+# set still produces the DMG and writes dist/appcast.json with a blank URL.
+#
+#   UPDATE_FEED_URL            public https URL baked into Info.plist as
+#                              KAUpdateFeedURL
+#   UPDATE_DOWNLOAD_BASE_URL   public https directory; the appcast links
+#                              <base>/KingAgent-<version>-macos.dmg
+#   UPDATE_DMG_URL             full https URL of this DMG; overrides the base
+#   PUBLIC_RELEASE_REPO        owner/name of a public repo. When the URLs
+#                              above are empty, the feed and the DMG link
+#                              point at that repo's GitHub Release.
+#                              release.yml uploads the files only when
+#                              PUBLIC_RELEASE_TOKEN is set as well.
+#
 # The app is not sandboxed: it spawns system ssh and a PTY. Entitlements are
 # scripts/KingAgent.entitlements (empty). Bundle id is BUNDLE_ID below.
 #
@@ -44,6 +58,8 @@ PLAN_ONLY=0
 SIGN_MODE="adhoc"
 NOTARIZE="skip"
 IDENTITY=""
+FEED_URL=""
+DOWNLOAD_URL=""
 
 KEYCHAIN_PATH=""
 SIGN_DIR=""
@@ -52,7 +68,7 @@ STAGE_DIR=""
 ICON_SCRATCH=""
 
 usage() {
-  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 is_set() {
@@ -163,6 +179,66 @@ decide_signing() {
   fi
 }
 
+trim_var() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+valid_https_url() {
+  [[ "$1" =~ ^https://[^[:space:]]+$ ]]
+}
+
+# Public feed and DMG link used by the in-app updater. Invalid values are
+# ignored so a typo cannot fail the release; the app then shows "not configured".
+resolve_update_urls() {
+  FEED_URL=""
+  DOWNLOAD_URL=""
+
+  local candidate repo
+  candidate="$(trim_var "${UPDATE_DMG_URL:-}")"
+  if is_set "$candidate"; then
+    if valid_https_url "$candidate"; then
+      DOWNLOAD_URL="$candidate"
+    else
+      echo "warning: UPDATE_DMG_URL is not an https URL; the appcast will omit it." >&2
+    fi
+  fi
+  if [[ -z "$DOWNLOAD_URL" ]]; then
+    candidate="$(trim_var "${UPDATE_DOWNLOAD_BASE_URL:-}")"
+    candidate="${candidate%/}"
+    if is_set "$candidate"; then
+      if valid_https_url "$candidate"; then
+        DOWNLOAD_URL="${candidate}/KingAgent-${VERSION}-macos.dmg"
+      else
+        echo "warning: UPDATE_DOWNLOAD_BASE_URL is not an https URL; ignoring it." >&2
+      fi
+    fi
+  fi
+
+  repo="$(trim_var "${PUBLIC_RELEASE_REPO:-}")"
+  if is_set "$repo" && [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "warning: PUBLIC_RELEASE_REPO must look like owner/name; ignoring '${repo}'." >&2
+    repo=""
+  fi
+  if [[ -z "$DOWNLOAD_URL" && -n "$repo" ]]; then
+    DOWNLOAD_URL="https://github.com/${repo}/releases/download/${TAG}/KingAgent-${VERSION}-macos.dmg"
+  fi
+
+  candidate="$(trim_var "${UPDATE_FEED_URL:-}")"
+  if is_set "$candidate"; then
+    if valid_https_url "$candidate"; then
+      FEED_URL="$candidate"
+    else
+      echo "warning: UPDATE_FEED_URL is not an https URL; it will not be written into Info.plist." >&2
+    fi
+  fi
+  if [[ -z "$FEED_URL" && -n "$repo" ]]; then
+    FEED_URL="https://github.com/${repo}/releases/latest/download/appcast.json"
+  fi
+}
+
 print_plan() {
   echo "version=${VERSION}"
   echo "build=${BUILD}"
@@ -170,6 +246,8 @@ print_plan() {
   echo "bundle_id=${BUNDLE_ID}"
   echo "sign=${SIGN_MODE}"
   echo "notarize=${NOTARIZE}"
+  echo "update_feed=${FEED_URL:-not-configured}"
+  echo "update_download=${DOWNLOAD_URL:-not-configured}"
 }
 
 select_xcode() {
@@ -280,6 +358,10 @@ make_icon() {
 write_info_plist() {
   # CFBundleIdentifier 是 UNUserNotificationCenter 用来归属通知的身份。
   # 本地通知没有 usage-description 键；没有这个 id 的 `swift run` 二进制发不了通知。
+  local feed_keys=""
+  if [[ -n "$FEED_URL" ]]; then
+    feed_keys="$(python3 -c 'import sys; from xml.sax.saxutils import escape; print("\t<key>KAUpdateFeedURL</key>\n\t<string>%s</string>" % escape(sys.argv[1]))' "$FEED_URL")"
+  fi
   cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -313,6 +395,7 @@ write_info_plist() {
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+${feed_keys}
 </dict>
 </plist>
 EOF
@@ -626,14 +709,50 @@ EOF
 
   echo "signing-mode: $SIGN_MODE"
   echo "dmg: $DMG"
+  write_appcast "$hash"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
       echo "## KingAgent ${TAG}"
       echo "- Signing: ${SIGN_MODE}"
       echo "- Installer: \`$(basename "$DMG")\`"
       echo "- SHA-256: \`${hash}\`"
+      echo "- Update feed: \`${FEED_URL:-not configured}\`"
     } >> "$GITHUB_STEP_SUMMARY"
   fi
+}
+
+write_appcast() {
+  local hash="$1"
+  local notes="$DIST/RELEASE_NOTES.md"
+  local dest="$DIST/appcast.json"
+  python3 - "$dest" "$VERSION" "$BUILD" "$DOWNLOAD_URL" "$hash" "$notes" <<'PY'
+import json
+import sys
+from datetime import datetime, timezone
+
+dest, version, build, download, sha, notes_path = sys.argv[1:]
+with open(notes_path, encoding="utf-8") as fh:
+    notes = fh.read().strip()
+document = {
+    "version": 1,
+    "items": [
+        {
+            "version": version,
+            "build": build,
+            "title": f"KingAgent {version}",
+            "notes": notes,
+            "downloadURL": download,
+            "sha256": sha,
+            "pubDate": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    ],
+}
+with open(dest, "w", encoding="utf-8") as fh:
+    json.dump(document, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+PY
+  python3 -m json.tool "$dest" >/dev/null
+  echo "appcast: $dest"
 }
 
 main() {
@@ -655,6 +774,7 @@ main() {
   read_app_info
   check_release_tag
   decide_signing
+  resolve_update_urls
   if [[ "$PLAN_ONLY" -eq 1 ]]; then
     print_plan
     exit 0
