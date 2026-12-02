@@ -32,6 +32,8 @@ actor AgentBridge {
     private var launchedModelID: String?
     private var launchedEffort: ThinkingEffort?
     private var codexDiagnostics: [String] = []
+    /// `turn.failed` / stream `error` already surfaced. Exit must not report it again.
+    private var codexReportedFailure = false
     /// JSON-RPC ids we mint for ACP requests. Start at 1: Grok's reverse-requests use `0`.
     private var grokRPCID = 1
     private var grokPendingRPC: [String: CheckedContinuation<[String: Any], Error>] = [:]
@@ -354,6 +356,7 @@ actor AgentBridge {
         provisionalCallTokens = nil
         unmeasuredChars = 0
         codexDiagnostics.removeAll()
+        codexReportedFailure = false
         let cmd = try await buildOneShotCommand(prompt: prompt, modelID: modelID, effort: effort)
         try checkRun(runID)
         let command = RemoteAgentProcess.launchCommand(cmd, id: runID, kind: await ssh.shellKind)
@@ -628,7 +631,10 @@ actor AgentBridge {
         case .grok:
             return "grok --output-format streaming-json" + selection.arguments + " --single " + q
         case .codex:
-            return "codex exec --skip-git-repo-check" + selection.arguments + " -- " + q
+            // Without `--json`, exec writes only the final message to stdout and hides
+            // command, patch, and MCP activity on stderr. The UI then looks like a model
+            // that never calls tools.
+            return "codex exec --json --skip-git-repo-check" + selection.arguments + " -- " + q
         }
     }
 
@@ -747,6 +753,9 @@ actor AgentBridge {
                     emit(event)
                 }
             default:
+                if agentKind == .codex, case .error = event {
+                    codexReportedFailure = true
+                }
                 emit(event)
             }
         }
@@ -1409,10 +1418,10 @@ actor AgentBridge {
         failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
         // 启动失败由 start 的调用方处理；恢复失效后重建会话仍属于同一个回合。
         if startingGeneration != generation {
-            if agentKind == .codex, exiting.terminationStatus != 0 {
+            if agentKind == .codex, exiting.terminationStatus != 0, !codexReportedFailure {
                 let message = codexDiagnostics.joined(separator: "\n")
                 emit(.error(message.isEmpty ? "Codex 执行失败（状态码 \(exiting.terminationStatus)）" : message))
-            } else {
+            } else if !(agentKind == .codex && codexReportedFailure) {
                 emit(.done)
             }
         }
@@ -1433,8 +1442,7 @@ actor AgentBridge {
         case .grok:
             return parseGrokEvents(obj, raw: line)
         case .codex:
-            if let e = parseGeneric(obj, raw: line) { return ParsedAgentLine(events: [e]) }
-            return ParsedAgentLine()
+            return parseCodexEvents(obj, raw: line)
         }
     }
 
@@ -1851,6 +1859,219 @@ actor AgentBridge {
             return s
         }
         return "\(value)"
+    }
+
+    /// `codex exec --json` writes one thread event per line. Tool activity is an item,
+    /// not a top-level `text` field, so the generic parser never saw it.
+    /// https://learn.chatgpt.com/docs/non-interactive-mode
+    private static func parseCodexEvents(_ obj: [String: Any], raw: String) -> ParsedAgentLine {
+        let type = obj["type"] as? String ?? ""
+        switch type {
+        case "thread.started", "turn.started":
+            return ParsedAgentLine(isProtocol: true)
+        case "turn.completed":
+            return ParsedAgentLine(events: [.done], isProtocol: true)
+        case "turn.failed":
+            let message = ((obj["error"] as? [String: Any])?["message"] as? String)
+                .flatMap { $0.isEmpty ? nil : $0 } ?? "Codex 执行失败"
+            return ParsedAgentLine(events: [.error(message)])
+        case "error":
+            let message = obj["message"] as? String ?? raw
+            // Transient reconnect notices are not the end of the turn.
+            if message.range(of: "reconnecting", options: .caseInsensitive) != nil {
+                return ParsedAgentLine(events: [.system(message)])
+            }
+            return ParsedAgentLine(events: [.error(message)])
+        case "item.started", "item.updated", "item.completed":
+            return parseCodexItem(obj, phase: type)
+        case "":
+            if let text = obj["text"] as? String {
+                return ParsedAgentLine(events: [.assistantText(text)], streamedChars: text.count)
+            }
+            if let message = obj["message"] as? String {
+                return ParsedAgentLine(events: [.assistantText(message)], streamedChars: message.count)
+            }
+            return ParsedAgentLine()
+        default:
+            return ParsedAgentLine(isProtocol: true)
+        }
+    }
+
+    private static func parseCodexItem(_ obj: [String: Any], phase: String) -> ParsedAgentLine {
+        guard let item = obj["item"] as? [String: Any] else {
+            return ParsedAgentLine(isProtocol: true)
+        }
+        let id = item["id"] as? String ?? ""
+        let kind = (item["type"] as? String) ?? (item["item_type"] as? String) ?? ""
+        switch kind {
+        case "agent_message", "assistant_message":
+            guard phase == "item.completed",
+                  let text = item["text"] as? String,
+                  !text.isEmpty else {
+                return ParsedAgentLine(isProtocol: true)
+            }
+            return ParsedAgentLine(events: [.assistantText(text)], streamedChars: text.count)
+        case "reasoning":
+            guard phase == "item.completed",
+                  let text = item["text"] as? String,
+                  !text.isEmpty else {
+                return ParsedAgentLine(isProtocol: true)
+            }
+            return ParsedAgentLine(events: [.thinking(text)], streamedChars: text.count)
+        case "command_execution":
+            return codexCommandEvents(item, id: id, phase: phase)
+        case "file_change":
+            return codexFileChangeEvents(item, id: id, phase: phase)
+        case "mcp_tool_call":
+            return codexMCPEvents(item, id: id, phase: phase)
+        case "web_search":
+            return codexWebSearchEvents(item, id: id, phase: phase)
+        case "todo_list":
+            return ParsedAgentLine(events: [.todoList(codexTodos(item))])
+        case "collab_tool_call":
+            return codexCollabEvents(item, id: id, phase: phase)
+        case "error":
+            let message = item["message"] as? String ?? ""
+            guard !message.isEmpty else { return ParsedAgentLine(isProtocol: true) }
+            return ParsedAgentLine(events: [.system(message)])
+        default:
+            return ParsedAgentLine(isProtocol: true)
+        }
+    }
+
+    private static func codexCommandEvents(_ item: [String: Any], id: String, phase: String) -> ParsedAgentLine {
+        let command = item["command"] as? String ?? ""
+        let input = codexJSON(["command": command])
+        if phase == "item.completed" {
+            let output = item["aggregated_output"] as? String ?? ""
+            let status = item["status"] as? String ?? ""
+            let exitCode = codexInt(item["exit_code"])
+            let failed = status == "failed" || status == "declined" || (exitCode ?? 0) != 0
+            return ParsedAgentLine(
+                events: [
+                    .toolStart(id: id, name: "shell", input: input),
+                    .toolEnd(id: id, name: "shell", input: input, output: output, isError: failed, images: []),
+                ],
+                streamedChars: output.count
+            )
+        }
+        guard phase == "item.started" else { return ParsedAgentLine(isProtocol: true) }
+        return ParsedAgentLine(events: [.toolStart(id: id, name: "shell", input: input)])
+    }
+
+    private static func codexFileChangeEvents(_ item: [String: Any], id: String, phase: String) -> ParsedAgentLine {
+        let changes = item["changes"] as? [[String: Any]] ?? []
+        let lines = changes.compactMap { change -> String? in
+            guard let path = change["path"] as? String, !path.isEmpty else { return nil }
+            let kind = change["kind"] as? String ?? "update"
+            return "\(kind) \(path)"
+        }
+        let summary = lines.joined(separator: "\n")
+        let input: String
+        if lines.count == 1, let path = changes.first?["path"] as? String {
+            input = codexJSON(["file_path": path])
+        } else {
+            input = summary
+        }
+        let status = item["status"] as? String ?? ""
+        let failed = status == "failed"
+        if phase == "item.completed" {
+            return ParsedAgentLine(events: [
+                .toolStart(id: id, name: "apply_patch", input: input),
+                .toolEnd(id: id, name: "apply_patch", input: input, output: summary, isError: failed, images: []),
+            ])
+        }
+        guard phase == "item.started" else { return ParsedAgentLine(isProtocol: true) }
+        return ParsedAgentLine(events: [.toolStart(id: id, name: "apply_patch", input: input)])
+    }
+
+    private static func codexMCPEvents(_ item: [String: Any], id: String, phase: String) -> ParsedAgentLine {
+        let server = item["server"] as? String ?? ""
+        let tool = item["tool"] as? String ?? "tool"
+        let name = server.isEmpty ? tool : "\(server)/\(tool)"
+        let arguments: String
+        if let value = item["arguments"], !(value is NSNull) {
+            arguments = stringifyAny(value)
+        } else {
+            arguments = ""
+        }
+        if phase == "item.completed" {
+            let failed = (item["status"] as? String) == "failed"
+            let error = (item["error"] as? [String: Any])?["message"] as? String ?? ""
+            let result = codexMCPResultText(item["result"] as? [String: Any])
+            let output = failed && !error.isEmpty ? error : result
+            return ParsedAgentLine(
+                events: [
+                    .toolStart(id: id, name: name, input: arguments),
+                    .toolEnd(id: id, name: name, input: arguments, output: output, isError: failed, images: []),
+                ],
+                streamedChars: output.count
+            )
+        }
+        guard phase == "item.started" else { return ParsedAgentLine(isProtocol: true) }
+        return ParsedAgentLine(events: [.toolStart(id: id, name: name, input: arguments)])
+    }
+
+    private static func codexWebSearchEvents(_ item: [String: Any], id: String, phase: String) -> ParsedAgentLine {
+        let query = item["query"] as? String ?? ""
+        let input = codexJSON(["query": query])
+        if phase == "item.completed" {
+            return ParsedAgentLine(events: [
+                .toolStart(id: id, name: "websearch", input: input),
+                .toolEnd(id: id, name: "websearch", input: input, output: "", isError: false, images: []),
+            ])
+        }
+        guard phase == "item.started" else { return ParsedAgentLine(isProtocol: true) }
+        return ParsedAgentLine(events: [.toolStart(id: id, name: "websearch", input: input)])
+    }
+
+    private static func codexCollabEvents(_ item: [String: Any], id: String, phase: String) -> ParsedAgentLine {
+        let tool = item["tool"] as? String ?? "collab"
+        let prompt = item["prompt"] as? String ?? ""
+        let failed = (item["status"] as? String) == "failed"
+        if phase == "item.completed" {
+            return ParsedAgentLine(events: [
+                .toolStart(id: id, name: tool, input: prompt),
+                .toolEnd(id: id, name: tool, input: prompt, output: "", isError: failed, images: []),
+            ])
+        }
+        guard phase == "item.started" else { return ParsedAgentLine(isProtocol: true) }
+        return ParsedAgentLine(events: [.toolStart(id: id, name: tool, input: prompt)])
+    }
+
+    private static func codexTodos(_ item: [String: Any]) -> [TodoItem] {
+        (item["items"] as? [[String: Any]] ?? []).compactMap { entry in
+            guard let text = entry["text"] as? String, !text.isEmpty else { return nil }
+            let completed = entry["completed"] as? Bool ?? false
+            return TodoItem(content: text, status: completed ? .completed : .pending)
+        }
+    }
+
+    private static func codexMCPResultText(_ result: [String: Any]?) -> String {
+        guard let result else { return "" }
+        if let content = result["content"] as? [[String: Any]] {
+            let texts = content.compactMap { $0["text"] as? String }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        if let structured = result["structured_content"] {
+            return stringifyAny(structured)
+        }
+        return ""
+    }
+
+    private static func codexJSON(_ fields: [String: String]) -> String {
+        guard JSONSerialization.isValidJSONObject(fields),
+              let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return fields.values.joined(separator: "\n")
+        }
+        return text
+    }
+
+    private static func codexInt(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        if let value = value as? NSNumber { return value.intValue }
+        return nil
     }
 
     private static func parseGeneric(_ obj: [String: Any], raw: String) -> RemoteAgentEvent? {

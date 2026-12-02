@@ -215,6 +215,7 @@ struct AgentStopHarness {
         try installMagpieFixtures(in: fixture)
         let ssh = SSHClient(fixture: fixture)
         let profile = HostProfile(name: "test", host: "unused", user: "test", remotePath: fixture.path)
+        await verifyCodexEventParsing()
         try await verifyClaudeAskResponse(ssh: ssh, profile: profile, fixture: fixture)
         for kind in AgentKind.allCases {
             let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: kind)
@@ -388,6 +389,7 @@ struct AgentStopHarness {
         precondition(successErrors.isEmpty)
         let args = try launchArguments(.codex, in: fixture)
         precondition(args.contains("test/codex") && args.contains(#"model_provider="magpie""#))
+        precondition(args.contains("--json"), "Codex 必须用 --json，否则工具调用只留在 stderr")
         precondition(args.contains(#"model_reasoning_effort="high""#))
         precondition(args.contains { $0.contains("http://127.0.0.1:47321/v1") })
         try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }
@@ -429,6 +431,113 @@ struct AgentStopHarness {
         precondition(lastUpdate["configId"] == "reasoning_effort" && lastUpdate["value"] == "low")
         await grok.stop()
         print("PASS: 三种 Agent 应用聊天模型和思考强度，Grok 能恢复默认强度")
+    }
+
+    /// `codex exec --json` 的线程事件。工具调用必须变成工具卡，协议行不能刷进聊天。
+    @MainActor
+    static func verifyCodexEventParsing() {
+        func events(_ line: String) -> [RemoteAgentEvent] {
+            AgentBridge.parseAgentEvents(line, kind: .codex).events
+        }
+        func silent(_ line: String) {
+            let parsed = AgentBridge.parseAgentEvents(line, kind: .codex)
+            precondition(parsed.events.isEmpty && parsed.isProtocol, line)
+        }
+
+        silent(#"{"type":"thread.started","thread_id":"thread_1"}"#)
+        silent(#"{"type":"turn.started"}"#)
+        silent(#"{"type":"item.started","item":{"id":"item_9","type":"agent_message","text":"不要重复"}}"#)
+        silent(#"{"type":"item.updated","item":{"id":"item_1","type":"command_execution","command":"git status","status":"in_progress"}}"#)
+
+        let started = events(#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"git status","aggregated_output":"","status":"in_progress"}}"#)
+        precondition(started.count == 1)
+        if case .toolStart(let id, let name, let input) = started[0] {
+            precondition(id == "item_1" && name == "shell" && input.contains("git status"))
+        } else {
+            preconditionFailure("command_execution 开始时应打开工具卡")
+        }
+
+        let finished = events(#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"git status","aggregated_output":"clean\n","exit_code":0,"status":"completed"}}"#)
+        precondition(finished.count == 2)
+        if case .toolEnd(let id, let name, _, let output, let isError, _) = finished[1] {
+            precondition(id == "item_1" && name == "shell" && output == "clean\n" && !isError)
+        } else {
+            preconditionFailure("command_execution 完成时应写回输出")
+        }
+
+        let failed = events(#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"","exit_code":1,"status":"failed"}}"#)
+        if let end = failed.last, case .toolEnd(_, _, _, _, let isError, _) = end {
+            precondition(isError)
+        } else {
+            preconditionFailure("失败的命令应标成错误")
+        }
+
+        let message = events(#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"仓库是干净的。"}}"#)
+        if case .assistantText(let text) = message.first {
+            precondition(text == "仓库是干净的。")
+        } else {
+            preconditionFailure("agent_message 应成为助手正文")
+        }
+
+        let legacy = events(#"{"type":"item.completed","item":{"id":"item_4","item_type":"assistant_message","text":"旧格式"}}"#)
+        if case .assistantText(let text) = legacy.first {
+            precondition(text == "旧格式")
+        } else {
+            preconditionFailure("旧的 assistant_message / item_type 仍应识别")
+        }
+
+        let thinking = events(#"{"type":"item.completed","item":{"id":"item_5","type":"reasoning","text":"先看状态"}}"#)
+        if case .thinking(let text) = thinking.first {
+            precondition(text == "先看状态")
+        } else {
+            preconditionFailure("reasoning 应成为思考")
+        }
+
+        let patch = events(#"{"type":"item.completed","item":{"id":"item_6","type":"file_change","changes":[{"path":"src/App.swift","kind":"update"}],"status":"completed"}}"#)
+        if case .toolStart(_, let name, let input) = patch.first {
+            precondition(name == "apply_patch" && input.contains("src/App.swift"))
+        } else {
+            preconditionFailure("file_change 应成为编辑工具")
+        }
+
+        let mcp = events(#"{"type":"item.completed","item":{"id":"item_7","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"q":"codex"},"result":{"content":[{"type":"text","text":"Found 3"}],"structured_content":null},"status":"completed"}}"#)
+        if case .toolStart(_, let name, let input) = mcp.first {
+            precondition(name == "docs/search" && input.contains("codex"))
+        } else {
+            preconditionFailure("mcp_tool_call 应保留服务器和工具名")
+        }
+        if let end = mcp.last, case .toolEnd(_, _, _, let output, let isError, _) = end {
+            precondition(output == "Found 3" && !isError)
+        } else {
+            preconditionFailure("mcp_tool_call 应带回文本结果")
+        }
+
+        let todos = events(#"{"type":"item.updated","item":{"id":"item_8","type":"todo_list","items":[{"text":"查看 git 状态","completed":false},{"text":"看依赖","completed":true}]}}"#)
+        if case .todoList(let items) = todos.first {
+            precondition(items.count == 2 && items[0].content == "查看 git 状态" && items[0].status == .pending)
+            precondition(items[1].status == .completed)
+        } else {
+            preconditionFailure("todo_list 应进入任务清单")
+        }
+
+        let done = AgentBridge.parseAgentEvents(#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}"#, kind: .codex)
+        if case .done = done.events.first {
+            precondition(done.isProtocol)
+        } else {
+            preconditionFailure("turn.completed 应结束回合")
+        }
+
+        let failedTurn = events(#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#)
+        if case .error(let message) = failedTurn.first {
+            precondition(message == "stream disconnected")
+        } else {
+            preconditionFailure("turn.failed 应成为错误")
+        }
+
+        let plain = AgentBridge.parseAgentEvents("仓库是干净的。", kind: .codex)
+        precondition(plain.events.isEmpty && !plain.isProtocol, "非 JSON 行留给文本兜底，不能当成协议丢掉")
+
+        print("PASS: Codex JSONL 把命令、补丁、MCP 和正文解析成工具与回复")
     }
 
     @MainActor
