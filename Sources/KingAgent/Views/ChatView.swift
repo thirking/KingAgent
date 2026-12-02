@@ -2278,7 +2278,7 @@ struct AgentTurnBubble: View, Equatable {
     /// 还在往这段里追字时用纯文本；这段已经结束，或整轮已经结束，才排 Markdown。
     /// 错误行本身不长，直接排版。
     @ViewBuilder
-    fileprivate static func render(
+    private static func render(
         _ section: Section,
         streaming: Bool,
         onPreviewImage: ((AttachedImage) -> Void)?,
