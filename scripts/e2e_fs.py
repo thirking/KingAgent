@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import base64
+import getpass
 import json
 import os
 import subprocess
 import tempfile
 
 IDENTITY = os.path.expanduser("~/.ssh/id_rsa")
-USER = os.environ.get("USER") or "user"
+USER = getpass.getuser()
 
 PS_PATH = (
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
@@ -98,8 +99,7 @@ print(json.dumps({'items':items}))
     print("roundtrip ok")
 
 
-def test_windows() -> None:
-    host = "user@192.168.1.10"
+def test_windows(host: str) -> None:
     print("== windows", host)
     script = (
         PS_PATH
@@ -133,13 +133,12 @@ $items = @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object
     print("read settings ok", len(text))
 
     # write/read temp
-    tmp = r"C:\Users\User\AppData\Local\Temp\ka-fs-win.txt"
     content = "hello-kingagent-fs"
     b64 = base64.b64encode(content.encode()).decode()
     wr = (
         PS_PATH
         + f"""
-$p = '{tmp}'
+$p = Join-Path $env:TEMP 'ka-fs-win.txt'
 [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('{b64}'))
 Get-Content -LiteralPath $p -Raw
 Remove-Item -LiteralPath $p -Force
@@ -167,5 +166,9 @@ Remove-Item -LiteralPath $p -Force
 
 if __name__ == "__main__":
     test_unix()
-    test_windows()
+    windows = os.environ.get("KA_WINDOWS_SSH_HOST", "").strip()
+    if windows:
+        test_windows(windows)
+    else:
+        print("note: KA_WINDOWS_SSH_HOST is unset; skipping the Windows host")
     print("FS_OK")

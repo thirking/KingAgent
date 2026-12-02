@@ -2,17 +2,23 @@
 """Probe FS + terminal-related remote behavior on local unix and Windows PS hosts."""
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import subprocess
 
 IDENTITY = os.path.expanduser("~/.ssh/id_rsa")
-USER = os.environ.get("USER") or "user"
+USER = getpass.getuser()
 
-HOSTS = [
-    ("local", f"{USER}@127.0.0.1"),
-    ("dev", "user@192.168.1.10"),
-]
+
+def hosts() -> list[tuple[str, str]]:
+    rows = [("local", f"{USER}@127.0.0.1")]
+    windows = os.environ.get("KA_WINDOWS_SSH_HOST", "").strip()
+    if windows:
+        rows.append(("windows", windows))
+    else:
+        print("note: KA_WINDOWS_SSH_HOST is unset; skipping the Windows host")
+    return rows
 
 
 def ssh(host: str, remote: str, timeout: int = 25) -> subprocess.CompletedProcess:
@@ -33,7 +39,7 @@ def ssh(host: str, remote: str, timeout: int = 25) -> subprocess.CompletedProces
 
 
 def main() -> None:
-    for name, host in HOSTS:
+    for name, host in hosts():
         print("=" * 20, name, host)
         p = ssh(host, "$PSVersionTable.PSVersion.ToString()")
         is_ps = p.returncode == 0 and p.stdout.strip()[:1].isdigit()
