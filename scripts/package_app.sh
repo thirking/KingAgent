@@ -38,8 +38,10 @@
 #   PUBLIC_RELEASE_REPO        owner/name of a public repo. When the URLs
 #                              above are empty, the feed and the DMG link
 #                              point at that repo's GitHub Release.
-#                              release.yml uploads the files only when
-#                              PUBLIC_RELEASE_TOKEN is set as well.
+#                              release.yml uploads the files to a different
+#                              repo only when PUBLIC_RELEASE_TOKEN is set.
+#                              If the variable is empty or names this
+#                              repository, that second upload is skipped.
 #
 # The app is not sandboxed: it spawns system ssh and a PTY. Entitlements are
 # scripts/KingAgent.entitlements (empty). Bundle id is BUNDLE_ID below.
@@ -69,7 +71,7 @@ STAGE_DIR=""
 ICON_SCRATCH=""
 
 usage() {
-  sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 is_set() {
@@ -733,6 +735,15 @@ EOF
 KingAgent ${TAG}（build ${BUILD}）
 
 macOS 15 及以上。打开磁盘映像，把 KingAgent.app 拖到「应用程序」。
+
+## 这次改了什么
+
+- 思考内容改到「已处理」下面，定稿后不再盖住回答。
+- 流式输出时左侧对话不再重排，避免打断输入和中文组字。
+- 已经完整输出的段落马上按 Markdown 渲染，还在流式的末段保持纯文本。
+- 打开项目终端时直接落在目标目录，不再露出自动 cd 和「已连接」。
+
+## 安装
 
 ${signing_text}
 

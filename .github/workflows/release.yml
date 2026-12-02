@@ -110,7 +110,17 @@ jobs:
           echo "Published ${tag} (${mode})"
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
 
+      # This repository already receives the Release above. Upload again
+      # only when PUBLIC_RELEASE_REPO names a different repository and a
+      # token is available. Skip — do not fail the job — when the variable
+      # is empty, names this repository, or the token is missing and the
+      # target is still this repository. A different repository with no
+      # token still fails, after the release on this repository exists.
       - name: Publish public update feed
+        if: >-
+          success() &&
+          vars.PUBLIC_RELEASE_REPO != '' &&
+          vars.PUBLIC_RELEASE_REPO != github.repository
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
           PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
@@ -119,23 +129,38 @@ jobs:
           repo="${PUBLIC_RELEASE_REPO:-}"
           repo="${repo#"${repo%%[![:space:]]*}"}"
           repo="${repo%"${repo##*[![:space:]]}"}"
-          if [[ -z "$repo" ]]; then
-            echo "note: PUBLIC_RELEASE_REPO is not set; appcast.json stays on the private release."
-            exit 0
-          fi
-          if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "error: PUBLIC_RELEASE_REPO must look like owner/name, found '${repo}'." >&2
-            exit 1
-          fi
+          this="${GITHUB_REPOSITORY:-}"
+          repo_key="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+          this_key="$(printf '%s' "$this" | tr '[:upper:]' '[:lower:]')"
           # A pasted token often carries a trailing newline. Do not print GH_TOKEN.
           token="${GH_TOKEN:-}"
           token="${token//$'\r'/}"
           token="${token//$'\n'/}"
           export GH_TOKEN="$token"
           unset token
+          same_repo=0
+          if [[ -n "$this_key" && "$repo_key" == "$this_key" ]]; then
+            same_repo=1
+          fi
+          if [[ -z "$repo" ]]; then
+            echo "note: PUBLIC_RELEASE_REPO is not set; appcast.json stays on this release."
+            exit 0
+          fi
+          if [[ "$same_repo" -eq 1 && -z "${GH_TOKEN:-}" ]]; then
+            echo "note: PUBLIC_RELEASE_TOKEN is empty and the target is this repository; skipping the public feed."
+            exit 0
+          fi
+          if [[ "$same_repo" -eq 1 ]]; then
+            echo "note: PUBLIC_RELEASE_REPO is ${this}; this release already includes the feed."
+            exit 0
+          fi
+          if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "error: PUBLIC_RELEASE_REPO must look like owner/name, found '${repo}'." >&2
+            exit 1
+          fi
           if [[ -z "${GH_TOKEN:-}" ]]; then
             echo "error: PUBLIC_RELEASE_REPO is set but PUBLIC_RELEASE_TOKEN is empty." >&2
-            echo "error: the private release was published; the public feed was not." >&2
+            echo "error: the release on this repository was published; the public feed was not." >&2
             exit 1
           fi
           version="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' Sources/KingAgent/KingAgentApp.swift)"
@@ -148,8 +173,8 @@ jobs:
           test -f "$sum"
           test -f "$notes"
           test -f "$appcast"
-          # No --target: the commit exists in this private repo, not in the public one.
-          # The public repo needs a default branch (one commit is enough).
+          # No --target: the commit exists in this repository, not in the other one.
+          # The other repository needs a default branch (one commit is enough).
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
             gh release upload "$tag" "$dmg" "$sum" "$appcast" --repo "$repo" --clobber
             gh release edit "$tag" --repo "$repo" --notes-file "$notes"

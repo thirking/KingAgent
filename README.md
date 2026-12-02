@@ -173,7 +173,7 @@ scripts/package_app.sh
 
 `https://github.com/owner/name/releases/latest/download/appcast.json`
 
-DMG 链接指向同一次公开 Release 的 `KingAgent-<版本>-macos.dmg`。工作流在私有 Release 创建成功之后，把 DMG、`.sha256` 和 `appcast.json` 上传到这个公开仓库。Token 没配或仓库名不合法时，私有 Release 已经发出，公开这一步会失败，日志里写明原因。
+DMG 链接指向同一次公开 Release 的 `KingAgent-<版本>-macos.dmg`。工作流在本仓库的 Release 创建成功之后，若 `PUBLIC_RELEASE_REPO` 指向另一个仓库，再把 DMG、`.sha256` 和 `appcast.json` 上传过去。变量为空，或就是当前仓库时，这一步跳过：附件已经在这次 Release 上。指向别的仓库但没配 `PUBLIC_RELEASE_TOKEN`，或仓库名不合法时，本仓库的 Release 已经发出，公开这一步会失败，日志里写明原因。
 
 **自己的静态地址**
 
