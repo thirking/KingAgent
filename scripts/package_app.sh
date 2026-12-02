@@ -745,10 +745,8 @@ macOS 15 及以上。打开磁盘映像，把 KingAgent.app 拖到「应用程�
 
 ## 这次改了什么
 
-- 每个 Agent 使用自己的原生模型目录和启动参数。KingAgent 不再调用 Magpie CLI、请求 Magpie 网关、生成 Claude 设置，也不会在启动时注入 Magpie 路由。
-- 所有 Agent 共用「权限」菜单，只留三档：监督、自动接受编辑、完全访问。「自动」已去掉；以前保存的「自动」会按自动接受编辑打开。
-- Codex 的三档同时设置沙箱：监督为只读，自动接受编辑为 workspace-write 且网络保持打开，完全访问为 danger-full-access。Claude 和 Grok 只跟随这三档权限。
-- 新对话仍默认完全访问。
+- 拒绝缺少标签的 GitHub 更新下载地址。发布时先上传 DMG，校验通过后再上传 appcast。
+- Codex 三档权限统一使用 \`codex app-server\`。\`requestUserInput\` 接入现有提问卡片（AskQuestionPanel），按问题 ID 作答。
 
 ## 安装
 
