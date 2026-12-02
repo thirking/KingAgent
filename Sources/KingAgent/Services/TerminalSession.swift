@@ -10,6 +10,8 @@ final class TerminalSession: Identifiable, ObservableObject {
     @Published var lastError: String?
     /// Whether the PTY has ever produced output (a started session is not restarted).
     private(set) var hasOutput = false
+    /// `startTerminal` 在等 shell 种类时还没真正 spawn。这段时间再进来一次不能开第二个 ssh。
+    private(set) var isLaunching = false
 
     private var masterFD: Int32 = -1
     private var childPID: pid_t = 0
@@ -53,8 +55,13 @@ final class TerminalSession: Identifiable, ObservableObject {
         sink?(data)
     }
 
+    func beginLaunch() {
+        isLaunching = true
+    }
+
     func start(initialCommand: String? = nil) {
         stop()
+        isLaunching = false
         lastError = nil
         var master: Int32 = 0
         var slave: Int32 = 0
@@ -164,7 +171,6 @@ final class TerminalSession: Identifiable, ObservableObject {
         source.resume()
         readerSource = source
         isRunning = true
-        deliver(Data("已连接 \(profile.displayTarget)\r\n".utf8))
     }
 
     func send(_ text: String) {
@@ -189,6 +195,7 @@ final class TerminalSession: Identifiable, ObservableObject {
     }
 
     func stop() {
+        isLaunching = false
         if childPID > 0 {
             kill(childPID, SIGHUP)
             // give it a moment; escalate

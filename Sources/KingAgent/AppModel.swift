@@ -1228,16 +1228,19 @@ final class SessionController: ObservableObject {
 
     // MARK: - Terminals
 
-    /// Terminals belong to the conversation's project: start the shell, then have it
-    /// `cd` into the project directory (typed into the PTY, so the shell stays
-    /// interactive on both POSIX and Windows hosts).
+    /// 终端属于当前项目。远端 shell 一开始就在项目目录里，不把 `cd` 打进 PTY：
+    /// 打进去会被回显，用户会看见先停在 `~` 再跳目录。
     func startTerminal(_ term: TerminalSession) {
-        term.start()
-        guard let ssh, let project = projectDirectory() else { return }
-        Task {
+        guard !term.isRunning, !term.hasOutput, !term.isLaunching else { return }
+        guard let ssh, let project = projectDirectory() else {
+            term.start()
+            return
+        }
+        term.beginLaunch()
+        Task { [weak term] in
             let kind = await ssh.shellKind
-            guard let cd = ShellQuoting.cdCommand(for: project, kind: kind) else { return }
-            term.send(cd + "\r")
+            guard let term, term.isLaunching else { return }
+            term.start(initialCommand: ShellQuoting.interactiveShellCommand(in: project, kind: kind))
         }
     }
 
