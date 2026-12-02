@@ -1595,7 +1595,7 @@ actor AgentBridge {
             return ParsedAgentLine(events: out, entryUUID: parent == nil ? obj["uuid"] as? String : nil)
         case "stream_event":
             // 用量只在这里出现。回答正文仍整段从 `assistant` 来。
-            // 思考增量是例外：它们先送到输入框上方的预览，整段随后再覆盖一次。
+            // 思考增量是例外：它们先送到进行中回合的「思考中…」，整段随后再覆盖一次。
             guard let event = obj["event"] as? [String: Any] else {
                 return ParsedAgentLine(isProtocol: true)
             }

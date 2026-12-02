@@ -18,6 +18,13 @@ enum ConnectionStatus: Equatable {
     }
 }
 
+/// 进行中回合的思考正文。单独观察，这样每个思考片段只刷新那一行，
+/// 时间线仍按消息判等，历史行不会跟着思考流重绘。
+@MainActor
+final class LiveThinkingSource: ObservableObject {
+    @Published var text: String = ""
+}
+
 /// Per-conversation workspace kept across sidebar switches.
 struct ConversationWorkspace {
     var hostID: UUID
@@ -65,7 +72,8 @@ struct ConversationWorkspace {
     /// 用户切回对话时看它快速回忆上下文，所以跨会话要留着。
     var recap: String? = nil
     var recapUpdatedAt: Date? = nil
-    /// 输入框上方的最新一段思考。回合结束后还留着，下一次发送才清。
+    /// 这一轮最新一段思考。界面只在回合进行中拿它画「思考中…」，结束后不再展示；
+    /// 字符串留到下一次发送，切走再切回时未完成的一轮还能接上。
     var liveThinking: String = ""
     /// 用户已经要求停止。迟到的工具事件不能把回合重新标成运行中。
     var turnDismissed = false
@@ -111,8 +119,16 @@ final class SessionController: ObservableObject {
     }
     /// Slash command names reported by the remote Claude `system/init` payload.
     @Published var remoteSlashCommandNames: [String] = []
-    /// 输入框上方预览的最新一段思考。回合结束后还留着，下一次发送才清。
-    @Published var liveThinking: String = ""
+    /// 思考流的观察对象，和 `liveThinking` 同步。进行中的回合订它，而不是订整份会话。
+    let liveThinkingSource = LiveThinkingSource()
+    /// 这一轮最新一段思考。回合结束后界面不再画它，字符串留到下一次发送，
+    /// 切对话时靠它把未完成的一轮接回去。
+    @Published var liveThinking: String = "" {
+        didSet {
+            guard liveThinkingSource.text != liveThinking else { return }
+            liveThinkingSource.text = liveThinking
+        }
+    }
 
     @Published var remotePath: String = "~"
     @Published var files: [RemoteFileEntry] = []

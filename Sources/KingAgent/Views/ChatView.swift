@@ -591,6 +591,7 @@ struct ChatView: View {
                         messages: session.chatMessages,
                         columnMaxWidth: columnMaxWidth,
                         forkEnabled: forkEnabled,
+                        thinkingSource: session.liveThinkingSource,
                         viewport: transcriptViewport,
                         onPreviewImage: { previewImage = $0 },
                         onOpenSubagent: { session.openSubagent(id: $0) },
@@ -772,10 +773,9 @@ struct ChatView: View {
             // 准备期间消息区整个被 PreparingConversationOverlay 盖住，输入框上方不再重复一行
             // 同样的文案；等待优先于「Agent 运行中」——切回一段正在跑后台回合的对话时，连接和
             // 持久会话都还没恢复，这时候报「正在跑」是假的。
-            if agentRunning || !session.liveThinking.isEmpty {
-                // 钉在输入框上方，不随消息滚动。机器人只在这一轮还没结束时出现；
-                // 思考文字留到下一次发送，切走再切回也还在。
-                AgentRunningView(thinking: session.liveThinking, isRunning: agentRunning)
+            // 思考不在这一层：透明字会盖住时间线上的回答。进行中的思考在回合的「已处理」下面。
+            if agentRunning {
+                AgentRunningView()
                     .padding(.bottom, 8)
                     .frame(maxWidth: columnMaxWidth, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -1189,11 +1189,14 @@ private struct ChatEffortPicker: View {
 }
 
 /// 时间线上的行。只在消息内容或列宽变化时重绘，把打字、悬停、用量、思考流挡在外面。
+/// 进行中的思考行自己订 `thinkingSource`，所以这里的判等不必带上思考正文。
 /// 闭包不参与相等判断：它们每次都是新的，但捕获的是同一个 session 和 State。
 private struct TranscriptRows: View, Equatable {
     let messages: [ChatMessage]
     let columnMaxWidth: CGFloat
     let forkEnabled: Bool
+    /// 不参与相等判断。同一个对象，思考片段只让进行中的那一行重绘。
+    var thinkingSource: LiveThinkingSource
     /// 不参与相等判断。滚动只推动这个对象，历史行不会因为滚轮重绘。
     var viewport: TranscriptViewport
     let onPreviewImage: (AttachedImage) -> Void
@@ -1220,6 +1223,7 @@ private struct TranscriptRows: View, Equatable {
             rows: chatRows,
             columnMaxWidth: columnMaxWidth,
             latestRecapID: latestRecapID,
+            thinkingSource: thinkingSource,
             viewport: viewport,
             onPreviewImage: onPreviewImage,
             onOpenSubagent: onOpenSubagent,
@@ -1334,6 +1338,7 @@ private struct TranscriptRows: View, Equatable {
         let rows: [ChatRow]
         let columnMaxWidth: CGFloat
         let latestRecapID: UUID?
+        var thinkingSource: LiveThinkingSource
         @ObservedObject var viewport: TranscriptViewport
         let onPreviewImage: (AttachedImage) -> Void
         let onOpenSubagent: (UUID) -> Void
@@ -1428,9 +1433,11 @@ private struct TranscriptRows: View, Equatable {
                 let running = messages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
                 let legacy = messages.allSatisfy { $0.turnStartedAt == nil }
                 if running || legacy {
-                    return messages.reduce(CGFloat(24)) { partial, message in
+                    let base = messages.reduce(CGFloat(24)) { partial, message in
                         partial + estimateBlock(message) + 12
                     }
+                    // 进行中多一行收起的「思考中…」。按正文字数估会把还没展开的思考算得太高。
+                    return running ? base + 32 : base
                 }
                 let conclusion = messages.last(where: { !$0.text.isEmpty })?.text ?? ""
                 return 40 + estimateText(conclusion)
@@ -1441,7 +1448,6 @@ private struct TranscriptRows: View, Equatable {
 
         private static func estimateBlock(_ message: ChatMessage) -> CGFloat {
             var height = estimateText(message.text)
-            if !message.thinking.isEmpty { height += estimateText(message.thinking) * 0.25 }
             if !message.toolCalls.isEmpty { height += 36 }
             if !message.images.isEmpty || message.imagePlaceholderCount > 0 { height += 72 }
             return max(height, 24)
@@ -1476,8 +1482,11 @@ private struct TranscriptRows: View, Equatable {
                 )
                 .equatable()
             case .agentTurn(_, let messages):
+                // 只有还在跑的回合接思考流。定稿之后的回合不拿这个对象，避免结束后又冒出来。
+                let running = messages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
                 AgentTurnBubble(
                     messages: messages,
+                    thinkingSource: running ? thinkingSource : nil,
                     onPreviewImage: onPreviewImage,
                     onOpenSubagent: onOpenSubagent,
                     onFork: messages.last.map { id in { onForkMessage(id.id) } },
@@ -1984,6 +1993,8 @@ private struct SpinningIcon: View {
 /// One Agent turn: consecutive assistant/tool messages rendered in order inside a single bubble.
 struct AgentTurnBubble: View, Equatable {
     let messages: [ChatMessage]
+    /// 只在这一轮还在跑时非空。思考正文不进 `messages` 的判等，避免每个片段重绘历史。
+    var thinkingSource: LiveThinkingSource? = nil
     var onPreviewImage: ((AttachedImage) -> Void)? = nil
     var onOpenSubagent: ((UUID) -> Void)? = nil
     var onFork: (() -> Void)? = nil
@@ -2009,12 +2020,14 @@ struct AgentTurnBubble: View, Equatable {
 
     init(
         messages: [ChatMessage],
+        thinkingSource: LiveThinkingSource? = nil,
         onPreviewImage: ((AttachedImage) -> Void)? = nil,
         onOpenSubagent: ((UUID) -> Void)? = nil,
         onFork: (() -> Void)? = nil,
         forkEnabled: Bool = true
     ) {
         self.messages = messages
+        self.thinkingSource = thinkingSource
         self.onPreviewImage = onPreviewImage
         self.onOpenSubagent = onOpenSubagent
         self.onFork = onFork
@@ -2041,7 +2054,8 @@ struct AgentTurnBubble: View, Equatable {
         case tip(ChatMessage)
     }
 
-    /// Merge tools across messages; past thinking is ignored so batches stay together.
+    /// 工具调用跨消息合并。思考不进这些段落：进行中另有一行「思考中…」，
+    /// 回合结束后不再画，定稿正文里不留推理。
     private var sections: [Section] {
         var out: [Section] = []
         var pendingTools: [ToolCallRecord] = []
@@ -2181,10 +2195,19 @@ struct AgentTurnBubble: View, Equatable {
                 .zIndex(1)
 
                 // 间距放进被裁切的内容里：卸掉之后标题行不会再矮 12pt。
+                // 间距写在各行上，不用 VStack 的 spacing：思考行在还没有正文时高度是 0，
+                // 栈间距仍会在它和工具调用之间空出一截。
                 if holdsProcess {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if isRunning, let thinkingSource {
+                            ThinkingActivityRow(
+                                source: thinkingSource,
+                                trailingGap: !items.isEmpty
+                            )
+                        }
                         ForEach(items.indices, id: \.self) { index in
                             sectionView(items[index])
+                                .padding(.top, index == 0 ? 0 : 16)
                         }
                     }
                     .padding(.top, 12)
@@ -2316,6 +2339,147 @@ private struct ElapsedHeader: View {
         let total = Int(max(0, seconds).rounded())
         guard total >= 60 else { return "\(total)s" }
         return "\(total / 60)m \(total % 60)s"
+    }
+}
+
+/// 进行中的思考有没有值得占一行的正文。纯空白不算。
+private enum ThinkingActivity {
+    static func hasContent(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+/// 「已处理」下面的思考行，样子对齐工具调用：默认收起，点开才看流式正文。
+/// 只在回合进行中挂上；定稿后调用方不再创建它，历史里不留思考。
+/// 还没有正文时整体高度是 0，不把下面的工具调用顶开。
+private struct ThinkingActivityRow: View {
+    @ObservedObject var source: LiveThinkingSource
+    /// 下面还有过程内容时留出一行间距。结案陈词在过程区外面，自己另有间距。
+    var trailingGap: Bool
+    @State private var isExpanded = false
+    /// 展开过一次之后留着正文，收起是裁高度而不是拆掉，避免宽度跟着抖。
+    @State private var holdsDetail = false
+    /// 新一段思考开始时源会先被清空。留住上一段，行不会闪一下。
+    @State private var held = ""
+
+    private static let expandAnimation = Animation.easeInOut(duration: 0.22)
+    private static let tailID = "thinking-tail"
+    private static let maxDetailHeight: CGFloat = 220
+
+    private var displayText: String {
+        ThinkingActivity.hasContent(source.text) ? source.text : held
+    }
+
+    var body: some View {
+        Group {
+            if ThinkingActivity.hasContent(displayText) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12))
+                        Text("思考中…")
+                            .font(.body)
+                        ProgressView()
+                            .controlSize(.mini)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10))
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+                    .foregroundStyle(.tertiary)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !isExpanded { holdsDetail = true }
+                        withAnimation(Self.expandAnimation) {
+                            isExpanded.toggle()
+                        }
+                    }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("思考中")
+                    .help(isExpanded ? "收起思考" : "展开思考")
+                    .zIndex(1)
+
+                    Group {
+                        if holdsDetail {
+                            detail(displayText)
+                                .padding(.top, 8)
+                                .transition(.identity)
+                                .transaction { $0.disablesAnimations = true }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clipReveal(isExpanded: isExpanded)
+                }
+                .padding(.bottom, trailingGap ? 16 : 0)
+            } else {
+                // 还没有思考时留在栈里接收后续片段，但不占高度，避免把工具调用顶开。
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: source.text) { _, new in
+            if ThinkingActivity.hasContent(new) { held = new }
+        }
+        .onAppear {
+            if held.isEmpty, ThinkingActivity.hasContent(source.text) { held = source.text }
+        }
+    }
+
+    /// 实心底，不跟周围的正文混在一起。短的跟着内容长，超过 `maxDetailHeight` 才在内部滚。
+    /// 外层只给 `maxHeight` 时滚动视图会被裁切、滚不起来，所以超长时改成固定高度。
+    private func detail(_ text: String) -> some View {
+        let scrolls = Self.needsScroll(text)
+        return ScrollViewReader { proxy in
+            let scroller = ScrollView(.vertical) {
+                Text(verbatim: text)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                Color.clear
+                    .frame(height: 1)
+                    .id(Self.tailID)
+            }
+            Group {
+                if scrolls {
+                    scroller
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: Self.maxDetailHeight, alignment: .top)
+                        .scrollIndicators(.visible)
+                } else {
+                    scroller
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, maxHeight: Self.maxDetailHeight, alignment: .top)
+                        .scrollIndicators(.hidden)
+                }
+            }
+            .padding(6)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
+            )
+            .onChange(of: text) { _, _ in
+                guard isExpanded else { return }
+                proxy.scrollTo(Self.tailID, anchor: .bottom)
+            }
+            .onAppear {
+                proxy.scrollTo(Self.tailID, anchor: .bottom)
+            }
+        }
+    }
+
+    /// 等宽 caption 大约 15pt 一行，这一列大约 90 字折行。先按字符串估，展开时不再量一次几何。
+    private static func needsScroll(_ text: String) -> Bool {
+        let breaks = text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+        let wrapped = text.count / 90
+        return CGFloat(breaks + wrapped + 1) * 15 + 16 > maxDetailHeight
     }
 }
 
