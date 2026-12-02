@@ -23,6 +23,18 @@ struct SidebarView: View {
             hostsSectionHeader
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if store.hosts.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("还没有主机")
+                                .font(.callout)
+                            Text("在右侧添加第一台")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 12)
+                        .padding(.bottom, 4)
+                    }
                     ForEach(store.hosts) { host in
                         hostSubtree(host)
                     }

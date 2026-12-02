@@ -9,14 +9,15 @@ final class ProjectBrowserModel: ObservableObject {
     @Published var isLoading = false
     @Published var error: String?
 
-    private let fs: RemoteFS
+    private let host: HostProfile
+    private var fs: RemoteFS?
     private var started = false
 
     init(host: HostProfile, initialPath: String) {
-        // A private socket: this client dies with the sheet, and `SSHClient.deinit` unlinks
-        // its ControlMaster socket — sharing it would tear down the host's live connection.
-        let ssh = SSHClient(profile: host, controlPathSuffix: "project")
-        self.fs = RemoteFS(ssh: ssh, profile: host)
+        // The SSH client is created on first use, not here. SwiftUI evaluates this
+        // initializer again on every parent refresh and throws the extra object away;
+        // a client born in `init` would `deinit` and unlink the live ControlMaster socket.
+        self.host = host
         self.path = initialPath.isEmpty ? host.remotePath : initialPath
     }
 
@@ -26,7 +27,18 @@ final class ProjectBrowserModel: ObservableObject {
         await load(path)
     }
 
+    /// A private socket: this client dies with the model, and `SSHClient.deinit` unlinks
+    /// its ControlMaster socket — sharing it would tear down the host's live connection.
+    private func client() -> RemoteFS {
+        if let fs { return fs }
+        let ssh = SSHClient(profile: host, controlPathSuffix: "project")
+        let created = RemoteFS(ssh: ssh, profile: host)
+        fs = created
+        return created
+    }
+
     func load(_ newPath: String) async {
+        let fs = client()
         let target = (try? await fs.expandPath(newPath)) ?? newPath
         isLoading = true
         error = nil

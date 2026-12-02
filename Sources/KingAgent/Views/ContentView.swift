@@ -190,7 +190,13 @@ struct ContentView: View {
     @ViewBuilder
     private var detail: some View {
         VStack(spacing: 0) {
-            if let host = selectedHost, let conv = selectedConversation {
+            if store.hosts.isEmpty {
+                FirstRunSetupView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        WindowTitleBar().frame(height: HeaderView.titleBarHeight)
+                    }
+            } else if let host = selectedHost, let conv = selectedConversation {
                 HeaderView(
                     title: conv.title,
                     subtitle: "\(host.name) · \(host.displayTarget)",

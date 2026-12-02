@@ -37,34 +37,10 @@ final class HostStore: ObservableObject {
         } catch {
             saveError = "无法创建数据目录：\(error.localizedDescription)"
         }
+        // 空列表保持为空，不要再种「本机自连」。那条假主机会把并不存在的
+        // ~/.ssh/id_rsa 和 ~/Source/KingAgent 写成已经配好，大多数人第一次连接就失败。
+        // 已有文件只在 load() 里解码。读失败时 saveError 有值，这里不改写、也不删除。
         load()
-        let hostsExist = FileManager.default.fileExists(atPath: TranscriptArchive.hostsURL(directory).path)
-        let treeExists = FileManager.default.fileExists(atPath: TranscriptArchive.treeURL(directory).path)
-        // 读失败时不要用空列表盖掉原来的文件。
-        if hosts.isEmpty, projects.isEmpty, conversations.isEmpty, !hostsExist, !treeExists, saveError == nil {
-            let local = HostProfile(
-                name: "本机自连",
-                host: "127.0.0.1",
-                user: NSUserName(),
-                identityFile: "~/.ssh/id_rsa",
-                remotePath: "~/Source/KingAgent",
-                notes: "密钥已配置，便于先跑通链路"
-            )
-            hosts = [local]
-            let project = ProjectItem(hostID: local.id, name: "KingAgent", remotePath: "~/Source/KingAgent")
-            projects = [project]
-            conversations = [
-                ConversationItem(
-                    hostID: local.id,
-                    projectID: project.id,
-                    title: "新对话",
-                    agentKind: .claude
-                ),
-            ]
-            expandedHostIDs = [local.id]
-            expandedProjectIDs = [project.id]
-            flushPendingSave()
-        }
     }
 
     // MARK: - Load / Save
