@@ -22,6 +22,18 @@ struct KingAgentApp: App {
            let icon = NSImage(contentsOf: iconURL) {
             NSApplication.shared.applicationIconImage = icon
         }
+        // 必须在启动完成前接上，否则点通知把应用拉起来时这次点击会被丢掉。
+        // 裸二进制没有 bundle id，install 里面会跳过 UserNotifications。
+        AgentNotifier.shared.install { id in
+            NSApp.activate(ignoringOtherApps: true)
+            let root = AppRoot.shared
+            root.session.selectConversation(id: id, store: root.store)
+            if let conversation = root.store.conversation(id: id) {
+                root.store.expandedHostIDs.insert(conversation.hostID)
+                root.store.expandedProjectIDs.insert(conversation.projectID)
+            }
+            NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -45,6 +57,10 @@ struct KingAgentApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {}
+        }
+
+        Settings {
+            NotificationSettingsView()
         }
     }
 }

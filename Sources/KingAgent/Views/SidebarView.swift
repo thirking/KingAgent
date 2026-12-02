@@ -7,6 +7,7 @@ struct SidebarView: View {
     @ObservedObject var store: HostStore
     @ObservedObject var session: SessionController
     @ObservedObject var root: AppRoot
+    @Environment(\.openSettings) private var openSettings
 
     /// Collapses the whole host section from the「主机」header row.
     @State private var hostsSectionExpanded = true
@@ -81,6 +82,17 @@ struct SidebarView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            Button {
+                openSettings()
+            } label: {
+                Image(systemName: "gearshape")
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                    .sidebarHoverHighlight()
+            }
+            .buttonStyle(.plain)
+            .help("通知设置")
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -360,6 +372,9 @@ struct SidebarView: View {
                 .padding(.horizontal, 4)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let attention = session.sidebarAttention(for: conv.id) {
+                ConversationAttentionMark(attention: attention)
+            }
             if session.busyConversationIDs.contains(conv.id) {
                 ProgressView()
                     .controlSize(.mini)
@@ -394,6 +409,36 @@ struct SidebarView: View {
         case .connecting: return .yellow
         case .failed: return .red
         case .idle: return Color.secondary.opacity(0.4)
+        }
+    }
+}
+
+/// 没在看的对话：完成是圆点，提问和出错用不同形状，不单靠颜色。
+private struct ConversationAttentionMark: View {
+    let attention: ConversationAttention
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: attention == .done ? 8 : 13, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: 16, height: 16)
+            .help(attention.label)
+            .accessibilityLabel(attention.label)
+    }
+
+    private var symbol: String {
+        switch attention {
+        case .done: return "circle.fill"
+        case .ask: return "questionmark.circle.fill"
+        case .error: return "exclamationmark.circle.fill"
+        }
+    }
+
+    private var color: Color {
+        switch attention {
+        case .done: return .accentColor
+        case .ask: return .orange
+        case .error: return .red
         }
     }
 }

@@ -278,6 +278,8 @@ make_icon() {
 }
 
 write_info_plist() {
+  # CFBundleIdentifier 是 UNUserNotificationCenter 用来归属通知的身份。
+  # 本地通知没有 usage-description 键；没有这个 id 的 `swift run` 二进制发不了通知。
   cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

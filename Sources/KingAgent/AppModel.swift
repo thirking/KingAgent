@@ -271,6 +271,9 @@ final class SessionController: ObservableObject {
     /// Conversations with a running agent turn, including ones the user has switched away from.
     /// `isAgentBusy` only describes the active conversation, so this is what the sidebar reads.
     @Published private(set) var busyConversationIDs: Set<UUID> = []
+    /// 用户没在看的对话上，完成 / 出错留下的标记。提问不写在这里：切走之后侧边栏直接看
+    /// 各工作区还在等的 `pendingAsks`，避免「人看着的时候来的问题」切走后丢标记。
+    @Published private var conversationAttention: [UUID: ConversationAttention] = [:]
     private var activeConversationID: UUID?
     private weak var store: HostStore?
     /// 「准备好」的唯一发放口。`ensureConnected` 可能被从别处重复调用（切回对话、发送前），
@@ -316,7 +319,12 @@ final class SessionController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scheduleConnectionRecovery()
+                guard let self else { return }
+                // 回到前台时，眼前这条对话的横幅可以收掉。别的对话还没看，标记留着。
+                if let id = self.selectedConversationID {
+                    self.dropAttention(id)
+                }
+                self.scheduleConnectionRecovery()
             }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -556,10 +564,12 @@ final class SessionController: ObservableObject {
             selectedHostID = nil
             selectedProjectID = nil
             applyWorkspace(nil)
+            if let id { dropAttention(id) }
             return
         }
 
         selectedConversationID = id
+        dropAttention(id)
         selectedHostID = host.id
         selectedProjectID = project.id
         agentKind = conv.agentKind
@@ -667,6 +677,7 @@ final class SessionController: ObservableObject {
     func removeConversation(id: UUID, store: HostStore) {
         let snap = workspaces.removeValue(forKey: id)
         busyConversationIDs.remove(id)
+        dropAttention(id)
         store.removeConversation(id: id)
         Task {
             await snap?.bridge?.stop()
@@ -677,6 +688,7 @@ final class SessionController: ObservableObject {
             selectedConversationID = nil
             applyWorkspace(nil)
         }
+        syncAskBadge()
     }
 
     func removeProject(id: UUID, store: HostStore) {
@@ -684,6 +696,7 @@ final class SessionController: ObservableObject {
         for cid in convIDs {
             let snap = workspaces.removeValue(forKey: cid)
             busyConversationIDs.remove(cid)
+            dropAttention(cid)
             Task {
                 await snap?.bridge?.stop()
                 snap?.terminals.forEach { $0.stop() }
@@ -695,6 +708,7 @@ final class SessionController: ObservableObject {
             }
         }
         store.removeProject(id: id)
+        syncAskBadge()
     }
 
     func removeHost(id: UUID, store: HostStore) {
@@ -702,6 +716,7 @@ final class SessionController: ObservableObject {
         for cid in convIDs {
             let snap = workspaces.removeValue(forKey: cid)
             busyConversationIDs.remove(cid)
+            dropAttention(cid)
             Task {
                 await snap?.bridge?.stop()
                 snap?.terminals.forEach { $0.stop() }
@@ -720,6 +735,7 @@ final class SessionController: ObservableObject {
             selectedProjectID = nil
             applyWorkspace(nil)
         }
+        syncAskBadge()
     }
 
     // MARK: - Workspace snapshot
@@ -1632,6 +1648,7 @@ final class SessionController: ObservableObject {
             workspaces[conversationID] = workspace
             setBusy(!stopped, conversationID: conversationID)
         }
+        syncAskBadge()
         if let store { persistChatIfNeeded(conversationID: conversationID, store: store) }
     }
 
@@ -1867,10 +1884,12 @@ final class SessionController: ObservableObject {
         }
         if conversationID != activeConversationID {
             applyEventToWorkspace(event, conversationID: conversationID)
+            noteAttention(event, conversationID: conversationID)
             return
         }
         applyEventToLive(event)
         saveWorkspaceIfNeeded()
+        noteAttention(event, conversationID: conversationID)
         schedulePersistChat(conversationID: conversationID, immediate: Self.isTurnBoundary(event))
         // 这一轮 Agent 可能改过工作区，收尾时重读一次，面板的变更数才不会停在旧值。
         // 只在已经是仓库时重读：非仓库的项目不必每轮都去远端问一次。
@@ -2375,6 +2394,7 @@ final class SessionController: ObservableObject {
         }
         pendingAsks.removeFirst()
         saveWorkspaceIfNeeded()
+        syncAskBadge()
         let target = bridge
         Task { await target?.answerAsk(ask) }
     }
@@ -2385,6 +2405,7 @@ final class SessionController: ObservableObject {
         guard !pendingAsks.isEmpty else { return }
         let ask = pendingAsks.removeFirst()
         saveWorkspaceIfNeeded()
+        syncAskBadge()
         let target = bridge
         Task { await target?.skipAsk(requestID: ask.requestID) }
     }
@@ -2888,6 +2909,85 @@ final class SessionController: ObservableObject {
     private func expandedProjectDirectory() async -> String? {
         guard let project = projectDirectory(), let fs = remoteFS else { return nil }
         return try? await fs.expandPath(project)
+    }
+
+    // MARK: - 完成 / 提问 / 出错
+
+    /// 侧边栏该给这条对话画的标记。正在看的那条不画：提问面板和正文已经在眼前。
+    func sidebarAttention(for conversationID: UUID) -> ConversationAttention? {
+        guard conversationID != selectedConversationID else { return nil }
+        if hasPendingAsk(conversationID) { return .ask }
+        return conversationAttention[conversationID]
+    }
+
+    /// 完成、提问、出错。人正在看这条对话且应用在前台时只更新角标，不弹通知。
+    private func noteAttention(_ event: RemoteAgentEvent, conversationID: UUID) {
+        let kind: ConversationAttention
+        let body: String
+        switch event {
+        case .done:
+            kind = .done
+            body = "这一轮已经完成"
+        case .ask(let ask):
+            kind = .ask
+            let question = (ask.current?.question ?? ask.questions.first?.question ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            body = question.isEmpty ? "需要你回答一个问题" : question
+        case .error(let message):
+            kind = .error
+            body = Self.compactError(message)
+        default:
+            return
+        }
+
+        let selected = conversationID == selectedConversationID
+        if selected {
+            if conversationAttention[conversationID] != nil {
+                conversationAttention[conversationID] = nil
+            }
+        } else if conversationAttention[conversationID] != kind {
+            conversationAttention[conversationID] = kind
+        }
+        syncAskBadge()
+        guard AgentNotifier.shouldNotify(
+            conversationIsSelected: selected,
+            appIsActive: AgentNotifier.hostIsActiveApp
+        ) else { return }
+        AgentNotifier.shared.notify(
+            kind: kind,
+            conversationID: conversationID,
+            title: store?.conversation(id: conversationID)?.title ?? "KingAgent",
+            body: body
+        )
+    }
+
+    private func dropAttention(_ id: UUID) {
+        if conversationAttention[id] != nil {
+            conversationAttention[id] = nil
+        }
+        AgentNotifier.shared.withdraw(conversationID: id)
+    }
+
+    private func syncAskBadge() {
+        AgentNotifier.shared.updateAskBadge(count: pendingAskCount())
+    }
+
+    private func pendingAskCount() -> Int {
+        var count = 0
+        var seen = Set<UUID>()
+        if let id = activeConversationID {
+            count += pendingAsks.count
+            seen.insert(id)
+        }
+        for (id, snap) in workspaces where !seen.contains(id) {
+            count += snap.pendingAsks.count
+        }
+        return count
+    }
+
+    private func hasPendingAsk(_ id: UUID) -> Bool {
+        if id == activeConversationID { return !pendingAsks.isEmpty }
+        return workspaces[id]?.pendingAsks.isEmpty == false
     }
 }
 
