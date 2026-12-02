@@ -12,7 +12,7 @@ struct AgentKindIcon: View {
         var loaded: [String: NSImage] = [:]
         for kind in AgentKind.allCases {
             guard let name = kind.brandIcon?.name,
-                  let url = Bundle.module.url(forResource: name, withExtension: "pdf"),
+                  let url = AppResources.bundle.url(forResource: name, withExtension: "pdf"),
                   let image = NSImage(contentsOf: url) else { continue }
             // The assets are vector PDFs. AppKit-backed hosts (a Picker's popup
             // button, its menu items) draw the NSImage at its own size and ignore

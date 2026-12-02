@@ -72,7 +72,7 @@ struct SidebarView: View {
 
     /// Bundled app icon, loaded once. `resizable()` scales it; the source is 1024px.
     private static let appIcon: NSImage? = {
-        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else { return nil }
+        guard let url = AppResources.bundle.url(forResource: "AppIcon", withExtension: "png") else { return nil }
         return NSImage(contentsOf: url)
     }()
 

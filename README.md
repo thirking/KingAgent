@@ -101,7 +101,7 @@ Unix 端同时按进程树和继承的运行标识清理脱离进程组的工具
 
 Pull Request，以及推送到 `main`，会跑 `.github/workflows/ci.yml`。运行环境是 GitHub 托管的 `macos-15`（镜像里已有完整 Xcode）。不要改到 Linux 或 Windows：Command Line Tools 没有 `SwiftUIMacros`，这个应用编不过。
 
-`macos-15` 镜像里的默认 `Xcode.app` 是 16.4，它的 macOS 15 SDK 没有 `glassEffect`。工作流改用同一镜像里的 Xcode 26.3：`DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer`，然后执行 `swift build` 和 `python3 scripts/verify_agent_stop.py`。这一步只编译、跑本地回归，不签名，也不打安装包。不需要任何 Secret。
+`macos-15` 镜像里的默认 `Xcode.app` 是 16.4，它的 macOS 15 SDK 没有 `glassEffect`。工作流改用同一镜像里的 Xcode 26.3：`DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer`，然后执行 `swift build`、本地回归，以及 `scripts/package_app.sh`。打包会做 ad-hoc 签名，并启动安装包里的二进制，确认资源 bundle 能加载、输出里没有 `could not load resource bundle`。不需要任何 Secret。
 
 ## 打包
 
@@ -117,6 +117,8 @@ scripts/package_app.sh
 - `dist/KingAgent-<版本>-macos.dmg`：把应用拖到「应用程序」
 
 版本号和 build 只读 `Sources/KingAgent/KingAgentApp.swift` 里的 `AppInfo.version` / `AppInfo.build`。产物架构跟编译机一致；GitHub 的 `macos-15` runner 是 Apple Silicon，所以 Release 里的 DMG 是 arm64。
+
+资源 bundle 只放在 `Contents/Resources`，不放在 `.app` 根目录。`swift build` 给可执行文件生成的 `Bundle.module` 只查根目录和编译机的 `.build` 路径，找不到就直接崩溃；根目录多放一个 bundle 又会让 `codesign --verify --strict` 报 `unsealed contents present in the bundle root`。应用自己的图片走 `AppResources`，先查 `Contents/Resources`。SwiftTerm 1.20 加载 `Shaders.metal` 时同样先查这里，不会调用 `Bundle.module`。
 
 应用不开 App Sandbox，因为它要拉起系统 `ssh` 和伪终端。Bundle ID 是 `com.thirking.KingAgent`，改 `scripts/package_app.sh` 顶部的 `BUNDLE_ID` 即可。`scripts/package_app.sh --plan` 只打印版本、签名方式和更新地址，不编译。
 

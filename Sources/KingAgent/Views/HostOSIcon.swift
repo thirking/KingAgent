@@ -12,7 +12,7 @@ struct HostOSIcon: View {
     private static let images: [String: NSImage] = {
         var loaded: [String: NSImage] = [:]
         for name in ["MacOS", "Windows"] {
-            guard let url = Bundle.module.url(forResource: name, withExtension: "pdf"),
+            guard let url = AppResources.bundle.url(forResource: name, withExtension: "pdf"),
                   let image = NSImage(contentsOf: url) else { continue }
             // The assets are vector PDFs. AppKit-backed hosts draw the NSImage at
             // its own size and ignore the SwiftUI frame, so it has to carry a

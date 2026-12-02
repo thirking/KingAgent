@@ -704,7 +704,7 @@ struct ChatView: View {
 
     /// Loaded once: the bundled mark never changes at runtime.
     private static let mascot: NSImage? = {
-        guard let url = Bundle.module.url(forResource: "mascot", withExtension: "png") else {
+        guard let url = AppResources.bundle.url(forResource: "mascot", withExtension: "png") else {
             return nil
         }
         return NSImage(contentsOf: url)

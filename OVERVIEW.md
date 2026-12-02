@@ -61,7 +61,7 @@ KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 
 ## 3. 整体架构
 
 ```
-  KingAgentApp (@main)  设 .regular 激活策略；Bundle.module 的 AppIcon 作运行时图标
+  KingAgentApp (@main)  设 .regular 激活策略；AppResources 的 AppIcon 作运行时图标
         │
   ContentView ──┬─ SidebarView / HostEditSheet / NewConversationSheet / RenameConversationSheet
         │       │  / ProjectEditSheet（添加项目 / 编辑项目）

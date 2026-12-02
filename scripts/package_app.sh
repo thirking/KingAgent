@@ -46,7 +46,8 @@
 #
 # Full packaging needs macOS and a full Xcode. On the GitHub macos-15 image
 # that is Xcode 26.3 (the default Xcode.app is 16.4 and lacks glassEffect).
-# --plan does not build.
+# --plan does not build. After signing, scripts/verify_packaged_app.sh checks
+# the resource bundles and launches the app.
 
 set -euo pipefail
 
@@ -68,7 +69,7 @@ STAGE_DIR=""
 ICON_SCRATCH=""
 
 usage() {
-  sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 is_set() {
@@ -424,7 +425,9 @@ assemble_app() {
   fi
   if [[ "$found_bundle" -eq 0 ]]; then
     echo "error: SwiftPM did not emit a .bundle next to $BIN_DIR/KingAgent." >&2
-    echo "Bundle.module crashes at launch without KingAgent's resource bundle in Contents/Resources." >&2
+    echo "The packaged app loads KingAgent_KingAgent.bundle and SwiftTerm_SwiftTerm.bundle from Contents/Resources." >&2
+    echo "Do not put those bundles at the .app root: codesign --verify --strict rejects unsealed root contents," >&2
+    echo "and the generated Bundle.module accessor is not used (it fatalErrors unless the bundle is at that root or the CI .build path)." >&2
     ls -la "$BIN_DIR" >&2 || true
     exit 1
   fi
@@ -433,6 +436,7 @@ assemble_app() {
   if [[ "$real_dir" != "$BIN_DIR" ]]; then
     copy_dylibs_from "$real_dir"
   fi
+  expose_swiftterm_shader
 
   write_info_plist
   make_icon
@@ -445,12 +449,41 @@ sign_path() {
   codesign --force "$@" --sign "$IDENTITY" "$target"
 }
 
+# SwiftTerm looks up "Shaders.metal" / "default.metallib" at the bundle's
+# resource root (not in a subdirectory). `swift build` sometimes keeps the
+# source path (Apple/Metal/Shaders.metal). Copy a nested file up so the
+# packaged terminal can compile shaders without calling Bundle.module.
+expose_swiftterm_shader() {
+  local bundle="$APP/Contents/Resources/SwiftTerm_SwiftTerm.bundle"
+  [[ -d "$bundle" ]] || return 0
+  local dest_dir="$bundle"
+  if [[ -d "$bundle/Contents/Resources" ]]; then
+    dest_dir="$bundle/Contents/Resources"
+  fi
+  if [[ -f "$dest_dir/Shaders.metal" || -f "$dest_dir/default.metallib" ]]; then
+    return 0
+  fi
+  local nested="" path
+  while IFS= read -r path; do
+    nested="$path"
+    break
+  done < <(find "$bundle" \( -name 'Shaders.metal' -o -name 'default.metallib' \))
+  if [[ -z "$nested" ]]; then
+    return 0
+  fi
+  ditto "$nested" "$dest_dir/$(basename "$nested")"
+  echo "placed $(basename "$nested") at $(basename "$dest_dir") for SwiftTerm's resource lookup"
+}
+
 copy_bundles_from() {
   local dir="$1"
   local bundle
   local copied=0
   for bundle in "$dir"/*.bundle; do
     [[ -d "$bundle" ]] || continue
+    # Contents/Resources, not next to Contents/. A root-level bundle makes
+    # `codesign --verify --strict` fail with "unsealed contents present in
+    # the bundle root". AppResources and SwiftTerm both look here.
     ditto "$bundle" "$APP/Contents/Resources/$(basename "$bundle")" || exit 1
     echo "bundled resource $(basename "$bundle")"
     copied=1
@@ -784,6 +817,7 @@ main() {
   build_release
   assemble_app
   sign_app
+  "$ROOT/scripts/verify_packaged_app.sh" "$APP"
   make_dmg
   notarize_dmg
   write_metadata
