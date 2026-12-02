@@ -2076,7 +2076,7 @@ struct AgentTurnBubble: View, Equatable {
     /// Identity comes from position, not content. A streaming token rewrites the text on every
     /// update, and the old content-derived ids made SwiftUI tear this row down and rebuild it
     /// per token — which showed up as the transcript scrollbar moving on its own.
-    private enum Section {
+    private enum Section: Equatable {
         case text(String, isError: Bool)
         case tools([ToolCallRecord])
         case images([AttachedImage], placeholder: Int)
@@ -2169,7 +2169,11 @@ struct AgentTurnBubble: View, Equatable {
                     }
                 }
             } else if let conclusionIndex {
-                sectionView(items[conclusionIndex])
+                // 末尾这段还在追字时才用纯文本。前面的段落已经结束，在过程区里排 Markdown。
+                sectionView(
+                    items[conclusionIndex],
+                    streaming: turned.map { $0.end == nil } ?? false
+                )
                 // 结案陈词下面挂一行「复制 + 时间」。时间取回合结束时刻——陈词是流式追写的，
                 // 落笔那一刻还不算完，用户关心的也是「这轮什么时候定下来」。
                 if case .text(let text, _) = items[conclusionIndex] {
@@ -2235,10 +2239,15 @@ struct AgentTurnBubble: View, Equatable {
                                 trailingGap: !items.isEmpty
                             )
                         }
-                        ForEach(items.indices, id: \.self) { index in
-                            sectionView(items[index])
-                                .padding(.top, index == 0 ? 0 : 16)
-                        }
+                        // 已结束的段落不跟着末尾的 token 重绘。正文每变一个字，这一轮的
+                        // messages 就不相等，气泡会重跑；这里把过程区按内容判等，
+                        // Markdown 只在某段真正定稿或改字时排一次。
+                        SettledSectionList(
+                            sections: items,
+                            onPreviewImage: onPreviewImage,
+                            onOpenSubagent: onOpenSubagent
+                        )
+                        .equatable()
                     }
                     .padding(.top, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2286,7 +2295,25 @@ struct AgentTurnBubble: View, Equatable {
     }
 
     @ViewBuilder
-    private func sectionView(_ section: Section) -> some View {
+    private func sectionView(_ section: Section, streaming: Bool = false) -> some View {
+        Self.render(
+            section,
+            streaming: streaming,
+            onPreviewImage: onPreviewImage,
+            onOpenSubagent: onOpenSubagent
+        )
+    }
+
+    /// 一次输出是一段正文（工具、子代理、图片或提示把它和前后段切开）。
+    /// 还在往这段里追字时用纯文本；这段已经结束，或整轮已经结束，才排 Markdown。
+    /// 错误行本身不长，直接排版。
+    @ViewBuilder
+    private static func render(
+        _ section: Section,
+        streaming: Bool,
+        onPreviewImage: ((AttachedImage) -> Void)?,
+        onOpenSubagent: ((UUID) -> Void)?
+    ) -> some View {
         switch section {
         case .images(let images, let placeholder):
             if !images.isEmpty {
@@ -2299,19 +2326,15 @@ struct AgentTurnBubble: View, Equatable {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
             }
         case .text(let text, let isError):
-            // 这一轮还在长的时候不走 Markdown。每来一块就整篇重排，主线程会被
-            // NSTextView 堵住，后面的字只能排队，看起来就是正文一点一点挤出来。
-            // 回合结束再排一次版。
-            if let turned, turned.end == nil, !isError {
+            if streaming, !isError {
                 Text(verbatim: text)
                     .font(.body)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                MarkdownBody(source: text, tint: isError ? .red : nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SettledMarkdownBlock(text: text, isError: isError)
+                    .equatable()
             }
         case .tools(let tools):
             ToolBatchCard(tools: tools)
@@ -2320,6 +2343,46 @@ struct AgentTurnBubble: View, Equatable {
         case .tip(let message):
             CenteredTipView(message: message)
         }
+    }
+
+    /// 过程区里已经结束的段落。末尾那段正文每来一个 token 都会让整轮 `messages` 变掉，
+    /// 但这些段落的内容没变，就不要重排它们的 Markdown，也不要重画工具卡。
+    private struct SettledSectionList: View, Equatable {
+        let sections: [Section]
+        var onPreviewImage: ((AttachedImage) -> Void)?
+        var onOpenSubagent: ((UUID) -> Void)?
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sections == rhs.sections
+        }
+
+        var body: some View {
+            ForEach(sections.indices, id: \.self) { index in
+                AgentTurnBubble.render(
+                    sections[index],
+                    streaming: false,
+                    onPreviewImage: onPreviewImage,
+                    onOpenSubagent: onOpenSubagent
+                )
+                .padding(.top, index == 0 ? 0 : 16)
+            }
+        }
+    }
+}
+
+/// 定稿正文。父视图每个 token 都会重建，靠判等挡住 `MarkdownParser` 和 NSTextView 的重排。
+private struct SettledMarkdownBlock: View, Equatable {
+    let text: String
+    let isError: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.isError == rhs.isError
+    }
+
+    var body: some View {
+        MarkdownBody(source: text, tint: isError ? .red : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
