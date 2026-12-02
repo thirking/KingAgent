@@ -54,6 +54,8 @@ actor SSHClient {
     private(set) var shellKind: RemoteShellKind = .unix
     /// Remote platform, probed alongside the shell on connect. Nil when the probe failed.
     private(set) var osKind: RemoteOSKind?
+    /// 本次连接只清理一次上次退出留下的运行目录，避免误伤本进程刚启动的 Agent。
+    private var didReapStaleRuns = false
     /// Wall clock, not a monotonic clock: laptop sleep does not move a monotonic clock,
     /// so a session that looked fresh before the lid closed would skip the wake probe.
     private var lastAliveAt: Date?
@@ -392,20 +394,40 @@ actor SSHClient {
     }
 
     func disconnect() {
-        if let p = masterProcess, p.isRunning {
-            p.interrupt()
+        if let process = masterProcess, process.isRunning {
+            process.terminate()
+            if !waitUntilStopped(process, timeout: 1) {
+                killIfRunning(process)
+            }
         }
         masterProcess = nil
         let process = Process()
         process.executableURL = URL(fileURLWithPath: sshExecutable)
-        process.arguments = baseSSHArgs(extra: ["-O", "exit"]) + [profile.sshTarget]
-        try? process.run()
-        process.waitUntilExit()
+        // `-O exit` 走本地 ControlMaster socket。主机不可达时 ssh 仍可能去新建连接，必须自己计时杀掉。
+        process.arguments = baseSSHArgs(extra: ["-O", "exit", "-o", "ConnectTimeout=2"]) + [profile.sshTarget]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        if (try? process.run()) != nil, !waitUntilStopped(process, timeout: 3) {
+            killIfRunning(process)
+        }
         isConnected = false
         needsNewMaster = false
         lastAliveAt = nil
         disconnectReason = nil
         try? FileManager.default.removeItem(atPath: controlPath)
+    }
+
+    /// 连接建立后、恢复会话前调用。失败也只尝试一次，把原因交回界面，不再占住退出或启动。
+    func reapStaleRuns() async -> StaleRunCleanup.Notice? {
+        if didReapStaleRuns { return nil }
+        didReapStaleRuns = true
+        do {
+            let output = try await run(RemoteAgentProcess.reapCommand(kind: shellKind), timeout: 8)
+            return StaleRunCleanup.notice(from: output)
+        } catch {
+            return StaleRunCleanup.failureNotice(error.localizedDescription)
+        }
     }
 
     func wrap(_ remoteCommand: String, cwd: String? = nil) -> String {
@@ -504,6 +526,24 @@ actor SSHClient {
         _ = await errTask.value
         if timedOut { throw SSHError.timeout }
         return (stdoutBox.text, stderrBox.text, process.terminationStatus)
+    }
+
+    /// `disconnect` 不能 `waitUntilExit`：主机不可达时 `-O exit` 可能去新建连接，退出会被挂住。
+    private func waitUntilStopped(_ process: Process, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return !process.isRunning
+    }
+
+    private func killIfRunning(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        if waitUntilStopped(process, timeout: 0.4) { return }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
     }
 
     /// Upload a local file via scp over the multiplexed ControlMaster socket.

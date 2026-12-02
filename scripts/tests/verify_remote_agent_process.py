@@ -130,6 +130,56 @@ class RemoteAgentProcessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, "supervisor trusted a symlinked state directory")
         self.assertEqual(list(target.iterdir()), [])
 
+    def test_reap_empty_is_success(self):
+        result = subprocess.run(self.command("reap"), env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"stopped": [], "failed": []})
+
+    @unittest.skipIf(os.name == "nt", "POSIX process sessions")
+    def test_reap_stops_live_run_and_ignores_finished(self):
+        import shlex
+        pids = self.root / "pids.json"
+        script = self.root / "agent.py"
+        script.write_text(
+            "import json, os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(60)'], "
+            "start_new_session=True)\n"
+            f"open({str(pids)!r}, 'w').write(json.dumps([os.getpid(), child.pid]))\n"
+            "time.sleep(60)\n"
+        )
+        process = self.launch(f"exec {shlex.quote(sys.executable)} {shlex.quote(str(script))}")
+        self.wait_for_pids(pids)
+        finished = self.root / ".kingagent" / "runs" / "finished"
+        finished.mkdir(mode=0o700)
+        (finished / "state.json").write_text('{"pid": null}')
+        result = subprocess.run(self.command("reap"), env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["stopped"], [self.token])
+        self.assertEqual(payload["failed"], [])
+        self.assertFalse(any(self.running(pid) for pid in self.pids), "reap left a live run behind")
+        process.wait(timeout=5)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file permissions")
+    def test_reap_rejects_shared_state_directory(self):
+        state = self.root / ".kingagent"
+        state.mkdir(mode=0o777)
+        state.chmod(0o777)
+        result = subprocess.run(self.command("reap"), env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0, "reap trusted a shared state directory")
+        self.assertEqual(list(state.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX file permissions and symbolic links")
+    def test_reap_rejects_symlinked_state_directory(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (self.root / ".kingagent").symlink_to(target, target_is_directory=True)
+        result = subprocess.run(self.command("reap"), env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0, "reap trusted a symlinked state directory")
+        self.assertEqual(list(target.iterdir()), [])
+
     @unittest.skipIf(os.name == "nt", "POSIX file permissions")
     def test_rejects_shared_state_directory(self):
         state = self.root / ".kingagent"

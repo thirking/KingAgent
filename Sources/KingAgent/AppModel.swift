@@ -1039,6 +1039,8 @@ final class SessionController: ObservableObject {
                 await refreshFiles()
                 await refreshGit()
             }
+            // 已有连接时也要先看运行目录：这条连接可能是切走对话时建的，当时还没恢复会话。
+            await reapStaleRemoteRuns(client: client, conversationID: conversationID)
             if agentKind == .claude, !bridgeIsStarted {
                 await startPersistentClaude()
             }
@@ -1058,6 +1060,8 @@ final class SessionController: ObservableObject {
             try await client.connect()
             markHostConnected(host.id, client: client)
             await recordHostOS(hostID: host.id, client: client)
+            // 恢复 claudeSessionID / grokSessionID 之前先停掉上次退出留下的远端 CLI。
+            await reapStaleRemoteRuns(client: client, conversationID: conversationID)
             guard activeConversationID == conversationID else {
                 // still cache SSH for later
                 return
@@ -2746,9 +2750,169 @@ final class SessionController: ObservableObject {
         saveWorkspaceIfNeeded()
     }
 
+    // MARK: - Quit
+
+    /// 当前或后台对话里还有没退出的 Agent。给退出确认框用，不能去等 SSH。
+    var hasRunningAgents: Bool {
+        if isAgentBusy || isAgentStopping || bridgeIsStarted || !busyConversationIDs.isEmpty {
+            return true
+        }
+        return workspaces.values.contains { $0.isAgentBusy || $0.isAgentStopping || $0.bridgeIsStarted }
+    }
+
+    /// 停掉全部远端 Agent，把对话写盘，再关掉 ControlMaster。
+    /// 到点就返回：SSH 无响应时不能把退出挂死。没停掉的进程下次连接再按运行目录清。
+    func shutdownForTermination(timeout: Duration = .seconds(20)) async {
+        let completion = QuitCompletion()
+        let work = Task { @MainActor in
+            await self.stopAllAgentBridges()
+            self.finishQuitBookkeeping()
+            await self.closeControlMasters()
+            completion.finish()
+        }
+        let limit = Task {
+            try? await Task.sleep(for: timeout)
+            completion.finish()
+        }
+        await completion.wait()
+        limit.cancel()
+        _ = work
+    }
+
+    /// 每个 SSH 连接只清一次。清的是 `~/.kingagent/runs` 里仍记着 pid 的上次运行，发生在 `--resume` 之前。
+    func reapStaleRemoteRuns(client: SSHClient, conversationID: UUID) async {
+        guard let notice = await client.reapStaleRuns() else { return }
+        if activeConversationID == conversationID {
+            appendSystem(notice.text, isError: notice.isError)
+        } else if var snapshot = workspaces[conversationID] {
+            snapshot.chatMessages.append(Self.makeSystemMessage(notice.text, isError: notice.isError))
+            workspaces[conversationID] = snapshot
+        }
+        if let store {
+            persistChatIfNeeded(conversationID: conversationID, store: store)
+        }
+    }
+
+    private func stopAllAgentBridges() async {
+        for entry in sendTasks.values {
+            entry.task.cancel()
+        }
+        sendTasks.removeAll()
+        let bridges = agentBridges()
+        await withTaskGroup(of: Void.self) { group in
+            for bridge in bridges {
+                group.addTask {
+                    _ = await bridge.stop()
+                }
+            }
+        }
+    }
+
+    private func agentBridges() -> [AgentBridge] {
+        var bridges: [AgentBridge] = []
+        func append(_ bridge: AgentBridge?) {
+            guard let bridge else { return }
+            if bridges.contains(where: { $0 === bridge }) { return }
+            bridges.append(bridge)
+        }
+        append(self.bridge)
+        for snapshot in workspaces.values {
+            append(snapshot.bridge)
+        }
+        return bridges
+    }
+
+    private func finishQuitBookkeeping() {
+        isAgentStopping = false
+        isAgentBusy = false
+        bridgeIsStarted = false
+        pendingAsks = []
+        recapIsPending = false
+        flushStreamBuffer()
+        Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
+        Self.finishTurn(messages: &chatMessages)
+        turnStartedAt = nil
+        liveThinking = ""
+        for id in Array(workspaces.keys) {
+            guard var snapshot = workspaces[id] else { continue }
+            snapshot.isAgentBusy = false
+            snapshot.isAgentStopping = false
+            snapshot.bridgeIsStarted = false
+            snapshot.pendingAsks = []
+            Self.publishStreamBuffer(streamBuffer: &snapshot.streamBuffer, messages: &snapshot.chatMessages)
+            Self.finishRunningSubagents(runs: &snapshot.subagents, messages: &snapshot.chatMessages, status: .failed)
+            Self.finishTurn(messages: &snapshot.chatMessages)
+            snapshot.turnStartedAt = nil
+            snapshot.liveThinking = ""
+            workspaces[id] = snapshot
+        }
+        busyConversationIDs.removeAll()
+        saveWorkspaceIfNeeded()
+        if let store {
+            var ids = Set(workspaces.keys)
+            if let activeConversationID {
+                ids.insert(activeConversationID)
+            }
+            for id in ids {
+                persistChatIfNeeded(conversationID: id, store: store)
+            }
+        }
+        flushPersistChat()
+        store?.save()
+    }
+
+    private func closeControlMasters() async {
+        for snapshot in workspaces.values {
+            snapshot.terminals.forEach { $0.stop() }
+        }
+        terminals.forEach { $0.stop() }
+        var clients: [SSHClient] = []
+        func append(_ client: SSHClient?) {
+            guard let client else { return }
+            if clients.contains(where: { $0 === client }) { return }
+            clients.append(client)
+        }
+        for client in hostSSH.values {
+            append(client)
+        }
+        append(ssh)
+        for client in clients {
+            await client.disconnect()
+        }
+    }
+
     /// 项目根目录的绝对路径。`remotePath` 是文件页当前浏览到的目录，可能是子目录，不能拿来跑 git。
     private func expandedProjectDirectory() async -> String? {
         guard let project = projectDirectory(), let fs = remoteFS else { return nil }
         return try? await fs.expandPath(project)
+    }
+}
+
+/// 退出清理和超时共用一个出口。先到的放行，后到的忽略。
+private final class QuitCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var finished = false
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            self.lock.lock()
+            if self.finished {
+                self.lock.unlock()
+                continuation.resume()
+            } else {
+                self.continuation = continuation
+                self.lock.unlock()
+            }
+        }
     }
 }

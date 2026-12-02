@@ -20,6 +20,7 @@ def main():
         ROOT / "Sources/KingAgent/Models/HostProfile.swift",
         ROOT / "Sources/KingAgent/Models/RemoteOSKind.swift",
         ROOT / "Sources/KingAgent/Support/ShellQuoting.swift",
+        ROOT / "Sources/KingAgent/Services/RemoteAgentProcess.swift",
         ROOT / "Sources/KingAgent/Services/SSHLiveness.swift",
         ROOT / "Sources/KingAgent/Services/SSHClient.swift",
         ROOT / "scripts/tests/SSHLivenessHarness.swift",

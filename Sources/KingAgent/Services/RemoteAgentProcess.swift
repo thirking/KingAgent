@@ -10,6 +10,11 @@ enum RemoteAgentProcess {
         pythonCommand(arguments: ["stop", id.uuidString], kind: kind)
     }
 
+    /// 扫一遍 `~/.kingagent/runs`，停掉 state.json 里还记着 pid 的上次运行。
+    static func reapCommand(kind: RemoteShellKind) -> String {
+        pythonCommand(arguments: ["reap"], kind: kind)
+    }
+
     private static func pythonCommand(arguments: [String], kind: RemoteShellKind) -> String {
         let code = "import base64;exec(base64.b64decode('\(Data(supervisor.utf8).base64EncodedString())'))"
         let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
@@ -40,18 +45,27 @@ enum RemoteAgentProcess {
     // 因此停止发生在 SSH 命令真正落地之前时，也不会稍后冒出一个新 Agent。
     static let supervisor = #"""
 import base64, contextlib, json, os, pathlib, signal, stat, subprocess, sys, time
-action, token = sys.argv[1:3]
-# 共享临时目录可被其他用户预建或替换；状态只放进当前用户拥有的私有目录。
+action = sys.argv[1]
+token = ''
 root = pathlib.Path.home()
-for part in ('.kingagent', 'runs', token):
-    root = root / part
-    root.mkdir(exist_ok=True, mode=0o700)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise RuntimeError('Agent state path is not a directory: ' + str(root))
-    if os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-        raise RuntimeError('Agent state directory must be private: ' + str(root))
 state_path = root / 'state.json'
+
+def activate(token_value):
+    # 共享临时目录可被其他用户预建或替换；状态只放进当前用户拥有的私有目录。
+    global token, root, state_path, job_name
+    token = token_value
+    root = pathlib.Path.home()
+    for part in ('.kingagent', 'runs', token):
+        root = root / part
+        root.mkdir(exist_ok=True, mode=0o700)
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError('Agent state path is not a directory: ' + str(root))
+        if os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise RuntimeError('Agent state directory must be private: ' + str(root))
+    state_path = root / 'state.json'
+    if os.name == 'nt':
+        job_name = 'Local\\KingAgent-' + token
 
 @contextlib.contextmanager
 def locked():
@@ -113,7 +127,7 @@ if os.name == 'nt':
     for name, (arguments, result) in signatures.items():
         function = getattr(kernel, name)
         function.argtypes, function.restype = arguments, result
-    job_name = 'Local\\KingAgent-' + token
+    job_name = ''
 
     def launch_windows(command):
         global windows_job, windows_gate
@@ -149,7 +163,8 @@ if os.name == 'nt':
 
 def unix_processes():
     # 环境标识跟随工具继承，父进程先退出、setsid 脱组之后仍能找到本次运行的工具。
-    table = subprocess.check_output(['ps', 'eww', '-axo', 'pid=,ppid=,command='], text=True)
+    # `axeww -o` 在 BSD ps（macOS）和 procps（Linux）上都能带出环境；`-axo` 只有 macOS 认。
+    table = subprocess.check_output(['ps', 'axeww', '-o', 'pid=,ppid=,command='], text=True)
     marker = 'KINGAGENT_RUN_ID=' + token
     return [(int(pid), int(parent), marker in command.split())
             for fields in (row.split(None, 2) for row in table.splitlines()) if len(fields) == 3
@@ -208,7 +223,7 @@ def terminate_tree(pid):
                 except ProcessLookupError:
                     pass
 
-if action == 'stop':
+def perform_stop():
     with locked():
         state = read_state()
         # 保留取消标记，阻止尚未到达远端的旧启动命令。
@@ -217,6 +232,61 @@ if action == 'stop':
         terminate_tree(state.get('pid'))
         state['pid'] = None
         write_state(state)
+
+def assert_private(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError('Agent state path is not a directory: ' + str(path))
+    if os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise RuntimeError('Agent state directory must be private: ' + str(path))
+
+def reap():
+    base = pathlib.Path.home() / '.kingagent'
+    if not base.exists() and not base.is_symlink():
+        print(json.dumps({'stopped': [], 'failed': []}))
+        return
+    assert_private(base)
+    runs = base / 'runs'
+    if not runs.exists() and not runs.is_symlink():
+        print(json.dumps({'stopped': [], 'failed': []}))
+        return
+    assert_private(runs)
+    stopped = []
+    failed = []
+    for child in sorted(runs.iterdir(), key=lambda item: item.name):
+        try:
+            info = child.lstat()
+        except OSError:
+            failed.append(child.name)
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        marker = child / 'state.json'
+        if not marker.exists():
+            continue
+        try:
+            state = json.loads(marker.read_text())
+        except Exception:
+            failed.append(child.name)
+            continue
+        if not state.get('pid'):
+            continue
+        try:
+            activate(child.name)
+            perform_stop()
+            stopped.append(child.name)
+        except Exception:
+            failed.append(child.name)
+    print(json.dumps({'stopped': stopped, 'failed': failed}))
+
+if action == 'reap':
+    reap()
+    sys.exit(0)
+
+activate(sys.argv[2])
+
+if action == 'stop':
+    perform_stop()
     sys.exit(0)
 
 process = None
@@ -254,4 +324,50 @@ finally:
                 kernel.CloseHandle(windows_job)
 sys.exit(code)
 """#
+}
+
+/// 启动前读 `~/.kingagent/runs/*/state.json` 的结果。停掉的是上次进程留下的 pid。
+enum StaleRunCleanup {
+    struct Notice: Equatable, Sendable {
+        var text: String
+        var isError: Bool
+    }
+
+    static func notice(from output: String) -> Notice? {
+        guard let object = jsonObject(in: output) else { return nil }
+        let failed = strings(object["failed"])
+        if !failed.isEmpty {
+            return failureNotice("\(failed.count) 个运行目录无法清理")
+        }
+        let stopped = strings(object["stopped"])
+        guard !stopped.isEmpty else { return nil }
+        return Notice(
+            text: "已停止 \(stopped.count) 个上次退出遗留的远端 Agent，避免恢复会话时两个进程抢同一个会话。",
+            isError: false
+        )
+    }
+
+    static func failureNotice(_ reason: String) -> Notice {
+        let detail = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = detail.isEmpty ? "" : "（\(detail)）"
+        return Notice(
+            text: "清理上次遗留的远端 Agent 失败\(suffix)。继续恢复可能与仍在运行的进程冲突。",
+            isError: true
+        )
+    }
+
+    private static func jsonObject(in output: String) -> [String: Any]? {
+        guard let line = output.split(whereSeparator: \.isNewline).last(where: {
+            $0.contains("{") && $0.contains("}")
+        }) else { return nil }
+        guard let data = String(line).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    private static func strings(_ value: Any?) -> [String] {
+        value as? [String] ?? []
+    }
 }

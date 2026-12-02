@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+enum StaleReapMode: Sendable {
+    case skip
+    case perform
+    case fail(String)
+}
+
 enum SSHError: Error {
     case notConnected(String)
     case processFailed(String)
@@ -18,11 +24,34 @@ actor SSHClient {
     var failNextStop = false
     var launchDelay: Duration = .zero
     var powershellInterpreter: String?
+    private(set) var disconnectCount = 0
+    private var staleReapMode: StaleReapMode = .skip
+    private var hangStop = false
 
     init(fixture: URL) { self.fixture = fixture }
     init(profile: HostProfile) { self.fixture = URL(fileURLWithPath: profile.remotePath) }
     func connect() throws {}
-    func disconnect() {}
+    func disconnect() { disconnectCount += 1 }
+
+    func setStaleReapMode(_ mode: StaleReapMode) { staleReapMode = mode }
+    func setHangStop(_ value: Bool) { hangStop = value }
+
+    func reapStaleRuns() async -> StaleRunCleanup.Notice? {
+        switch staleReapMode {
+        case .skip:
+            return nil
+        case .fail(let reason):
+            return StaleRunCleanup.failureNotice(reason)
+        case .perform:
+            do {
+                let output = try await run(RemoteAgentProcess.reapCommand(kind: shellKind), timeout: 10)
+                return StaleRunCleanup.notice(from: output)
+            } catch {
+                return StaleRunCleanup.failureNotice(error.localizedDescription)
+            }
+        }
+    }
+
     var disconnectReason: String? { nil }
     func wasRecentlyAlive() -> Bool { true }
     func confirmAlive() async -> Bool { true }
@@ -48,6 +77,10 @@ actor SSHClient {
         if failNextStop, command.contains("'stop'") {
             failNextStop = false
             throw SSHError.processFailed("模拟停止命令失败")
+        }
+        if hangStop, command.contains("'stop'") {
+            try await Task.sleep(for: .seconds(3))
+            throw SSHError.timeout
         }
         let process = try await makeExecProcess(command, cwd: cwd)
         let pipe = Pipe()
@@ -232,6 +265,9 @@ struct AgentStopHarness {
         try await verifyGrokMagpieReload(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyChatModelLaunch(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyMagpieCommitMessage(ssh: ssh)
+
+        try await verifyQuitStopsAgents(profile: profile, fixture: fixture)
+        try await verifyStaleRunsBeforeResume(profile: profile, fixture: fixture)
 
         if let interpreter = ProcessInfo.processInfo.environment["KINGAGENT_TEST_POWERSHELL"] {
             // 模拟 Windows Store 的假 python：能找到、返回 0，但完全不执行代码。
@@ -681,6 +717,107 @@ struct AgentStopHarness {
         precondition(controller.remoteSlashCommandNames.isEmpty, "新对话不能继承其他对话的命令")
         _ = await bridge.stop()
         print("PASS: 远端命令按对话恢复，后台 init 正确归属且新对话不串用")
+    }
+
+    @MainActor
+    static func verifyQuitStopsAgents(profile: HostProfile, fixture: URL) async throws {
+        let empty = StaleRunCleanup.notice(from: #"{"stopped":[],"failed":[]}"#)
+        let stopped = StaleRunCleanup.notice(from: "noise\n" + #"{"stopped":["abc"],"failed":[]}"#)
+        let failed = StaleRunCleanup.notice(from: #"{"stopped":["abc"],"failed":["bad"]}"#)
+        precondition(empty == nil, "没有遗留进程时不应提示")
+        precondition(
+            stopped?.isError == false && stopped?.text.contains("1") == true,
+            stopped?.text ?? "没有解析出停止结果"
+        )
+        precondition(failed?.isError == true && failed?.text.contains("失败") == true, failed?.text ?? "没有解析出失败结果")
+        precondition(StaleRunCleanup.failureNotice("SSH 命令超时").text.contains("遗留"))
+
+        let ssh = SSHClient(fixture: fixture)
+        let store = isolatedStore()
+        let sessionID = UUID().uuidString
+        var conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "退出", agentKind: .claude)
+        conversation.claudeSessionID = sessionID
+        store.conversations = [conversation]
+        let controller = SessionController()
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        controller.bridge = bridge
+        await controller.startPersistentClaude()
+        let alive = await bridge.processAlive
+        precondition(alive && controller.hasRunningAgents, "退出前应有正在运行的 Agent")
+        await controller.shutdownForTermination()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        let disconnects = await ssh.disconnectCount
+        precondition(disconnects == 1, "退出应关掉 SSH ControlMaster")
+        precondition(store.conversation(id: conversation.id)?.claudeSessionID == sessionID, "停止进程不能丢掉可恢复的会话")
+        precondition(!controller.hasRunningAgents)
+        print("PASS: 退出时停止远端 Agent、写盘并关闭连接")
+
+        await ssh.setStaleReapMode(.fail("SSH 命令超时"))
+        let warned = SessionController()
+        warned.selectConversation(id: conversation.id, store: store)
+        await warned.reapStaleRemoteRuns(client: ssh, conversationID: conversation.id)
+        let warning = warned.chatMessages.last
+        precondition(warning?.isError == true && warning?.text.contains("失败") == true && warning?.text.contains("遗留") == true)
+        print("PASS: 清理遗留运行失败时提示，不阻断恢复")
+
+        let hanging = SSHClient(fixture: fixture)
+        await hanging.setHangStop(true)
+        let slow = SessionController()
+        slow.selectConversation(id: conversation.id, store: store)
+        slow.remotePath = fixture.path
+        slow.ssh = hanging
+        let hungBridge = AgentBridge(ssh: hanging, profile: profile, agentKind: .claude)
+        slow.bridge = hungBridge
+        await slow.startPersistentClaude()
+        let started = ContinuousClock.now
+        await slow.shutdownForTermination(timeout: .milliseconds(400))
+        let elapsed = ContinuousClock.now - started
+        if let data = try? Data(contentsOf: fixture.appendingPathComponent("claude.pids")),
+           let pids = try? JSONDecoder().decode([Int32].self, from: data) {
+            for pid in pids where kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+        precondition(elapsed < .seconds(2), "SSH 无响应时退出不能一直等")
+        print("PASS: SSH 无响应时退出在时限内返回")
+    }
+
+    @MainActor
+    static func verifyStaleRunsBeforeResume(profile: HostProfile, fixture: URL) async throws {
+        let ssh = SSHClient(fixture: fixture)
+        await ssh.setStaleReapMode(.perform)
+        let sessionID = UUID().uuidString
+        let store = isolatedStore()
+        var conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "遗留", agentKind: .claude)
+        conversation.claudeSessionID = sessionID
+        store.conversations = [conversation]
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        try await bridge.start(resumeSessionID: sessionID) { _ in }
+        let stalePIDs = try JSONDecoder().decode([Int32].self, from: Data(contentsOf: fixture.appendingPathComponent("claude.pids")))
+        precondition(!stalePIDs.isEmpty)
+
+        let controller = SessionController()
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        controller.bridge = bridge
+        await controller.reapStaleRemoteRuns(client: ssh, conversationID: conversation.id)
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        let notice = controller.chatMessages.last
+        precondition(notice?.isError == false && notice?.text.contains("遗留") == true, "应说明已清掉上次留下的 Agent")
+        await bridge.stop()
+
+        let resumed = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        try await resumed.start(resumeSessionID: sessionID) { _ in }
+        let resumedAlive = await resumed.processAlive
+        precondition(resumedAlive, "清掉遗留进程后应能重新恢复会话")
+        await resumed.stop()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        await ssh.cleanup()
+        print("PASS: 恢复会话前按运行目录清掉上次留下的 Agent")
     }
 
     static func verifyStop(bridge: AgentBridge, ssh: SSHClient, kind: AgentKind, fixture: URL, simulateFailure: Bool = false) async throws {

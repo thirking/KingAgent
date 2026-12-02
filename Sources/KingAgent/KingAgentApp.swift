@@ -12,6 +12,8 @@ enum AppInfo {
 
 @main
 struct KingAgentApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     init() {
         // SPM 可执行文件默认不是前台 GUI 应用，窗口会“隐身”。
         NSApplication.shared.setActivationPolicy(.regular)
@@ -35,5 +37,37 @@ struct KingAgentApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var finishingTermination = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if finishingTermination {
+            return .terminateLater
+        }
+        let session = AppRoot.shared.session
+        if session.hasRunningAgents {
+            let alert = NSAlert()
+            alert.messageText = "有 Agent 正在运行"
+            alert.informativeText = "退出会停止这些远端 Agent，避免下次启动恢复会话时两个进程抢同一个会话。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "停止并退出")
+            alert.addButton(withTitle: "取消")
+            if alert.buttons.count > 1 {
+                alert.buttons[1].keyEquivalent = "\u{1b}"
+            }
+            if alert.runModal() != .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+        }
+        finishingTermination = true
+        Task { @MainActor in
+            await session.shutdownForTermination()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
