@@ -28,6 +28,31 @@ enum ChatRole: String, Codable, Sendable {
     case subagent
 }
 
+enum AgentPermissionMode: String, Codable, CaseIterable, Sendable {
+    case supervised
+    case autoAcceptEdits = "auto-accept-edits"
+    case auto
+    case fullAccess = "full-access"
+
+    var title: String {
+        switch self {
+        case .supervised: "监督"
+        case .autoAcceptEdits: "自动接受编辑"
+        case .auto: "自动"
+        case .fullAccess: "完全访问"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .supervised: "命令和文件修改需要时由你审批。"
+        case .autoAcceptEdits: "自动批准文件编辑，命令和其他操作仍可能需要审批。"
+        case .auto: "由 Agent 自动审核操作，并显示仍需要你审批的请求。"
+        case .fullAccess: "命令和文件编辑无需逐次审批。"
+        }
+    }
+}
+
 enum ThinkingEffort: String, Codable, Hashable, Sendable {
     case none, minimal, low, medium, high, xhigh, max, ultra, persistent
 
@@ -345,6 +370,25 @@ struct PendingAsk: Hashable, Sendable {
     var isLastQuestion: Bool { index + 1 >= questions.count }
 }
 
+struct PendingToolApproval: Sendable {
+    let id: UUID
+    let agent: AgentKind
+    let tool: String
+    let detail: String
+    let reason: String?
+    let options: [String]
+}
+
+enum PendingAgentPrompt {
+    case question(PendingAsk)
+    case approval(PendingToolApproval)
+
+    var approvalID: UUID? {
+        if case .approval(let approval) = self { return approval.id }
+        return nil
+    }
+}
+
 /// A subagent's own output, split out from the parent turn. Claude Code forwards it as
 /// ordinary assistant/user messages tagged with the Task call's `parent_tool_use_id`.
 enum SubagentEvent: Sendable {
@@ -384,6 +428,8 @@ enum RemoteAgentEvent: Sendable {
     case todoList([TodoItem])
     /// Agent 向用户提问（Claude `AskUserQuestion` / Grok `_x.ai/ask_user_question`），CLI 正停在这个请求上等答复。
     case ask(PendingAsk)
+    case approval(PendingToolApproval)
+    case approvalResolved(UUID)
     /// Grok `session_recap`：整段会话摘要，供用户切回对话时回忆上下文。
     case recap(summary: String)
     /// 请求过 recap，但 CLI 判定当前会话给不出摘要（太短 / 功能被关）。

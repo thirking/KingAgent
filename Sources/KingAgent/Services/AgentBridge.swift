@@ -1,8 +1,7 @@
 import Foundation
 import Darwin
 
-/// Streams remote CLI agent output as structured events.
-/// Primary multi-turn path: Claude Code `--input-format stream-json --output-format stream-json`.
+/// Streams Claude control frames, Grok ACP and Codex turn events over SSH.
 actor AgentBridge {
     enum StartError: LocalizedError {
         case missingSession
@@ -30,12 +29,24 @@ actor AgentBridge {
     private var missingResumeSession = false
     private var launchedModelID: String?
     private var launchedEffort: ThinkingEffort?
+    private var launchedPermissionMode: AgentPermissionMode = .fullAccess
+    private var grokWorkdir: String?
+    private var codexAppServer = false
+    private var codexTurnCompleted = false
+    private var codexFileChanges: [String: String] = [:]
+    private var approvals: [UUID: ApprovalReply] = [:]
+
+    private struct ApprovalReply {
+        let requestID: String
+        let options: [[String: Any]]
+        let cancellation: [String: Any]
+    }
     private var codexDiagnostics: [String] = []
     /// `turn.failed` / stream `error` already surfaced. Exit must not report it again.
     private var codexReportedFailure = false
-    /// JSON-RPC ids we mint for ACP requests. Start at 1: Grok's reverse-requests use `0`.
-    private var grokRPCID = 1
-    private var grokPendingRPC: [String: CheckedContinuation<[String: Any], Error>] = [:]
+    /// Client JSON-RPC request counter. Reverse requests have their own ID space.
+    private var nextRPCID = 1
+    private var pendingRPC: [String: CheckedContinuation<[String: Any], Error>] = [:]
     /// In-flight `session/prompt` id. Its JSON-RPC result is the turn boundary (`.done`).
     private var grokPromptRPCID: String?
     /// Prompt size of the most recent API call. A call opens with a partial figure and closes
@@ -115,6 +126,7 @@ actor AgentBridge {
         resumeAnchor: String? = nil,
         modelID: String? = nil,
         effort: ThinkingEffort? = nil,
+        permissionMode: AgentPermissionMode = .fullAccess,
         fork: AgentForkRequest? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
@@ -147,7 +159,9 @@ actor AgentBridge {
             try Task.checkCancellation()
         }
         if isRunning {
-            guard isPersistent, modelID != launchedModelID || effort != launchedEffort else { return }
+            guard isPersistent,
+                  modelID != launchedModelID || effort != launchedEffort || permissionMode != launchedPermissionMode
+            else { return }
             resumeSessionID = resumeSessionID ?? sessionId
             guard await stop() else {
                 throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
@@ -177,7 +191,7 @@ actor AgentBridge {
         let remoteCommand = try await buildLaunchCommand(
             resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor,
             forkChildSessionID: fork?.binding == .claudeFork ? fork?.childSessionID : nil,
-            modelID: modelID, effort: effort
+            modelID: modelID, effort: effort, permissionMode: permissionMode
         )
         try checkRun(runID)
         let cwd = resolveWorkdir(workdir)
@@ -194,6 +208,7 @@ actor AgentBridge {
         try proc.run()
         process = proc
         stdinHandle = stdin.fileHandleForWriting
+        _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         isRunning = true
         isPersistent = true
         lastCallTokens = nil
@@ -208,12 +223,14 @@ actor AgentBridge {
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
         launchedModelID = modelID
         launchedEffort = effort
+        launchedPermissionMode = permissionMode
 
         if agentKind == .grok {
             do {
                 // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
-                let absoluteCwd = try await grokAbsoluteCwd(cwd)
+                let absoluteCwd = try await absoluteWorkdir(cwd)
                 try checkRun(runID)
+                grokWorkdir = absoluteCwd
                 try await grokHandshake(
                     cwd: absoluteCwd, resumeSessionID: resumeSessionID,
                     forkSourceSessionID: fork?.binding == .grokFork ? fork?.sourceSessionID : nil,
@@ -320,6 +337,7 @@ actor AgentBridge {
         workdir: String? = nil,
         modelID: String? = nil,
         effort: ThinkingEffort? = nil,
+        permissionMode: AgentPermissionMode = .fullAccess,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
@@ -331,7 +349,13 @@ actor AgentBridge {
         unmeasuredChars = 0
         codexDiagnostics.removeAll()
         codexReportedFailure = false
-        let cmd = try await buildOneShotCommand(prompt: prompt, modelID: modelID, effort: effort)
+        codexAppServer = agentKind == .codex && permissionMode != .fullAccess
+        codexTurnCompleted = false
+        codexFileChanges.removeAll()
+        launchedPermissionMode = permissionMode
+        let cmd = try await buildOneShotCommand(
+            prompt: prompt, modelID: modelID, effort: effort, permissionMode: permissionMode
+        )
         try checkRun(runID)
         let command = RemoteAgentProcess.launchCommand(cmd, id: runID, kind: await ssh.shellKind)
         let proc = try await ssh.makeExecProcess(command, cwd: resolveWorkdir(workdir), forceTTY: false)
@@ -340,8 +364,15 @@ actor AgentBridge {
         let stderr = Pipe()
         proc.standardOutput = stdout
         proc.standardError = stderr
-        proc.standardInput = FileHandle.nullDevice
+        let stdin = codexAppServer ? Pipe() : nil
+        if let stdin {
+            proc.standardInput = stdin
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+        }
         try proc.run()
+        stdinHandle = stdin?.fileHandleForWriting
+        if let stdinHandle { _ = fcntl(stdinHandle.fileDescriptor, F_SETNOSIGPIPE, 1) }
         process = proc
         isRunning = true
         isPersistent = false
@@ -351,6 +382,16 @@ actor AgentBridge {
         resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
+
+        if codexAppServer {
+            do {
+                try await startCodexTurn(prompt: prompt, modelID: modelID, generation: runID)
+            } catch {
+                try checkRun(runID)
+                await stop()
+                throw error
+            }
+        }
 
         // Wait for termination via continuation instead of blocking waitUntilExit.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -401,6 +442,10 @@ actor AgentBridge {
     @discardableResult
     func stop() async -> Bool {
         if let stopTask { return await stopTask.value }
+        for approval in approvals.values {
+            try? writeJSONRPC(approval.cancellation)
+        }
+        approvals.removeAll()
         if agentKind == .grok, let sid = sessionId, grokPromptRPCID != nil {
             try? writeJSONRPC([
                 "jsonrpc": "2.0",
@@ -408,7 +453,7 @@ actor AgentBridge {
                 "params": ["sessionId": sid],
             ])
         }
-        failGrokPending(SSHError.processFailed("远程 Agent 进程已停止"))
+        failPendingRPC(SSHError.processFailed("远程 Agent 进程已停止"))
         grokPromptRPCID = nil
         launchedModelID = nil
         launchedEffort = nil
@@ -443,6 +488,8 @@ actor AgentBridge {
         }
         generation = UUID()
         process = nil
+        approvals.removeAll()
+        failPendingRPC(SSHError.notConnected("SSH 连接已断开"))
         remoteRunID = nil
         isRunning = false
         isPersistent = false
@@ -526,7 +573,7 @@ actor AgentBridge {
 
     private func buildLaunchCommand(
         resumeSessionID: String?, resumeAnchor: String?, forkChildSessionID: String?,
-        modelID: String?, effort: ThinkingEffort?
+        modelID: String?, effort: ThinkingEffort?, permissionMode: AgentPermissionMode
     ) async throws -> String {
         let kind = await ssh.shellKind
         let selection = try launchOptions(modelID: modelID, effort: effort, kind: kind)
@@ -544,8 +591,8 @@ actor AgentBridge {
             // 拿那条消息的 uuid 去查这份快照。关掉它整条 rewind 通路就不存在。
             let checkpoints = ShellQuoting.environmentPrefix(
                 "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true", kind: kind)
-            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
-                + selection
+            var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
+                + claudePermissionFlags(permissionMode) + selection
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             // `--fork-session` is documented to require `--resume` / `--continue` and leaves the
             // original session id unchanged. `--resume-session-at` (print mode) keeps the chain
@@ -580,29 +627,56 @@ actor AgentBridge {
             // immediately. ACP stdio is the bidirectional path (questions, permissions).
             // `--no-leader` keeps this conversation off a TUI leader that may already
             // be running on the same host.
-            let grok = "grok --no-auto-update agent --always-approve --no-leader" + selection + " stdio"
+            let grok = "grok --no-auto-update" + grokPermissionFlag(permissionMode)
+                + " agent" + (permissionMode == .fullAccess ? " --always-approve" : "")
+                + " --no-leader" + selection + " stdio"
             return kind == .powershell ? grok : "exec " + grok
         case .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
         }
     }
 
-    private func buildOneShotCommand(prompt: String, modelID: String?, effort: ThinkingEffort?) async throws -> String {
+    private func buildOneShotCommand(
+        prompt: String, modelID: String?, effort: ThinkingEffort?, permissionMode: AgentPermissionMode
+    ) async throws -> String {
         let kind = await ssh.shellKind
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
         let selection = try launchOptions(modelID: modelID, effort: effort, kind: kind)
         switch agentKind {
         case .claude:
-            return "claude -p --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
-                + selection + " -- " + q
+            return "claude -p --output-format stream-json --verbose --include-partial-messages --forward-subagent-text"
+                + claudePermissionFlags(permissionMode) + selection + " -- " + q
         case .grok:
-            return "grok --output-format streaming-json" + selection + " --single " + q
+            let permission = permissionMode == .fullAccess ? " --always-approve" : grokPermissionFlag(permissionMode)
+            return "grok --output-format streaming-json" + permission + selection + " --single " + q
         case .codex:
             // Without `--json`, exec writes only the final message to stdout and hides
             // command, patch, and MCP activity on stderr. The UI then looks like a model
             // that never calls tools.
-            return "codex exec --json --skip-git-repo-check" + selection + " -- " + q
+            if permissionMode == .fullAccess {
+                return "codex exec --json --skip-git-repo-check -c approval_policy=never" + selection + " -- " + q
+            }
+            // exec rejects interactive approvals. App-server provides the bidirectional
+            // protocol and lets us select the reviewer without overriding sandbox settings.
+            let reviewer = permissionMode == .auto ? "auto_review" : "user"
+            let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
+            let effortFlag = effort.map { " -c " + quote("model_reasoning_effort=\"\($0.rawValue)\"") } ?? ""
+            return "codex app-server --listen stdio:// -c approval_policy=on-request -c approvals_reviewer=\(reviewer)"
+                + effortFlag
         }
+    }
+
+    private func claudePermissionFlags(_ mode: AgentPermissionMode) -> String {
+        switch mode {
+        case .supervised: " --permission-mode default"
+        case .autoAcceptEdits: " --permission-mode acceptEdits"
+        case .auto: " --permission-mode auto"
+        case .fullAccess: " --dangerously-skip-permissions"
+        }
+    }
+
+    private func grokPermissionFlag(_ mode: AgentPermissionMode) -> String {
+        mode == .fullAccess ? "" : claudePermissionFlags(mode)
     }
 
     private func launchOptions(
@@ -640,6 +714,10 @@ actor AgentBridge {
     }
 
     private func handleStdoutLine(_ line: String, generation: UUID) async {
+        if codexAppServer {
+            handleCodexServerLine(line)
+            return
+        }
         if agentKind == .grok {
             await handleGrokLine(line, generation: generation)
             return
@@ -648,6 +726,7 @@ actor AgentBridge {
         guard self.generation == generation else { return }
         // A parked `can_use_tool` request blocks the turn until it is answered, so it is dealt
         // with before anything else on the line.
+        if let id = parsed.cancelledPermissionRequestID { resolveApproval(requestID: id) }
         if let request = parsed.permissionRequest {
             handlePermissionRequest(request)
         }
@@ -696,8 +775,18 @@ actor AgentBridge {
                     emit(event)
                 }
             default:
-                if agentKind == .codex, case .error = event {
-                    codexReportedFailure = true
+                switch event {
+                case .error(let message):
+                    if agentKind == .codex { codexReportedFailure = true }
+                    if !approvals.isEmpty, parsed.isDiagnostic {
+                        emit(.system("Agent error · \(message)"))
+                        continue
+                    }
+                    approvals.removeAll()
+                case .done:
+                    approvals.removeAll()
+                default:
+                    break
                 }
                 emit(event)
             }
@@ -706,22 +795,65 @@ actor AgentBridge {
 
     // MARK: - Parked permission requests
 
-    /// Deal with a `can_use_tool` request, which the CLI is parked on until it is answered.
-    ///
-    /// Nothing here may be dropped: an `AskUserQuestion` becomes a panel in the UI, and any
-    /// other tool is allowed outright — the same outcome `--dangerously-skip-permissions`
-    /// gives every tool that never asks. `EnterPlanMode` / `ExitPlanMode` reach this path
-    /// because the prompt surface that buys us `AskUserQuestion` registers them as well.
     private func handlePermissionRequest(_ request: ParsedPermissionRequest) {
-        guard let questions = request.questions, !questions.isEmpty else {
-            allow(requestID: request.requestID, inputJSON: request.inputJSON)
+        if let questions = request.questions, !questions.isEmpty {
+            emit(.ask(PendingAsk(
+                requestID: request.requestID, inputJSON: request.inputJSON, questions: questions
+            )))
             return
         }
-        emit(.ask(PendingAsk(
-            requestID: request.requestID,
-            inputJSON: request.inputJSON,
-            questions: questions
+        if request.tool == "AskUserQuestion" {
+            try? writeJSONRPC(claudeControlReply(request.requestID, [
+                "behavior": "deny", "message": "无法读取提问内容。",
+            ]))
+            return
+        }
+        let allow = claudeControlReply(request.requestID, [
+            "behavior": "allow", "updatedInput": claudeInput(request.inputJSON),
+        ])
+        let deny = claudeControlReply(request.requestID, [
+            "behavior": "deny", "message": "用户拒绝了这次操作。",
+        ])
+        let isEdit = ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(request.tool)
+        let autoAllow = launchedPermissionMode == .fullAccess
+            || (launchedPermissionMode == .autoAcceptEdits && isEdit)
+        if autoAllow {
+            try? writeJSONRPC(allow)
+        } else {
+            queueApproval(
+                requestID: request.requestID, tool: request.tool, detail: request.inputJSON, reason: request.reason,
+                options: [("允许一次", allow), ("拒绝", deny)], cancellation: deny
+            )
+        }
+    }
+
+    private func queueApproval(
+        requestID: String, tool: String, detail: String, reason: String?,
+        options: [(String, [String: Any])], cancellation: [String: Any]
+    ) {
+        let id = UUID()
+        approvals[id] = ApprovalReply(requestID: requestID, options: options.map(\.1), cancellation: cancellation)
+        emit(.approval(PendingToolApproval(
+            id: id, agent: agentKind, tool: tool, detail: detail, reason: reason, options: options.map(\.0)
         )))
+    }
+
+    func answerApproval(id: UUID, option: Int) {
+        guard let approval = approvals[id], approval.options.indices.contains(option) else { return }
+        do {
+            try writeJSONRPC(approval.options[option])
+            approvals[id] = nil
+            emit(.approvalResolved(id))
+        } catch {
+            emit(.system("发送审批结果失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private func resolveApproval(requestID: String) {
+        for (id, reply) in approvals where reply.requestID == requestID {
+            approvals[id] = nil
+            emit(.approvalResolved(id))
+        }
     }
 
     /// Hand back the answer to a parked question. `answers` is keyed by the question text —
@@ -754,58 +886,55 @@ actor AgentBridge {
             ])
             return
         }
-        writeControlResponse([
-            "type": "control_response",
-            "response": [
-                "subtype": "success",
-                "request_id": requestID,
-                "response": [
-                    "behavior": "deny",
-                    "message": "用户跳过了这个提问，未作回答。",
-                ],
-            ],
-        ])
+        try? writeJSONRPC(claudeControlReply(requestID, [
+            "behavior": "deny", "message": "用户跳过了这个提问，未作回答。",
+        ]))
     }
 
-    /// The call's own input is echoed back untouched: the rewritten input has to satisfy the
-    /// same schema it arrived in, so only the answers are added to it.
-    private func allow(requestID: String, inputJSON: String, patch: [String: Any] = [:]) {
-        var input = (try? JSONSerialization.jsonObject(with: Data(inputJSON.utf8))) as? [String: Any] ?? [:]
+    private func allow(requestID: String, inputJSON: String, patch: [String: Any]) {
+        var input = claudeInput(inputJSON)
         for (key, value) in patch { input[key] = value }
-        writeControlResponse([
-            "type": "control_response",
-            "response": [
-                "subtype": "success",
-                "request_id": requestID,
-                "response": [
-                    "behavior": "allow",
-                    "updatedInput": input,
-                ],
-            ],
-        ])
+        try? writeJSONRPC(claudeControlReply(requestID, ["behavior": "allow", "updatedInput": input]))
     }
 
-    /// Control frames go down the same stdin as user messages. A missing process means the
-    /// turn is already over — the panel waiting on it is cleared by `done` / `error`.
-    private func writeControlResponse(_ payload: [String: Any]) {
-        guard isRunning, processAlive, let stdinHandle, var line = jsonString(payload) else { return }
-        line += "\n"
-        try? stdinHandle.write(contentsOf: Data(line.utf8))
+    private func claudeInput(_ json: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+    }
+
+    private func claudeControlReply(_ id: String, _ response: [String: Any]) -> [String: Any] {
+        [
+            "type": "control_response",
+            "response": ["subtype": "success", "request_id": id, "response": response],
+        ]
+    }
+
+    private func rpcResult(_ id: Any, _ result: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private func consumeRPCReply(_ id: String, obj: sending [String: Any]) -> Bool {
+        guard let cont = pendingRPC.removeValue(forKey: id) else { return false }
+        if obj["error"] != nil {
+            cont.resume(throwing: SSHError.processFailed(GrokACP.errorMessage(from: obj)))
+        } else {
+            cont.resume(returning: obj["result"] as? [String: Any] ?? [:])
+        }
+        return true
     }
 
     // MARK: - Grok ACP
 
     private func writeJSONRPC(_ payload: [String: Any]) throws {
         guard isRunning, processAlive, let stdinHandle, var line = jsonString(payload) else {
-            throw SSHError.processFailed("无法写入 Grok 会话")
+            throw SSHError.processFailed("无法写入 Agent 会话")
         }
         line += "\n"
         try stdinHandle.write(contentsOf: Data(line.utf8))
     }
 
-    /// Grok 1.0.13+ `session/new` requires an absolute cwd. `wrap()` already cd'd
+    /// ACP `session/new` requires an absolute cwd. `wrap()` already cd'd
     /// the process, so `pwd` in that directory is the reliable answer for `~` paths.
-    private func grokAbsoluteCwd(_ workdir: String?) async throws -> String {
+    private func absoluteWorkdir(_ workdir: String?) async throws -> String {
         if let workdir {
             let trimmed = workdir.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("/") { return trimmed }
@@ -820,7 +949,7 @@ actor AgentBridge {
         let path = try await ssh.run(cmd, cwd: workdir, timeout: 15)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else {
-            throw SSHError.processFailed("无法解析 Grok 工作目录")
+            throw SSHError.processFailed("无法解析 Agent 工作目录")
         }
         return path
     }
@@ -836,14 +965,14 @@ actor AgentBridge {
     ) async throws -> (sessionID: String, resumed: [String: Any]) {
         let fields = ConversationFork.grokForkParams(sourceSessionID: sourceSessionID, cwd: cwd)
         let params = Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value as Any) })
-        let forked = try await grokRPC("_x.ai/session/fork", params: params, timeout: .seconds(60))
+        let forked = try await requestRPC("_x.ai/session/fork", params: params, timeout: .seconds(60))
         try checkRun(generation)
         guard let newID = forked["newSessionId"] as? String, !newID.isEmpty else {
             throw SSHError.processFailed("Grok 分叉没有返回 newSessionId")
         }
         var resumedParams = baseParams
         resumedParams["sessionId"] = newID
-        let resumed = try await grokRPC("session/resume", params: resumedParams, timeout: .seconds(45))
+        let resumed = try await requestRPC("session/resume", params: resumedParams, timeout: .seconds(45))
         try checkRun(generation)
         sessionId = newID
         return (newID, resumed)
@@ -853,9 +982,9 @@ actor AgentBridge {
         cwd: String, resumeSessionID: String?, forkSourceSessionID: String?,
         modelID: String?, effort: ThinkingEffort?, generation: UUID
     ) async throws {
-        grokRPCID = 1
+        nextRPCID = 1
         grokPromptRPCID = nil
-        let initResult = try await grokRPC("initialize", params: [
+        let initResult = try await requestRPC("initialize", params: [
             "protocolVersion": 1,
             "clientInfo": [
                 "name": "KingAgent",
@@ -869,7 +998,7 @@ actor AgentBridge {
         let models = modelState?["availableModels"] as? [[String: Any]] ?? []
         let methods = initResult["authMethods"] as? [[String: Any]] ?? []
         if methods.contains(where: { ($0["id"] as? String) == "cached_token" }) {
-            _ = try? await grokRPC(
+            _ = try? await requestRPC(
                 "authenticate",
                 params: ["methodId": "cached_token"],
                 timeout: .seconds(12)
@@ -879,7 +1008,10 @@ actor AgentBridge {
         let params: [String: Any] = [
             "cwd": cwd,
             "mcpServers": [] as [Any],
-            "_meta": ["yoloMode": true],
+            "_meta": [
+                "yoloMode": launchedPermissionMode == .fullAccess,
+                "autoMode": launchedPermissionMode == .auto,
+            ],
         ]
         if let forkSourceSessionID, !forkSourceSessionID.isEmpty {
             let (newID, resumed) = try await forkGrokSession(
@@ -900,7 +1032,7 @@ actor AgentBridge {
             var resumed = params
             resumed["sessionId"] = resumeSessionID
             for method in ["session/resume", "session/load"] {
-                if let result = try? await grokRPC(method, params: resumed, timeout: .seconds(45)) {
+                if let result = try? await requestRPC(method, params: resumed, timeout: .seconds(45)) {
                     try checkRun(generation)
                     sessionId = resumeSessionID
                     try await applyGrokSelection(
@@ -915,7 +1047,7 @@ actor AgentBridge {
             sessionId = nil
             throw SSHError.processFailed("无法恢复 Grok 会话 \(resumeSessionID)")
         }
-        let created = try await grokRPC("session/new", params: params, timeout: .seconds(45))
+        let created = try await requestRPC("session/new", params: params, timeout: .seconds(45))
         try checkRun(generation)
         guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
             throw SSHError.processFailed("Grok ACP session/new 没有返回 sessionId")
@@ -939,13 +1071,13 @@ actor AgentBridge {
             ?? options.first { $0["id"] as? String == "model" }?["currentValue"] as? String
         if let model = modelID, !model.isEmpty, model != currentModel {
             do {
-                let updated = try await grokRPC("session/set_config_option", params: [
+                let updated = try await requestRPC("session/set_config_option", params: [
                     "sessionId": sessionID, "configId": "model", "value": model,
                 ], timeout: .seconds(12))
                 options = updated["configOptions"] as? [[String: Any]] ?? []
             } catch {
                 try checkRun(generation)
-                _ = try await grokRPC("session/set_model", params: [
+                _ = try await requestRPC("session/set_model", params: [
                     "sessionId": sessionID, "modelId": model,
                 ], timeout: .seconds(12))
                 options = []
@@ -960,25 +1092,25 @@ actor AgentBridge {
         let modelDefault = (model?["_meta"] as? [String: Any])?["reasoningEffort"] as? String
         let defaultEffort = modelDefault.flatMap { choices.contains($0) ? $0 : nil }
         if let effort = effort?.rawValue ?? defaultEffort, option?["currentValue"] as? String != effort {
-            _ = try await grokRPC("session/set_config_option", params: [
+            _ = try await requestRPC("session/set_config_option", params: [
                 "sessionId": sessionID, "configId": "reasoning_effort", "value": effort,
             ], timeout: .seconds(12))
             try checkRun(generation)
         }
     }
 
-    private func grokRPC(
+    private func requestRPC(
         _ method: String,
         params: [String: Any],
         timeout: Duration
     ) async throws -> [String: Any] {
         try Task.checkCancellation()
-        let id = grokRPCID
-        grokRPCID += 1
+        let id = nextRPCID
+        nextRPCID += 1
         let key = String(id)
         let generation = generation
         return try await withCheckedThrowingContinuation { cont in
-            grokPendingRPC[key] = cont
+            pendingRPC[key] = cont
             do {
                 try writeJSONRPC([
                     "jsonrpc": "2.0",
@@ -987,26 +1119,25 @@ actor AgentBridge {
                     "params": params,
                 ])
             } catch {
-                grokPendingRPC.removeValue(forKey: key)
+                pendingRPC.removeValue(forKey: key)
                 cont.resume(throwing: error)
                 return
             }
             Task {
-                try await Task.sleep(for: timeout)
-                guard self.generation == generation else { return }
-                timeoutGrokRPC(key)
+                guard (try? await Task.sleep(for: timeout)) != nil, self.generation == generation else { return }
+                timeoutRPC(key)
             }
         }
     }
 
-    private func timeoutGrokRPC(_ id: String) {
-        guard let cont = grokPendingRPC.removeValue(forKey: id) else { return }
+    private func timeoutRPC(_ id: String) {
+        guard let cont = pendingRPC.removeValue(forKey: id) else { return }
         cont.resume(throwing: SSHError.timeout)
     }
 
-    private func failGrokPending(_ error: Error) {
-        let pending = grokPendingRPC
-        grokPendingRPC.removeAll()
+    private func failPendingRPC(_ error: Error) {
+        let pending = pendingRPC
+        pendingRPC.removeAll()
         for (_, cont) in pending {
             cont.resume(throwing: error)
         }
@@ -1016,8 +1147,8 @@ actor AgentBridge {
         guard let sid = sessionId, !sid.isEmpty else {
             throw SSHError.notConnected("Grok ACP 会话未就绪")
         }
-        let id = grokRPCID
-        grokRPCID += 1
+        let id = nextRPCID
+        nextRPCID += 1
         grokPromptRPCID = String(id)
         try writeJSONRPC([
             "jsonrpc": "2.0",
@@ -1034,7 +1165,7 @@ actor AgentBridge {
     ///
     /// `_x.ai/recap` 是 JSON-RPC**通知**（没有 `id`），实测远端不回任何应答；正文稍后从
     /// 另一条通知 `_x.ai/session_notification` 回来（见 `GrokACP.parseSessionNotification`）。
-    /// 所以这里只负责发出，不等待结果——用 `grokRPC` 会白等一个永远不会到的应答。
+    /// 所以这里只负责发出，不等待结果——用 `requestRPC` 会白等一个永远不会到的应答。
     func requestGrokRecap() throws {
         guard agentKind == .grok, isPersistent, processAlive else {
             throw SSHError.notConnected("Grok 会话未运行")
@@ -1080,28 +1211,22 @@ actor AgentBridge {
         let rpcID = GrokACP.jsonRPCId(obj["id"])
 
         if let method, let rpcID, Self.grokReverseRequestMethods.contains(method) {
-            handleGrokReverseRequest(method: method, id: rpcID, obj: obj)
+            await handleGrokReverseRequest(method: method, id: rpcID, obj: obj)
             return
         }
 
         if method == nil, let rpcID {
-            if let cont = grokPendingRPC.removeValue(forKey: rpcID) {
-                if obj["error"] != nil {
-                    cont.resume(throwing: SSHError.processFailed(GrokACP.errorMessage(from: obj)))
-                } else {
-                    cont.resume(returning: obj["result"] as? [String: Any] ?? [:])
-                }
-                return
-            }
             if rpcID == grokPromptRPCID {
                 grokPromptRPCID = nil
+                approvals.removeAll()
                 if obj["error"] != nil {
                     emit(.error(GrokACP.errorMessage(from: obj)))
                 } else {
                     publishGrokOccupancy(GrokACP.occupancyTokens(from: obj))
                     emit(.done)
                 }
-                return
+            } else {
+                _ = consumeRPCReply(rpcID, obj: obj)
             }
             return
         }
@@ -1180,7 +1305,7 @@ actor AgentBridge {
         "_x.ai/exit_plan_mode",
     ]
 
-    private func handleGrokReverseRequest(method: String, id: String, obj: [String: Any]) {
+    private func handleGrokReverseRequest(method: String, id: String, obj: [String: Any]) async {
         let params = obj["params"] as? [String: Any] ?? [:]
         if GrokACP.isAskUserQuestionMethod(method) {
             let questions = Self.askQuestions(from: params)
@@ -1199,29 +1324,56 @@ actor AgentBridge {
             }
             return
         }
+        let wireID = obj["id"] ?? GrokACP.jsonRPCIdWire(id)
         if method == "session/request_permission" {
-            let options = params["options"] as? [[String: Any]] ?? []
-            let optionID = options.first(where: { ($0["kind"] as? String) == "allow_once" })?["optionId"] as? String
-                ?? options.first?["optionId"] as? String
-                ?? "allow-once"
-            try? writeJSONRPC([
-                "jsonrpc": "2.0",
-                "id": GrokACP.jsonRPCIdWire(id),
-                "result": [
-                    "outcome": [
-                        "outcome": "selected",
-                        "optionId": optionID,
-                    ],
-                ],
-            ])
+            let tool = params["toolCall"] as? [String: Any] ?? [:]
+            let locations = tool["locations"] as? [[String: Any]] ?? []
+            let paths = locations.compactMap { $0["path"] as? String }
+            let options = (params["options"] as? [[String: Any]] ?? []).compactMap { option -> (String, String, String)? in
+                guard let kind = option["kind"] as? String, let optionID = option["optionId"] as? String else { return nil }
+                return (kind, optionID, option["name"] as? String ?? "")
+            }
+            let cancel = rpcResult(wireID, ["outcome": ["outcome": "cancelled"]])
+            func selected(_ optionID: String) -> [String: Any] {
+                rpcResult(wireID, ["outcome": ["outcome": "selected", "optionId": optionID]])
+            }
+            let allow = options.first { $0.0 == "allow_once" }
+            let deny = options.first { $0.0 == "reject_once" }
+            let onlyAlwaysAllow = options.first { $0.0 == "allow_always" }
+            let generation = generation
+            if launchedPermissionMode == .fullAccess {
+                try? writeJSONRPC((allow ?? onlyAlwaysAllow).map { selected($0.1) } ?? cancel)
+                return
+            }
+            if launchedPermissionMode == .autoAcceptEdits, let allow, tool["kind"] as? String == "edit",
+               paths.count == locations.count, await grokEditIsInProject(paths), self.generation == generation {
+                try? writeJSONRPC(selected(allow.1))
+                return
+            }
+            guard self.generation == generation else { return }
+            let input = tool["rawInput"].map(Self.stringifyAny)
+            let detail = (paths + [input].compactMap { $0 }).joined(separator: "\n")
+            var choices: [(String, [String: Any])] = []
+            if let allow { choices.append((approvalLabel("允许一次", providerName: allow.2), selected(allow.1))) }
+            choices.append((approvalLabel("拒绝", providerName: deny?.2), deny.map { selected($0.1) } ?? cancel))
+            queueApproval(
+                requestID: id, tool: tool["title"] as? String ?? tool["kind"] as? String ?? "工具调用",
+                detail: detail, reason: tool["reason"] as? String ?? params["reason"] as? String,
+                options: choices, cancellation: cancel
+            )
             return
         }
         if GrokACP.isExitPlanModeMethod(method) {
-            try? writeJSONRPC([
-                "jsonrpc": "2.0",
-                "id": GrokACP.jsonRPCIdWire(id),
-                "result": ["outcome": "approved"],
-            ])
+            let allow = rpcResult(wireID, ["outcome": "approved"])
+            if launchedPermissionMode == .fullAccess {
+                try? writeJSONRPC(allow)
+            } else {
+                let deny = rpcResult(wireID, ["outcome": "cancelled"])
+                queueApproval(
+                    requestID: id, tool: "退出规划模式", detail: Self.stringify(params), reason: nil,
+                    options: [("允许一次", allow), ("拒绝", deny)], cancellation: deny
+                )
+            }
             return
         }
         try? writeJSONRPC([
@@ -1232,6 +1384,191 @@ actor AgentBridge {
                 "message": "Method not found",
             ],
         ])
+    }
+
+    private func approvalLabel(_ label: String, providerName: String?) -> String {
+        guard let providerName, !providerName.isEmpty else { return label }
+        return "\(label) · \(providerName)"
+    }
+
+    private func grokEditIsInProject(_ paths: [String]) async -> Bool {
+        guard !paths.isEmpty, paths.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }), let cwd = grokWorkdir else {
+            return false
+        }
+        let check = RemoteAgentProcess.projectPathCheck(root: cwd, paths: paths, kind: await ssh.shellKind)
+        return (try? await ssh.run(check, cwd: cwd, timeout: 5)) != nil
+    }
+
+    // MARK: - Codex App Server
+
+    private func startCodexTurn(prompt: String, modelID: String?, generation: UUID) async throws {
+        nextRPCID = 1
+        _ = try await requestRPC("initialize", params: [
+            "clientInfo": ["name": "KingAgent", "version": "1.0.0"],
+            "capabilities": ["experimentalApi": true, "requiredHumanApproval": true],
+        ], timeout: .seconds(30))
+        try checkRun(generation)
+        try writeJSONRPC(["jsonrpc": "2.0", "method": "initialized"])
+        var params: [String: Any] = [:]
+        if let modelID { params["model"] = modelID }
+        let result = try await requestRPC("thread/start", params: params, timeout: .seconds(45))
+        try checkRun(generation)
+        guard let thread = (result["thread"] as? [String: Any])?["id"] as? String else {
+            throw SSHError.processFailed("Codex 未返回会话 ID")
+        }
+        _ = try await requestRPC("turn/start", params: [
+            "threadId": thread,
+            "input": [["type": "text", "text": prompt]],
+        ], timeout: .seconds(30))
+    }
+
+    private func handleCodexServerLine(_ line: String) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return }
+        let id = GrokACP.jsonRPCId(obj["id"])
+        guard let method = obj["method"] as? String else {
+            if let id { _ = consumeRPCReply(id, obj: obj) }
+            return
+        }
+        let params = obj["params"] as? [String: Any] ?? [:]
+        if let id, let wireID = obj["id"] {
+            handleCodexServerRequest(method, id: id, wireID: wireID, params: params)
+            return
+        }
+        switch method {
+        case "serverRequest/resolved":
+            if let requestID = GrokACP.jsonRPCId(params["requestId"]) { resolveApproval(requestID: requestID) }
+        case "item/started", "item/completed":
+            let parsed = parseCodexServerItem(params, completed: method == "item/completed")
+            publishContextUsage(from: parsed)
+            for event in parsed.events { emit(event) }
+        case "turn/plan/updated":
+            let steps = params["plan"] as? [[String: Any]] ?? []
+            let items = steps.compactMap { step -> TodoItem? in
+                guard let title = step["step"] as? String else { return nil }
+                let status: TodoStatus
+                switch step["status"] as? String {
+                case "completed": status = .completed
+                case "inProgress": status = .inProgress
+                default: status = .pending
+                }
+                return TodoItem(content: title, status: status)
+            }
+            emit(.todoList(items))
+        case "turn/completed":
+            guard !codexTurnCompleted else { return }
+            codexTurnCompleted = true
+            approvals.removeAll()
+            let turn = params["turn"] as? [String: Any] ?? [:]
+            if turn["status"] as? String != "completed" {
+                codexReportedFailure = true
+                emit(.error((turn["error"] as? [String: Any])?["message"] as? String ?? "Codex 回合已中断"))
+            }
+            // One server per turn. EOF shuts down stdio transport after the turn is saved.
+            try? stdinHandle?.close()
+            stdinHandle = nil
+        case "error":
+            if let message = (params["error"] as? [String: Any])?["message"] as? String {
+                emit(.system("Codex error · \(message)"))
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleCodexServerRequest(_ method: String, id: String, wireID: Any, params: [String: Any]) {
+        func reply(_ result: [String: Any]) -> [String: Any] { rpcResult(wireID, result) }
+        var tool: String
+        var detail: String
+        var reason = params["reason"] as? String
+        var allow: [String: Any]? = reply(["decision": "accept"])
+        var deny = reply(["decision": "decline"])
+        var cancel = reply(["decision": "cancel"])
+        var allowLabel = "允许一次"
+        switch method {
+        case "item/commandExecution/requestApproval":
+            let network = params["networkApprovalContext"] as? [String: Any]
+            tool = network == nil ? "shell" : "网络访问"
+            detail = (params["command"] as? String ?? network?["host"] as? String)
+                .map { [$0, params["cwd"] as? String].compactMap { $0 }.joined(separator: "\n") } ?? ""
+            if let choices = params["availableDecisions"] as? [Any],
+               !choices.contains(where: { $0 as? String == "accept" }) { allow = nil }
+        case "item/fileChange/requestApproval":
+            let itemID = params["itemId"] as? String ?? ""
+            tool = "apply_patch"
+            detail = codexFileChanges[itemID] ?? params["grantRoot"] as? String ?? itemID
+            if launchedPermissionMode == .autoAcceptEdits, let allow {
+                try? writeJSONRPC(allow)
+                return
+            }
+        case "item/permissions/requestApproval":
+            let permissions = params["permissions"] as? [String: Any] ?? [:]
+            tool = "追加权限"
+            detail = Self.stringify(permissions)
+            allow = reply(["permissions": permissions, "scope": "turn"])
+            deny = reply(["permissions": [:] as [String: Any], "scope": "turn"])
+            cancel = deny
+            allowLabel = "允许本轮"
+        case "mcpServer/elicitation/request":
+            let meta = params["_meta"] as? [String: Any] ?? [:]
+            tool = [params["serverName"] as? String ?? "MCP", meta["tool_name"] as? String]
+                .compactMap { $0 }.joined(separator: "/")
+            detail = meta["tool_params_display"].map(Self.stringifyAny)
+                ?? meta["tool_params"].map(Self.stringifyAny) ?? ""
+            reason = params["message"] as? String
+            allow = meta["codex_approval_kind"] as? String == "mcp_tool_call"
+                ? reply(["action": "accept", "content": [:] as [String: Any]]) : nil
+            deny = reply(["action": "decline", "content": NSNull()])
+            cancel = reply(["action": "cancel", "content": NSNull()])
+        case "item/tool/requestUserInput":
+            try? writeJSONRPC(reply(["answers": [:] as [String: Any]]))
+            return
+        default:
+            try? writeJSONRPC([
+                "jsonrpc": "2.0", "id": wireID,
+                "error": ["code": -32601, "message": "Method not supported"],
+            ])
+            return
+        }
+        let options = (allow.map { [(allowLabel, $0)] } ?? []) + [("拒绝", deny)]
+        queueApproval(requestID: id, tool: tool, detail: detail, reason: reason,
+                      options: options, cancellation: cancel)
+    }
+
+    private func parseCodexServerItem(_ params: [String: Any], completed: Bool) -> ParsedAgentLine {
+        guard var item = params["item"] as? [String: Any], let type = item["type"] as? String else {
+            return ParsedAgentLine()
+        }
+        switch type {
+        case "agentMessage":
+            item["type"] = "agent_message"
+        case "reasoning":
+            let summary = item["summary"] as? [String] ?? []
+            let content = item["content"] as? [String] ?? []
+            item["text"] = (summary.isEmpty ? content : summary).joined(separator: "\n")
+        case "commandExecution":
+            item["type"] = "command_execution"
+            item["aggregated_output"] = item["aggregatedOutput"]
+            item["exit_code"] = item["exitCode"]
+        case "fileChange":
+            item["type"] = "file_change"
+            if let changes = item["changes"] as? [[String: Any]] {
+                let paths = changes.compactMap { $0["path"] as? String }.joined(separator: "\n")
+                if let id = item["id"] as? String { codexFileChanges[id] = completed ? nil : paths }
+            }
+        case "mcpToolCall":
+            item["type"] = "mcp_tool_call"
+            if var result = item["result"] as? [String: Any] {
+                result["structured_content"] = result["structuredContent"]
+                item["result"] = result
+            }
+        case "collabAgentToolCall":
+            item["type"] = "collab_tool_call"
+        case "webSearch":
+            item["type"] = "web_search"
+        default:
+            break
+        }
+        return Self.parseCodexItem(["item": item], phase: completed ? "item.completed" : "item.started")
     }
 
     private func publishGrokOccupancy(_ used: Int?) {
@@ -1338,7 +1675,9 @@ actor AgentBridge {
             codexDiagnostics.append(String(cleaned.prefix(400)))
             return
         }
-        emit(AgentNotice.looksLikeNotice(cleaned) ? .system(cleaned) : .error(cleaned))
+        // A diagnostic must not retire a turn that can still request approval.
+        emit(launchedPermissionMode != .fullAccess || AgentNotice.looksLikeNotice(cleaned)
+             ? .system(cleaned) : .error(cleaned))
     }
 
     /// Whether `p` is still the process this bridge tracks. Exits are reported by the pipe
@@ -1355,16 +1694,20 @@ actor AgentBridge {
         }
         guard isCurrent(exiting) else { return }
         process = nil
+        try? stdinHandle?.close()
+        stdinHandle = nil
+        approvals.removeAll()
         remoteRunID = nil
         isRunning = false
         isPersistent = false
         launchedModelID = nil
         launchedEffort = nil
         grokPromptRPCID = nil
-        failGrokPending(SSHError.processFailed("远程 Agent 进程已退出"))
+        failPendingRPC(SSHError.processFailed("远程 Agent 进程已退出"))
         // 启动失败由 start 的调用方处理；恢复失效后重建会话仍属于同一个回合。
         if startingGeneration != generation {
-            if agentKind == .codex, exiting.terminationStatus != 0, !codexReportedFailure {
+            if agentKind == .codex, !codexReportedFailure,
+               exiting.terminationStatus != 0 || (codexAppServer && !codexTurnCompleted) {
                 let message = codexDiagnostics.joined(separator: "\n")
                 emit(.error(message.isEmpty ? "Codex 执行失败（状态码 \(exiting.terminationStatus)）" : message))
             } else if !(agentKind == .codex && codexReportedFailure) {
@@ -1443,7 +1786,8 @@ actor AgentBridge {
                 return ParsedAgentLine(isProtocol: true)
             case "error":
                 let msg = (obj["error"] as? String) ?? raw
-                return ParsedAgentLine(events: [AgentNotice.looksLikeNotice(msg) ? .system(msg) : .error(msg)])
+                return ParsedAgentLine(events: [AgentNotice.looksLikeNotice(msg) ? .system(msg) : .error(msg)],
+                                       isDiagnostic: true)
             default:
                 return ParsedAgentLine(events: [.system("system:\(subtype)")])
             }
@@ -1455,6 +1799,8 @@ actor AgentBridge {
         case "control_response":
             // Claude can echo host replies on stdout. The tool result arrives in a user frame.
             return ParsedAgentLine(isProtocol: true)
+        case "control_cancel_request":
+            return ParsedAgentLine(cancelledPermissionRequestID: obj["request_id"] as? String, isProtocol: true)
         case "control_request":
             // The host-side prompt surface that `--permission-prompt-tool stdio` turns on:
             // it asks before a tool runs and parks the turn. Only `can_use_tool` concerns us.
@@ -1470,6 +1816,8 @@ actor AgentBridge {
                     // Re-encoded rather than kept as a dictionary so the parsed line stays
                     // `Sendable`; an answer echoes this straight back to the CLI.
                     inputJSON: input.map { stringify($0) } ?? "{}",
+                    tool: toolName,
+                    reason: request["decision_reason"] as? String,
                     questions: toolName == "AskUserQuestion" ? Self.askQuestions(from: input) : nil
                 ),
                 // Recognized protocol: the line itself is not something to show.
@@ -1927,7 +2275,7 @@ actor AgentBridge {
             input = summary
         }
         let status = item["status"] as? String ?? ""
-        let failed = status == "failed"
+        let failed = status == "failed" || status == "declined"
         if phase == "item.completed" {
             return ParsedAgentLine(events: [
                 .toolStart(id: id, name: "apply_patch", input: input),
@@ -2105,6 +2453,8 @@ struct ParsedAgentLine {
     var events: [RemoteAgentEvent] = []
     /// A `can_use_tool` request the CLI is parked on, when this line carries one.
     var permissionRequest: ParsedPermissionRequest?
+    var cancelledPermissionRequestID: String?
+    var isDiagnostic = false
     /// The transcript entry uuid this line represents, when the line carries one. Only claude
     /// sends these, and only they can serve as a `--resume-session-at` anchor.
     var entryUUID: String?
@@ -2125,12 +2475,13 @@ struct ParsedAgentLine {
 }
 
 /// A `can_use_tool` control request: the CLI is waiting for the host to allow or deny a tool
-/// before the turn can move on. Only `AskUserQuestion` can be put to the user here; everything
-/// else is allowed on the spot.
+/// before the turn can move on.
 struct ParsedPermissionRequest: Sendable {
     var requestID: String
     /// The call's `input`, re-encoded so an answer can echo it back.
     var inputJSON: String
+    var tool: String
+    var reason: String?
     /// The questions to ask, or nil when this is not an `AskUserQuestion` request.
     var questions: [AgentAskQuestion]?
 }

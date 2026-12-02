@@ -33,7 +33,8 @@ def main():
         ], env=env, check=True)
         env["HOME"] = directory
         env["CFFIXED_USER_HOME"] = directory
-        subprocess.run([str(binary)], env=env, check=True, timeout=60)
+        fixture = ROOT / "scripts/tests/agent_permission_fixture.py"
+        subprocess.run([str(binary), str(fixture)], env=env, check=True, timeout=60)
     subprocess.run(["python3", str(ROOT / "scripts/tests/verify_remote_agent_process.py")],
                    check=True, timeout=60)
 
