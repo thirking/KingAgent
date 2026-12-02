@@ -305,7 +305,7 @@ struct AgentStopHarness {
             print("PASS: PowerShell 命令引用正确，跳过假 python 解释器")
         }
 
-        try await verifyCodexSandboxPersistence()
+        try verifyCodexSandboxPersistence()
         await ssh.cleanup()
     }
 
@@ -580,9 +580,9 @@ struct AgentStopHarness {
         )
         store.upsert(host)
         let project = store.upsertProject(ProjectItem(hostID: host.id, name: "sandbox", remotePath: host.remotePath))
-        let created = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex, title: "Codex")
-        let other = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex, title: "另一个")
-        let claude = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .claude, title: "Claude")
+        let created = store.createConversation(hostID: host.id, projectID: project.id, agentKind: .codex, title: "Codex")
+        let other = store.createConversation(hostID: host.id, projectID: project.id, agentKind: .codex, title: "另一个")
+        let claude = store.createConversation(hostID: host.id, projectID: project.id, agentKind: .claude, title: "Claude")
         precondition(created.codexSandbox == .workspaceWrite, "新 Codex 对话默认项目内可写")
         precondition(other.codexSandbox == .workspaceWrite)
         precondition(claude.codexSandbox == nil, "非 Codex 对话不写沙箱档位")
