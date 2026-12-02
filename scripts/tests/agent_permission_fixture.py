@@ -85,7 +85,7 @@ def run_grok():
             reply(request)
         elif method in ("session/new", "session/resume"):
             meta = request["params"]["_meta"]
-            assert meta["yoloMode"] is full and meta["autoMode"] is ("auto" in args), request
+            assert meta["yoloMode"] is full and meta["autoMode"] is False, request
             reply(request, sessionId="fixture-session")
         elif method == "session/prompt":
             edit = acp_permission("01", "edit", "Edit source.swift", [str(root / "source.swift")])
@@ -102,8 +102,40 @@ def run_grok():
             reply(request)
 
 
+def assert_codex_policy(thread, turn):
+    params = thread["params"]
+    turn_params = turn["params"]
+    assert params["approvalsReviewer"] == "user", params
+    assert turn_params["approvalsReviewer"] == "user", turn_params
+    assert turn_params["approvalPolicy"] == params["approvalPolicy"]
+    assert "approvals_reviewer=auto_review" not in args
+    policy = turn_params["sandboxPolicy"]
+    if 'sandbox_mode="read-only"' in args:
+        assert "approval_policy=untrusted" in args
+        assert "sandbox_workspace_write.network_access=true" not in args
+        assert params["approvalPolicy"] == "untrusted"
+        assert params["sandbox"] == "read-only"
+        assert policy == {"type": "readOnly", "networkAccess": False}, policy
+    elif "sandbox_workspace_write.network_access=true" in args:
+        assert 'sandbox_mode="workspace-write"' in args
+        assert "approval_policy=on-request" in args
+        assert "approvals_reviewer=user" in args
+        assert params["approvalPolicy"] == "on-request"
+        assert params["sandbox"] == "workspace-write"
+        assert policy["type"] == "workspaceWrite", policy
+        assert policy["networkAccess"] is True, policy
+        assert policy["writableRoots"] == []
+        assert policy["excludeTmpdirEnvVar"] is False
+        assert policy["excludeSlashTmp"] is False
+    else:
+        raise AssertionError(args)
+
+
 def run_codex():
     if args[0] == "exec":
+        assert args[args.index("--sandbox") + 1] == "danger-full-access", args
+        assert "approval_policy=never" in args
+        assert "app-server" not in args
         assert not sys.stdin.read()
         return
     init = read()
@@ -116,6 +148,7 @@ def run_codex():
     reply(thread, thread={"id": "session"})
     turn = read()
     assert turn["method"] == "turn/start"
+    assert_codex_policy(thread, turn)
     reply(turn, turn={"id": "turn"})
     common = {"threadId": "session", "turnId": "turn", "reason": "fixture"}
     notify("item/started", threadId="session", turnId="turn", item={

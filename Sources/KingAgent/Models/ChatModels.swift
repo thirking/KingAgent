@@ -28,17 +28,40 @@ enum ChatRole: String, Codable, Sendable {
     case subagent
 }
 
-enum AgentPermissionMode: String, Codable, CaseIterable, Sendable {
+enum AgentPermissionMode: String, CaseIterable, Sendable, Codable {
     case supervised
     case autoAcceptEdits = "auto-accept-edits"
-    case auto
     case fullAccess = "full-access"
+
+    /// 旧 `tree.json` 里的「自动」并入「自动接受编辑」。
+    /// 缺字段仍是 nil，由 `effectivePermissionMode` 当成完全访问。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case Self.supervised.rawValue:
+            self = .supervised
+        case Self.autoAcceptEdits.rawValue, "auto":
+            self = .autoAcceptEdits
+        case Self.fullAccess.rawValue:
+            self = .fullAccess
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "未知权限档位 \(raw)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     var title: String {
         switch self {
         case .supervised: "监督"
         case .autoAcceptEdits: "自动接受编辑"
-        case .auto: "自动"
         case .fullAccess: "完全访问"
         }
     }
@@ -47,7 +70,6 @@ enum AgentPermissionMode: String, Codable, CaseIterable, Sendable {
         switch self {
         case .supervised: "命令和文件修改需要时由你审批。"
         case .autoAcceptEdits: "自动批准文件编辑，命令和其他操作仍可能需要审批。"
-        case .auto: "由 Agent 自动审核操作，并显示仍需要你审批的请求。"
         case .fullAccess: "命令和文件编辑无需逐次审批。"
         }
     }

@@ -363,8 +363,8 @@ struct AgentStopHarness {
         precondition(!controller.chatModelNeedsSelection && controller.chatModelID == "custom/claude[1m]")
         precondition(controller.chatThinkingEffort == nil)
         precondition(controller.chatPermissionMode == .fullAccess)
-        controller.selectPermissionMode(.auto, for: conversation.id)
-        precondition(controller.chatPermissionMode == .auto && store.conversation(id: conversation.id)?.permissionMode == .auto)
+        controller.selectPermissionMode(.autoAcceptEdits, for: conversation.id)
+        precondition(controller.chatPermissionMode == .autoAcceptEdits && store.conversation(id: conversation.id)?.permissionMode == .autoAcceptEdits)
         controller.selectChatModel(nil, for: conversation.id)
         precondition(controller.chatModelID == nil && store.conversation(id: conversation.id)?.modelID == "default")
         print("PASS: 旧模型可重新选择，自定义 ID 和默认项按对话保存")
@@ -390,7 +390,7 @@ struct AgentStopHarness {
         let ssh = SSHClient(fixture: root)
         let profile = HostProfile(name: "permissions", host: "unused", user: "test", remotePath: root.path)
         let modes: [(AgentPermissionMode, String)] = [
-            (.fullAccess, ""), (.supervised, "default"), (.autoAcceptEdits, "acceptEdits"), (.auto, "auto"),
+            (.fullAccess, ""), (.supervised, "default"), (.autoAcceptEdits, "acceptEdits"),
         ]
         for kind in AgentKind.allCases {
             let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: kind)
@@ -464,12 +464,25 @@ struct AgentStopHarness {
                         precondition(args[index + 1] == flag && index < args.firstIndex(of: "agent")!)
                     }
                 case .codex:
-                    precondition(!args.contains("--sandbox") && !args.contains("--ask-for-approval"))
+                    precondition(!args.contains("--ask-for-approval"))
+                    precondition(!args.contains("approvals_reviewer=auto_review"))
                     if full {
                         precondition(args.first == "exec" && args.contains("--json") && args.contains("approval_policy=never"))
+                        precondition(!args.contains("app-server"))
+                        let sandbox = args.firstIndex(of: "--sandbox")
+                        precondition(sandbox != nil && args[sandbox! + 1] == "danger-full-access")
                     } else {
-                        precondition(args.first == "app-server" && args.contains("approval_policy=on-request"))
-                        precondition(args.contains(mode == .auto ? "approvals_reviewer=auto_review" : "approvals_reviewer=user"))
+                        precondition(args.first == "app-server" && args.contains("approvals_reviewer=user"))
+                        if mode == .supervised {
+                            precondition(args.contains("approval_policy=untrusted"))
+                            precondition(args.contains("sandbox_mode=\"read-only\""))
+                            precondition(!args.contains("sandbox_workspace_write.network_access=true"))
+                        } else {
+                            precondition(mode == .autoAcceptEdits)
+                            precondition(args.contains("approval_policy=on-request"))
+                            precondition(args.contains("sandbox_mode=\"workspace-write\""))
+                            precondition(args.contains("sandbox_workspace_write.network_access=true"))
+                        }
                     }
                 }
             }
@@ -545,6 +558,7 @@ struct AgentStopHarness {
         await controller.sendPrompt("next turn")
         let args = try launchArguments(.codex, in: root)
         precondition(args.first == "exec" && args.contains("approval_policy=never"))
+        precondition(args[args.firstIndex(of: "--sandbox")! + 1] == "danger-full-access")
     }
 
     static func verifyNativeCatalogs(ssh: SSHClient, fixture: URL) async throws {
@@ -588,6 +602,8 @@ struct AgentStopHarness {
         let args = try launchArguments(.codex, in: fixture)
         precondition(args.contains("--model") && args.contains("test/codex"))
         precondition(args.contains("--json"), "Codex 必须用 --json，否则工具调用只留在 stderr")
+        precondition(args.contains("approval_policy=never"))
+        precondition(args[args.firstIndex(of: "--sandbox")! + 1] == "danger-full-access")
         precondition(args.contains("model_reasoning_effort=\"high\""))
         precondition(!args.contains { $0.contains("model_provider") || $0.contains("bearer_token") })
         try await codex.runOnce(prompt: "fixture", modelID: "test/unavailable") { await events.record($0) }

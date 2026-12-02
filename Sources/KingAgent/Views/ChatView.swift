@@ -1045,9 +1045,7 @@ struct ChatView: View {
         .disabled(session.selectedConversationID == nil)
         .popover(isPresented: $showPermissionPicker, arrowEdge: .bottom) {
             if let conversationID = session.selectedConversationID {
-                ChatPermissionPicker(
-                    agent: session.chatAgentKind, selection: session.chatPermissionMode
-                ) { mode in
+                ChatPermissionPicker(selection: session.chatPermissionMode) { mode in
                     session.selectPermissionMode(mode, for: conversationID)
                     showPermissionPicker = false
                 }
@@ -1209,7 +1207,6 @@ private struct ChatModelPicker: View {
 }
 
 private struct ChatPermissionPicker: View {
-    let agent: AgentKind
     let selection: AgentPermissionMode
     let choose: (AgentPermissionMode) -> Void
 
@@ -1240,9 +1237,7 @@ private struct ChatPermissionPicker: View {
                 .accessibilityAddTraits(selection == mode ? .isSelected : [])
             }
             Divider()
-            Text(agent == .codex
-                 ? "下轮生效。已有权限内的操作可直接执行。Codex 自动审核可直接拒绝操作。"
-                 : "下轮生效。")
+            Text("下轮生效。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
