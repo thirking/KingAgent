@@ -215,7 +215,7 @@ struct AgentStopHarness {
         try installMagpieFixtures(in: fixture)
         let ssh = SSHClient(fixture: fixture)
         let profile = HostProfile(name: "test", host: "unused", user: "test", remotePath: fixture.path)
-        await verifyCodexEventParsing()
+        verifyCodexEventParsing()
         try await verifyClaudeAskResponse(ssh: ssh, profile: profile, fixture: fixture)
         for kind in AgentKind.allCases {
             let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: kind)

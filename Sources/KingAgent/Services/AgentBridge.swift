@@ -2061,7 +2061,10 @@ actor AgentBridge {
 
     private static func codexJSON(_ fields: [String: String]) -> String {
         guard JSONSerialization.isValidJSONObject(fields),
-              let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+              let data = try? JSONSerialization.data(
+                withJSONObject: fields,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+              ),
               let text = String(data: data, encoding: .utf8) else {
             return fields.values.joined(separator: "\n")
         }
