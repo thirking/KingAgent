@@ -120,9 +120,18 @@ actor SSHClient {
 actor EventRecorder {
     var texts: [String] = []
     var errors: [String] = []
+    var approvals: [PendingToolApproval] = []
+    var resolved: [UUID] = []
+    var asks: [PendingAsk] = []
+    var done = false
+
     func record(_ event: RemoteAgentEvent) {
         if case .assistantText(let text) = event { texts.append(text) }
         if case .error(let message) = event { errors.append(message) }
+        if case .approval(let approval) = event { approvals.append(approval) }
+        if case .approvalResolved(let id) = event { resolved.append(id) }
+        if case .ask(let question) = event { asks.append(question) }
+        if case .done = event { done = true }
     }
     var count: Int { texts.count }
 }
@@ -330,6 +339,7 @@ struct AgentStopHarness {
             print("PASS: PowerShell 命令引用正确，跳过假 python 解释器")
         }
 
+        try await verifyPermissionModes(in: fixture)
         await ssh.cleanup()
     }
 
@@ -352,9 +362,189 @@ struct AgentStopHarness {
         controller.selectChatModel("custom/claude[1m]", for: conversation.id)
         precondition(!controller.chatModelNeedsSelection && controller.chatModelID == "custom/claude[1m]")
         precondition(controller.chatThinkingEffort == nil)
+        precondition(controller.chatPermissionMode == .fullAccess)
+        controller.selectPermissionMode(.auto, for: conversation.id)
+        precondition(controller.chatPermissionMode == .auto && store.conversation(id: conversation.id)?.permissionMode == .auto)
         controller.selectChatModel(nil, for: conversation.id)
         precondition(controller.chatModelID == nil && store.conversation(id: conversation.id)?.modelID == "default")
         print("PASS: 旧模型可重新选择，自定义 ID 和默认项按对话保存")
+    }
+
+    @MainActor
+    static func waitForEvent(line: UInt = #line, _ condition: () async -> Bool) async throws {
+        for _ in 0..<240 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw SSHError.processFailed("审批夹具未收到第 \(line) 行的预期事件")
+    }
+
+    @MainActor
+    static func verifyPermissionModes(in fixture: URL) async throws {
+        let root = fixture.appendingPathComponent("permissions")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture)
+        let script = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
+        for kind in AgentKind.allCases { try writeExecutable(kind.rawValue, script, in: root) }
+        let ssh = SSHClient(fixture: root)
+        let profile = HostProfile(name: "permissions", host: "unused", user: "test", remotePath: root.path)
+        let modes: [(AgentPermissionMode, String)] = [
+            (.fullAccess, ""), (.supervised, "default"), (.autoAcceptEdits, "acceptEdits"), (.auto, "auto"),
+        ]
+        for kind in AgentKind.allCases {
+            let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: kind)
+            for (mode, flag) in modes {
+                let events = EventRecorder()
+                let onEvent: @Sendable (RemoteAgentEvent) async -> Void = { await events.record($0) }
+                let turn: Task<Void, Error>?
+                if kind == .codex {
+                    turn = Task {
+                        try await bridge.runOnce(
+                            prompt: "permissions", modelID: "test/codex", effort: .high,
+                            permissionMode: mode, onEvent: onEvent
+                        )
+                    }
+                } else {
+                    try await bridge.start(permissionMode: mode, onEvent: onEvent)
+                    _ = try await bridge.send("permissions")
+                    turn = nil
+                }
+                if mode != .fullAccess {
+                    var count = 0
+                    if mode != .autoAcceptEdits {
+                        try await waitForEvent { await events.approvals.count > count }
+                        let edit = await events.approvals[count]
+                        precondition(edit.agent == kind && edit.detail.contains("source.swift") && edit.reason == "fixture")
+                        await bridge.answerApproval(id: edit.id, option: 0)
+                        count += 1
+                    }
+                    if kind == .grok {
+                        try await waitForEvent { await events.approvals.count > count }
+                        let outside = await events.approvals[count]
+                        precondition(outside.detail.contains("link/outside.swift"))
+                        await bridge.answerApproval(id: outside.id, option: outside.options.count - 1)
+                        count += 1
+                    }
+                    try await waitForEvent { await events.approvals.count > count }
+                    let command = await events.approvals[count]
+                    precondition(command.detail.contains("printf fixture") && command.reason == "fixture")
+                    await bridge.answerApproval(id: command.id, option: command.options.count - 1)
+                    try await waitForEvent { await events.resolved.count == count + 1 }
+                }
+                if kind != .codex {
+                    try await waitForEvent { await !events.asks.isEmpty }
+                    var ask = await events.asks[0]
+                    ask.answers = ["继续吗？": "继续"]
+                    await bridge.answerAsk(ask)
+                }
+                try await turn?.value
+                try await waitForEvent { await events.done }
+                let errors = await events.errors
+                let texts = await events.texts
+                precondition(errors.isEmpty, "\(kind) \(mode): \(errors)")
+                if kind != .codex || mode != .fullAccess {
+                    precondition(texts.contains("approval fixture passed"), "\(kind) \(mode): \(texts)")
+                }
+                let args = try launchArguments(kind, in: root)
+                let full = mode == .fullAccess
+                switch kind {
+                case .claude:
+                    precondition(args.contains("--dangerously-skip-permissions") == full)
+                    precondition(args.contains("--permission-mode") == !full)
+                    precondition(args.contains("--permission-prompt-tool") && args.contains("stdio"))
+                    if !full { precondition(args[args.firstIndex(of: "--permission-mode")! + 1] == flag) }
+                    if mode != .fullAccess { precondition(args.contains("--resume"), "改权限后保留 Claude 上下文") }
+                case .grok:
+                    precondition(args.contains("--always-approve") == full)
+                    precondition(args.contains("--permission-mode") == !full)
+                    precondition(args.contains("agent") && args.last == "stdio" && args.contains("--no-leader"))
+                    if !full {
+                        let index = args.firstIndex(of: "--permission-mode")!
+                        precondition(args[index + 1] == flag && index < args.firstIndex(of: "agent")!)
+                    }
+                case .codex:
+                    precondition(!args.contains("--sandbox") && !args.contains("--ask-for-approval"))
+                    if full {
+                        precondition(args.first == "exec" && args.contains("--json") && args.contains("approval_policy=never"))
+                    } else {
+                        precondition(args.first == "app-server" && args.contains("approval_policy=on-request"))
+                        precondition(args.contains(mode == .auto ? "approvals_reviewer=auto_review" : "approvals_reviewer=user"))
+                    }
+                }
+            }
+            let stopped = await bridge.stop()
+            precondition(stopped)
+        }
+
+        let codex = AgentBridge(ssh: ssh, profile: profile, agentKind: .codex)
+        let events = EventRecorder()
+        let turn = Task {
+            try await codex.runOnce(prompt: "stop with approval", modelID: "test/codex", permissionMode: .supervised) {
+                await events.record($0)
+            }
+        }
+        try await waitForEvent { await events.approvals.count == 1 }
+        let stopped = await codex.stop()
+        precondition(stopped)
+        do {
+            try await turn.value
+            preconditionFailure("审批中的回合应当取消")
+        } catch is CancellationError {}
+
+        try await verifyApprovalSurvivesConversationSwitch(profile: profile, root: root)
+
+        let onlyArgv = root.appendingPathComponent("only-argv")
+        try Data().write(to: onlyArgv)
+        let claude = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        for (mode, flag) in modes {
+            try await claude.runOnce(prompt: "argv", permissionMode: mode) { _ in }
+            let args = try launchArguments(.claude, in: root)
+            precondition(args.contains("--dangerously-skip-permissions") == (mode == .fullAccess))
+            if mode != .fullAccess { precondition(args[args.firstIndex(of: "--permission-mode")! + 1] == flag) }
+        }
+        print("PASS: 三种 Agent 的权限 argv、双向审批、提问、下轮换档和取消")
+    }
+
+    @MainActor
+    static func verifyApprovalSurvivesConversationSwitch(profile: HostProfile, root: URL) async throws {
+        let store = HostStore(directory: root.appendingPathComponent("store"))
+        let project = ProjectItem(hostID: profile.id, name: "权限测试", remotePath: root.path)
+        store.hosts = [profile]
+        store.projects = [project]
+        let first = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex)
+        let second = store.createConversation(hostID: profile.id, projectID: project.id, agentKind: .codex)
+        let controller = SessionController()
+        controller.selectConversation(id: first.id, store: store)
+        controller.selectChatModel("test/codex", for: first.id)
+        controller.selectPermissionMode(.supervised, for: first.id)
+        try await waitForEvent { !controller.isPreparingConversation && controller.bridge != nil }
+        let turn = Task { await controller.sendPrompt("permissions") }
+        try await waitForEvent { controller.pendingPrompts.first?.approvalID != nil }
+        let editID = controller.pendingPrompts.first!.approvalID!
+
+        controller.selectConversation(id: second.id, store: store)
+        precondition(controller.pendingPrompts.isEmpty && controller.sidebarAttention(for: first.id) == .ask)
+        controller.selectConversation(id: first.id, store: store)
+        precondition(controller.pendingPrompts.first?.approvalID == editID)
+        controller.selectPermissionMode(.fullAccess, for: first.id)
+        controller.answerApproval(id: editID, option: 0)
+
+        try await waitForEvent {
+            guard let id = controller.pendingPrompts.first?.approvalID else { return false }
+            return id != editID
+        }
+        guard case .approval(let command) = controller.pendingPrompts.first else {
+            preconditionFailure("同一轮应继续使用监督权限")
+        }
+        controller.answerApproval(id: command.id, option: command.options.count - 1)
+        await turn.value
+        precondition(controller.pendingPrompts.isEmpty)
+        precondition(controller.chatMessages.contains { $0.text == "approval fixture passed" })
+
+        await controller.sendPrompt("next turn")
+        let args = try launchArguments(.codex, in: root)
+        precondition(args.first == "exec" && args.contains("approval_policy=never"))
     }
 
     static func verifyNativeCatalogs(ssh: SSHClient, fixture: URL) async throws {
@@ -570,10 +760,10 @@ struct AgentStopHarness {
         controller.bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
         await controller.sendPrompt("test-ask-response")
         for _ in 0..<100 {
-            if !controller.pendingAsks.isEmpty { break }
+            if controller.pendingAsk != nil { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        precondition(controller.pendingAsks.first?.current?.question == "继续吗？")
+        precondition(controller.pendingAsk?.current?.question == "继续吗？")
         controller.answerAsk("暂不")
         for _ in 0..<100 {
             if controller.chatMessages.contains(where: { $0.text == "已继续处理" }) { break }

@@ -21,6 +21,9 @@ struct ConversationItem: Codable, Identifiable, Hashable, Sendable {
     /// 旧目录里的模型 ID。无法直接迁移时保留，直到用户重新选择。
     var magpieModelID: String? = nil
     var thinkingEffort: ThinkingEffort? = nil
+    var permissionMode: AgentPermissionMode? = nil
+
+    var effectivePermissionMode: AgentPermissionMode { permissionMode ?? .fullAccess }
 
     /// Lightweight chat persistence (no tools binary payloads beyond text)
     var messages: [StoredChatMessage] = []

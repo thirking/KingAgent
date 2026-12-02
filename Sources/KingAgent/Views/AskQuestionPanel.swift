@@ -189,6 +189,57 @@ struct AskQuestionPanel: View {
     }
 }
 
+struct ToolApprovalPanel: View {
+    let approval: PendingToolApproval
+    let onDecision: (Int) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("\(approval.agent.displayName) 请求审批 · \(approval.tool)", systemImage: "shield")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+            ViewThatFits(in: .vertical) {
+                details
+                ScrollView { details }
+                    .frame(minHeight: 0)
+            }
+            HStack {
+                Spacer()
+                ForEach(Array(approval.options.enumerated()), id: \.offset) { index, title in
+                    AskActionButton(title: title, isProminent: title.hasPrefix("允许"), isEnabled: true) {
+                        onDecision(index)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Color.primary.opacity(0.12))
+        )
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !approval.detail.isEmpty {
+                Text(approval.detail)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            if let reason = approval.reason, !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// 悬停高亮，让一列选项读起来是可点的。
 private struct AskOptionRowStyle: ButtonStyle {
     @State private var isHovered = false

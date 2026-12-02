@@ -409,6 +409,7 @@ struct ChatView: View {
     @State private var previewImage: AttachedImage?
     @State private var showModelPicker = false
     @State private var showEffortPicker = false
+    @State private var showPermissionPicker = false
     @State private var modelQuery = ""
     /// 点了「回退文件到此处」的那条用户消息，确认后才真正执行——它会改远端文件并重启会话。
     @State private var rewindFilesTarget: ChatMessage.ID?
@@ -693,7 +694,7 @@ struct ChatView: View {
             .onChange(of: session.isAgentBusy) { _, _ in
                 scrollToLatest(proxy)
             }
-            .onChange(of: session.pendingAsk != nil) { _, _ in
+            .onChange(of: !session.pendingPrompts.isEmpty) { _, _ in
                 scrollToLatest(proxy)
             }
             // 摘要是一条新消息，上面的行 id / 正文变更已经覆盖了滚动；只补上「生成中」
@@ -786,12 +787,22 @@ struct ChatView: View {
         VStack(alignment: .leading, spacing: 0) {
             // 提问面板的 ideal height 是问题全文加全部选项，塞进主 VStack 会把窗口撑出屏幕。
             // 跟输入框一起浮着即可：overlay 不参与父视图的理想尺寸。
-            if let ask = session.pendingAsk {
-                AskQuestionPanel(
-                    ask: ask,
-                    onAnswer: { session.answerAsk($0) },
-                    onSkip: { session.skipAsk() }
-                )
+            if let prompt = session.pendingPrompts.first {
+                Group {
+                    switch prompt {
+                    case .question(let ask):
+                        AskQuestionPanel(
+                            ask: ask,
+                            onAnswer: { session.answerAsk($0) },
+                            onSkip: { session.skipAsk() }
+                        )
+                    case .approval(let approval):
+                        ToolApprovalPanel(approval: approval) { option in
+                            session.answerApproval(id: approval.id, option: option)
+                        }
+                        .id(approval.id)
+                    }
+                }
                 .frame(maxWidth: columnMaxWidth)
                 .frame(maxHeight: Self.askPanelMaxHeight)
                 .padding(.horizontal, 16)
@@ -918,6 +929,7 @@ struct ChatView: View {
 
                     chatModelButton
                     thinkingEffortButton
+                    permissionButton
                     sendButton
                 }
                 .padding(.horizontal, 10)
@@ -1014,6 +1026,35 @@ struct ChatView: View {
             }
         }
         .onChange(of: session.selectedConversationID) { _, _ in showEffortPicker = false }
+    }
+
+    private var permissionButton: some View {
+        Button {
+            showPermissionPicker.toggle()
+        } label: {
+            Label(session.chatPermissionMode.title, systemImage: "shield")
+                .font(.callout)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 28)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help("设置此对话的权限，下轮生效")
+        .accessibilityLabel("权限")
+        .accessibilityValue(session.chatPermissionMode.title)
+        .disabled(session.selectedConversationID == nil)
+        .popover(isPresented: $showPermissionPicker, arrowEdge: .bottom) {
+            if let conversationID = session.selectedConversationID {
+                ChatPermissionPicker(
+                    agent: session.chatAgentKind, selection: session.chatPermissionMode
+                ) { mode in
+                    session.selectPermissionMode(mode, for: conversationID)
+                    showPermissionPicker = false
+                }
+                .id(conversationID)
+            }
+        }
+        .onChange(of: session.selectedConversationID) { _, _ in showPermissionPicker = false }
     }
 
     private func chooseImageFiles() {
@@ -1164,6 +1205,50 @@ private struct ChatModelPicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct ChatPermissionPicker: View {
+    let agent: AgentKind
+    let selection: AgentPermissionMode
+    let choose: (AgentPermissionMode) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("权限").font(.headline)
+            ForEach(AgentPermissionMode.allCases, id: \.self) { mode in
+                Button {
+                    choose(mode)
+                } label: {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mode.title).font(.body)
+                            Text(mode.explanation)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if selection == mode {
+                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == mode ? .isSelected : [])
+            }
+            Divider()
+            Text(agent == .codex
+                 ? "下轮生效。已有权限内的操作可直接执行。Codex 自动审核可直接拒绝操作。"
+                 : "下轮生效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: 280, alignment: .leading)
     }
 }
 

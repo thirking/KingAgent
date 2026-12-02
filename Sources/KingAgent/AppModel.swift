@@ -62,10 +62,8 @@ struct ConversationWorkspace {
     var branches: [RemoteBranch] = []
     /// Agent 最近一次 `TodoWrite` 下发的清单；空表示这个 Agent 不报任务列表。
     var todos: [TodoItem] = []
-    /// 进行中的 `AskUserQuestion`，先进先出；空表示没有。跟着 workspace 走，但不落盘——提问
-    /// 只对提出它的那个进程有效，App 重启后远端会话已经换了。一轮里可以并行挂起多个（模型
-    /// 可能同时发两个 `AskUserQuestion`），所以是队列而不是单个。
-    var pendingAsks: [PendingAsk] = []
+    /// 等待用户处理的提问和审批。按到达顺序显示，只在本次进程运行期间有效。
+    var pendingPrompts: [PendingAgentPrompt] = []
     /// Grok 会话摘要：**最新那一份**的快照。它同时也是 `chatMessages` 末尾的一条消息
     /// （`ChatMessage.isRecap`），这里保留字段是为了两件消息本身说不清的事——
     /// `scheduleRecapIfStale` 判断摘要是否落后于对话，以及界面上的「正在生成摘要」。
@@ -156,8 +154,8 @@ final class SessionController: ObservableObject {
     @Published var branchError: String?
     /// Agent 最近一次 `TodoWrite` 下发的清单。
     @Published var todos: [TodoItem] = []
-    /// Agent 提的问题（Claude `AskUserQuestion` / Grok `ask_user_question`）。CLI 停在那些请求上，全部答完这一轮才会继续。
-    @Published var pendingAsks: [PendingAsk] = []
+    /// 等待用户处理的提问和工具审批。
+    @Published var pendingPrompts: [PendingAgentPrompt] = []
     /// Grok 会话摘要**最新那一份**的快照。正文本身同时是 `chatMessages` 里的一条消息
     /// （`ChatMessage.isRecap`）；这里留一份是为了消息说不清的判断：该不该重新生成
     /// （`scheduleRecapIfStale`）和界面上的「正在生成摘要」。
@@ -170,7 +168,10 @@ final class SessionController: ObservableObject {
     private var recapRequestGeneration = 0
 
     /// 面板上正在问的那一个。
-    var pendingAsk: PendingAsk? { pendingAsks.first }
+    var pendingAsk: PendingAsk? {
+        if case .question(let ask) = pendingPrompts.first { return ask }
+        return nil
+    }
     /// 提交 / 推送进行中，面板据此禁用按钮。瞬态，不进 workspace——操作是几秒钟的事。
     @Published var gitActionInFlight = false
     /// 上一次界面事件触发的 git 刷新时刻，见 `refreshGitThrottled()`。
@@ -257,6 +258,19 @@ final class SessionController: ObservableObject {
         selectedConversationID.flatMap { store?.conversation(id: $0)?.thinkingEffort }
     }
 
+    var chatPermissionMode: AgentPermissionMode {
+        selectedConversationID.flatMap { store?.conversation(id: $0)?.effectivePermissionMode } ?? .fullAccess
+    }
+
+    func selectPermissionMode(_ mode: AgentPermissionMode, for conversationID: UUID) {
+        guard selectedConversationID == conversationID,
+              let store, var conversation = store.conversation(id: conversationID),
+              conversation.effectivePermissionMode != mode else { return }
+        objectWillChange.send()
+        conversation.permissionMode = mode
+        store.updateConversation(conversation, immediate: true)
+    }
+
     func selectChatModel(_ modelID: String?, for conversationID: UUID) {
         guard selectedConversationID == conversationID, !isAgentBusy, !isAgentStopping,
               let store, var conversation = store.conversation(id: conversationID),
@@ -310,7 +324,7 @@ final class SessionController: ObservableObject {
     /// `isAgentBusy` only describes the active conversation, so this is what the sidebar reads.
     @Published private(set) var busyConversationIDs: Set<UUID> = []
     /// 用户没在看的对话上，完成 / 出错留下的标记。提问不写在这里：切走之后侧边栏直接看
-    /// 各工作区还在等的 `pendingAsks`，避免「人看着的时候来的问题」切走后丢标记。
+    /// 各工作区还在等的 `pendingPrompts`，避免「人看着的时候来的问题」切走后丢标记。
     @Published private var conversationAttention: [UUID: ConversationAttention] = [:]
     private var activeConversationID: UUID?
     private weak var store: HostStore?
@@ -539,7 +553,7 @@ final class SessionController: ObservableObject {
             guard isAgentBusy || isAgentStopping else { return }
             isAgentStopping = false
             isAgentBusy = false
-            pendingAsks = []
+            pendingPrompts = []
             flushStreamBuffer()
             Self.finishTurn(messages: &chatMessages)
             turnStartedAt = nil
@@ -548,7 +562,7 @@ final class SessionController: ObservableObject {
         } else if var snap = workspaces[conversationID], snap.isAgentBusy || snap.isAgentStopping {
             snap.isAgentStopping = false
             snap.isAgentBusy = false
-            snap.pendingAsks = []
+            snap.pendingPrompts = []
             Self.publishStreamBuffer(streamBuffer: &snap.streamBuffer, messages: &snap.chatMessages)
             Self.finishTurn(messages: &snap.chatMessages)
             snap.turnStartedAt = nil
@@ -875,7 +889,7 @@ final class SessionController: ObservableObject {
             gitState: gitState,
             branches: branches,
             todos: todos,
-            pendingAsks: pendingAsks,
+            pendingPrompts: pendingPrompts,
             recap: recap,
             recapUpdatedAt: recapUpdatedAt,
             liveThinking: liveThinking,
@@ -950,7 +964,7 @@ final class SessionController: ObservableObject {
         branches = s.branches
         branchError = nil
         todos = s.todos
-        pendingAsks = s.pendingAsks
+        pendingPrompts = s.pendingPrompts
         recap = s.recap
         recapUpdatedAt = s.recapUpdatedAt
         // 切走再切回时上一次请求的结果已经丢了，新对话从头开始等。
@@ -1620,6 +1634,7 @@ final class SessionController: ObservableObject {
         let conversation = store?.conversation(id: conversationID)
         let modelID = conversation?.modelID
         let effort = conversation?.thinkingEffort
+        let permissionMode = conversation?.effectivePermissionMode ?? .fullAccess
         let resumeID = kind == .grok ? conversation?.grokSessionID : conversation?.claudeSessionID
         let nativeFork = conversation.flatMap { ConversationFork.nativeRequest(for: $0) }
         let forkWasPending = conversation?.forkPending == true
@@ -1632,7 +1647,10 @@ final class SessionController: ObservableObject {
         }
         do {
             if kind == .codex {
-                try await bridge.runOnce(prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                try await bridge.runOnce(
+                    prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort,
+                    permissionMode: permissionMode, onEvent: onEvent
+                )
                 if forkWasPending { completeFork(conversationID: conversationID, sessionID: nil) }
             } else {
                 try Task.checkCancellation()
@@ -1641,7 +1659,7 @@ final class SessionController: ObservableObject {
                     try await bridge.start(
                         workdir: workdir,
                         resumeSessionID: fork == nil ? resumeID : nil,
-                        modelID: modelID, effort: effort, fork: fork, onEvent: onEvent
+                        modelID: modelID, effort: effort, permissionMode: permissionMode, fork: fork, onEvent: onEvent
                     )
                 } catch AgentBridge.StartError.missingSession where fork == nil {
                     try Task.checkCancellation()
@@ -1653,7 +1671,7 @@ final class SessionController: ObservableObject {
                         original.claudeSessionID = nil
                         store?.updateConversation(original)
                     }
-                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, permissionMode: permissionMode, onEvent: onEvent)
                     handle(.system("原 Claude 会话无法恢复，已开启新会话并重试"), conversationID: conversationID)
                 } catch {
                     // A failed fork must not fall through to a blank session: the local
@@ -1665,7 +1683,7 @@ final class SessionController: ObservableObject {
                     markForkReplayed(conversationID: conversationID, note: note)
                     noteFork(note, conversationID: conversationID, isError: true)
                     agentPrompt = ConversationFork.replayPrompt(history: replayHistory, prompt: outboundText)
-                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                    try await bridge.start(workdir: workdir, modelID: modelID, effort: effort, permissionMode: permissionMode, onEvent: onEvent)
                 }
                 try Task.checkCancellation()
                 setBridgeStarted(true, conversationID: conversationID)
@@ -1688,8 +1706,12 @@ final class SessionController: ObservableObject {
                     guard await bridge.stop() else { throw error }
                     try Task.checkCancellation()
                     setBridgeStarted(false, conversationID: conversationID)
+                    // 较紧的档位需要双向审批，单次调用无法提供。
+                    guard permissionMode == .fullAccess else { throw error }
                     handle(.system("流式发送失败，改用单次调用：\(error.localizedDescription)"), conversationID: conversationID)
-                    try await bridge.runOnce(prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent)
+                    try await bridge.runOnce(
+                        prompt: agentPrompt, workdir: workdir, modelID: modelID, effort: effort, onEvent: onEvent
+                    )
                 }
             }
         } catch {
@@ -1727,7 +1749,7 @@ final class SessionController: ObservableObject {
         turnDismissed = true
         isAgentStopping = true
         bridgeIsStarted = false
-        pendingAsks = []
+        pendingPrompts = []
         let sendTask = sendTasks.removeValue(forKey: conversationID)?.task
         sendTask?.cancel()
         saveWorkspaceIfNeeded()
@@ -1756,7 +1778,7 @@ final class SessionController: ObservableObject {
             workspace.isAgentStopping = false
             workspace.turnDismissed = stopped
             workspace.bridgeIsStarted = false
-            workspace.pendingAsks = []
+            workspace.pendingPrompts = []
             workspace.isAgentBusy = !stopped
             if stopped {
                 Self.publishStreamBuffer(streamBuffer: &workspace.streamBuffer, messages: &workspace.chatMessages)
@@ -1799,13 +1821,14 @@ final class SessionController: ObservableObject {
         let resumeID = conversation?.claudeSessionID
         let modelID = conversation?.modelID
         let effort = conversation?.thinkingEffort
+        let permissionMode = conversation?.effectivePermissionMode ?? .fullAccess
         // 对话回退用：一次性消费，只作用在这次拉起上。「回到某处」之后正常重启就回到
         // 普通 resume，否则每次重连都会把之后累积的对话再截掉一遍。
         let anchor = pendingResumeAnchor
         pendingResumeAnchor = nil
         do {
             try await bridge.start(
-                workdir: workdir, resumeSessionID: resumeID, resumeAnchor: anchor, modelID: modelID, effort: effort
+                workdir: workdir, resumeSessionID: resumeID, resumeAnchor: anchor, modelID: modelID, effort: effort, permissionMode: permissionMode
             ) { [weak self] event in
                 await MainActor.run {
                     self?.handle(event, conversationID: convID)
@@ -1832,7 +1855,7 @@ final class SessionController: ObservableObject {
                 conv.claudeSessionID = nil
                 store.updateConversation(conv)
                 do {
-                    try await bridge.start(workdir: workdir, resumeAnchor: anchor, modelID: modelID, effort: effort) { [weak self] event in
+                    try await bridge.start(workdir: workdir, resumeAnchor: anchor, modelID: modelID, effort: effort, permissionMode: permissionMode) { [weak self] event in
                         await MainActor.run {
                             self?.handle(event, conversationID: convID)
                         }
@@ -2175,7 +2198,7 @@ final class SessionController: ObservableObject {
         }
         var snap = workspaces[conversationID] ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
         switch event {
-        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent:
+        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent, .ask, .approval:
             noteWorkspaceStillWorking(&snap, conversationID: conversationID)
         default:
             break
@@ -2236,7 +2259,7 @@ final class SessionController: ObservableObject {
             )
             let compact = Self.compactError(e)
             snap.chatMessages.append(ChatMessage(role: .system, text: compact, isError: true))
-            snap.pendingAsks = []
+            snap.pendingPrompts = []
             Self.finishTurn(messages: &snap.chatMessages)
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
@@ -2248,7 +2271,7 @@ final class SessionController: ObservableObject {
                 status: .done
             )
             // A turn that ended cannot still be waiting on a question.
-            snap.pendingAsks = []
+            snap.pendingPrompts = []
             Self.finishTurn(messages: &snap.chatMessages)
             snap.isAgentBusy = false
             setBusy(false, conversationID: conversationID)
@@ -2259,7 +2282,11 @@ final class SessionController: ObservableObject {
         case .todoList(let items):
             snap.todos = items
         case .ask(let ask):
-            snap.pendingAsks.append(ask)
+            snap.pendingPrompts.append(.question(ask))
+        case .approval(let approval):
+            snap.pendingPrompts.append(.approval(approval))
+        case .approvalResolved(let id):
+            snap.pendingPrompts.removeAll { $0.approvalID == id }
         case .recap(let summary):
             let now = Date()
             snap.recap = summary
@@ -2303,7 +2330,7 @@ final class SessionController: ObservableObject {
             return
         }
         switch event {
-        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent:
+        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent, .ask, .approval:
             noteAgentStillWorking()
         default:
             break
@@ -2382,7 +2409,7 @@ final class SessionController: ObservableObject {
             flushStreamBuffer()
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
             appendSystem(Self.compactError(e), isError: true)
-            pendingAsks = []
+            pendingPrompts = []
             compactTipID = nil
             Self.finishTurn(messages: &chatMessages)
             turnStartedAt = nil
@@ -2391,7 +2418,7 @@ final class SessionController: ObservableObject {
             flushStreamBuffer()
             Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .done)
             // A turn that ended cannot still be waiting on a question.
-            pendingAsks = []
+            pendingPrompts = []
             compactTipID = nil
             Self.finishTurn(messages: &chatMessages)
             turnStartedAt = nil
@@ -2403,7 +2430,11 @@ final class SessionController: ObservableObject {
         case .todoList(let items):
             todos = items
         case .ask(let ask):
-            pendingAsks.append(ask)
+            pendingPrompts.append(.question(ask))
+        case .approval(let approval):
+            pendingPrompts.append(.approval(approval))
+        case .approvalResolved(let id):
+            pendingPrompts.removeAll { $0.approvalID == id }
         case .recap(let summary):
             let now = Date()
             recap = summary
@@ -2635,18 +2666,18 @@ final class SessionController: ObservableObject {
     /// same call, or back to the CLI once every one of them is answered. A second parked call
     /// then takes the panel.
     func answerAsk(_ answer: String) {
-        guard var ask = pendingAsks.first, let current = ask.current else { return }
+        guard case .question(var ask) = pendingPrompts.first, let current = ask.current else { return }
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         ask.answers[current.question] = trimmed
         guard ask.isLastQuestion else {
             // 必须推进到下一题：否则面板仍停在原题（.id(ask.index) 也不变），看起来像点选项没反应。
             ask.index += 1
-            pendingAsks[0] = ask
+            pendingPrompts[0] = .question(ask)
             saveWorkspaceIfNeeded()
             return
         }
-        pendingAsks.removeFirst()
+        pendingPrompts.removeFirst()
         saveWorkspaceIfNeeded()
         syncAskBadge()
         let target = bridge
@@ -2656,12 +2687,17 @@ final class SessionController: ObservableObject {
     /// Dismiss the call on screen without answering. Claude is told the user skipped it and
     /// decides for itself; a second parked call then takes the panel.
     func skipAsk() {
-        guard !pendingAsks.isEmpty else { return }
-        let ask = pendingAsks.removeFirst()
+        guard let ask = pendingAsk else { return }
+        pendingPrompts.removeFirst()
         saveWorkspaceIfNeeded()
         syncAskBadge()
         let target = bridge
         Task { await target?.skipAsk(requestID: ask.requestID) }
+    }
+
+    func answerApproval(id: UUID, option: Int) {
+        guard pendingPrompts.first?.approvalID == id, let bridge else { return }
+        Task { await bridge.answerApproval(id: id, option: option) }
     }
 
     // MARK: - Subagents
@@ -3083,7 +3119,7 @@ final class SessionController: ObservableObject {
         isAgentStopping = false
         isAgentBusy = false
         bridgeIsStarted = false
-        pendingAsks = []
+        pendingPrompts = []
         recapIsPending = false
         flushStreamBuffer()
         Self.finishRunningSubagents(runs: &subagents, messages: &chatMessages, status: .failed)
@@ -3095,7 +3131,7 @@ final class SessionController: ObservableObject {
             snapshot.isAgentBusy = false
             snapshot.isAgentStopping = false
             snapshot.bridgeIsStarted = false
-            snapshot.pendingAsks = []
+            snapshot.pendingPrompts = []
             Self.publishStreamBuffer(streamBuffer: &snapshot.streamBuffer, messages: &snapshot.chatMessages)
             Self.finishRunningSubagents(runs: &snapshot.subagents, messages: &snapshot.chatMessages, status: .failed)
             Self.finishTurn(messages: &snapshot.chatMessages)
@@ -3167,6 +3203,15 @@ final class SessionController: ObservableObject {
             let question = (ask.current?.question ?? ask.questions.first?.question ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             body = question.isEmpty ? "需要你回答一个问题" : question
+        case .approval(let approval):
+            kind = .ask
+            body = "\(approval.agent.displayName) 请求操作审批"
+        case .approvalResolved:
+            if !hasPendingAsk(conversationID), conversationAttention[conversationID] == .ask {
+                dropAttention(conversationID)
+            }
+            syncAskBadge()
+            return
         case .error(let message):
             kind = .error
             body = Self.compactError(message)
@@ -3210,18 +3255,18 @@ final class SessionController: ObservableObject {
         var count = 0
         var seen = Set<UUID>()
         if let id = activeConversationID {
-            count += pendingAsks.count
+            count += pendingPrompts.count
             seen.insert(id)
         }
         for (id, snap) in workspaces where !seen.contains(id) {
-            count += snap.pendingAsks.count
+            count += snap.pendingPrompts.count
         }
         return count
     }
 
     private func hasPendingAsk(_ id: UUID) -> Bool {
-        if id == activeConversationID { return !pendingAsks.isEmpty }
-        return workspaces[id]?.pendingAsks.isEmpty == false
+        if id == activeConversationID { return !pendingPrompts.isEmpty }
+        return workspaces[id]?.pendingPrompts.isEmpty == false
     }
 }
 

@@ -15,8 +15,32 @@ enum RemoteAgentProcess {
         pythonCommand(arguments: ["reap"], kind: kind)
     }
 
-    private static func pythonCommand(arguments: [String], kind: RemoteShellKind) -> String {
-        let code = "import base64;exec(base64.b64decode('\(Data(supervisor.utf8).base64EncodedString())'))"
+    static func projectPathCheck(root: String, paths: [String], kind: RemoteShellKind) -> String {
+        // Compare the resolved paths on the host, including links and junctions.
+        let script = """
+        import pathlib, sys
+
+        def resolve(path):
+            try:
+                return path.resolve(strict=True)
+            except FileNotFoundError:
+                if path.is_symlink() or path == path.parent or path.name == '..':
+                    raise
+                return resolve(path.parent) / path.name
+
+        root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+        for name in sys.argv[2:]:
+            target = resolve(root / name)
+            if len(target.parts) <= len(root.parts) or target.parts[:len(root.parts)] != root.parts:
+                sys.exit(1)
+        """
+        return pythonCommand(arguments: [root] + paths, kind: kind, script: script)
+    }
+
+    private static func pythonCommand(
+        arguments: [String], kind: RemoteShellKind, script: String = supervisor
+    ) -> String {
+        let code = "import base64;exec(base64.b64decode('\(Data(script.utf8).base64EncodedString())'))"
         let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
         let args = (["-u", "-c", code] + arguments).map(quote).joined(separator: " ")
         switch kind {

@@ -43,7 +43,8 @@ struct ForkHarness {
     }
 
     static func verifyRoundTrip() throws {
-        let source = sample(kind: .claude, title: "规划", session: "parent-1")
+        var source = sample(kind: .claude, title: "规划", session: "parent-1")
+        source.permissionMode = .supervised
         let messages = [
             user("先做分叉", id: "user-1"),
             ChatMessage(role: .assistant, text: "好"),
@@ -55,6 +56,7 @@ struct ForkHarness {
         let data = try JSONEncoder().encode(child)
         let decoded = try JSONDecoder().decode(ConversationItem.self, from: data)
         precondition(decoded.forkParentID == source.id)
+        precondition(decoded.permissionMode == .supervised)
         precondition(decoded.forkPending == true)
         precondition(decoded.forkRemoteBinding == .claudeFork)
         precondition(decoded.forkSourceSessionID == "parent-1")

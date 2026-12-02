@@ -27,6 +27,9 @@ struct MigrationHarness {
         var original = try JSONDecoder().decode(TreeFile.self, from: treeData)
         let originalHosts = try JSONDecoder().decode([HostProfile].self, from: hostsData)
         precondition(original.conversations.count == 2)
+        precondition(original.conversations.allSatisfy {
+            $0.permissionMode == nil && $0.effectivePermissionMode == .fullAccess
+        })
         precondition(original.conversations[0].id == richID)
         precondition(original.conversations[0].hostID == hostID)
         precondition(original.conversations[0].projectID == projectID)
@@ -127,6 +130,17 @@ struct MigrationHarness {
         try require(decoded.subagents == exported.subagents, "JSON 导出的子代理和内存不一致")
         try require(decoded.claudeSessionID == exported.claudeSessionID, "JSON 导出丢掉了 session id")
         print("PASS: Markdown / JSON 导出包含正文和子代理")
+
+        for kind in AgentKind.allCases {
+            var conversation = store.createConversation(hostID: hostID, projectID: projectID, agentKind: kind)
+            precondition(conversation.effectivePermissionMode == .fullAccess)
+            conversation.permissionMode = .autoAcceptEdits
+            store.updateConversation(conversation)
+            store.flushPendingSave()
+            let persisted = HostStore(directory: root).conversation(id: conversation.id)
+            precondition(persisted?.permissionMode == .autoAcceptEdits)
+        }
+        print("PASS: 旧对话和新对话默认完全访问，所选权限可重新读回")
 
         let transcriptsPath = root.appendingPathComponent("transcripts", isDirectory: true).path
         defer {
