@@ -316,7 +316,7 @@ Sources/KingAgent/
 
 **为什么必须用完整 Xcode 工具链**：CommandLineTools 缺 `SwiftUIMacros`，`@State` / `@Observable` 这类宏会直接编译失败。裸跑 `swift run` 时看到的报错**通常不是根因**，别顺着它去改代码。手动跑先 `export DEVELOPER_DIR=...`，或 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`。
 
-**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / Magpie 和 Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为，连 `user@192.168.1.10`）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。
+**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / Magpie 和 Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。Windows 目标不写在仓库里，三个会连 Windows 的脚本（`e2e_fs.py`、`probe_fs_terminal.py`、`verify_powershell_remote.py`）都读环境变量 `KA_WINDOWS_SSH_HOST`（形如 `user@host`）。
 
 `SwiftTerm` 的用途：**真终端模拟器**。`TerminalSession` 只管 PTY 字节收发，VT/xterm 序列解析、颜色、光标定位、TUI 渲染全交给 SwiftTerm 的 `TerminalView`（在 `TerminalView.swift` 里 alias 成 `STTerminalView`，以免和自己的视图重名）。
 

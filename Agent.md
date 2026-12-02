@@ -10,7 +10,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 必须用完整 Xcode 工具链。CommandLineTools 缺 `SwiftUIMacros`，`@State` / `@Observable` 会直接编译失败——裸跑 `swift run` 时看到的报错通常不是根因。手动跑先 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`。
 
-本仓库没有测试目标，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机（`probe_fs_terminal.py`、`verify_powershell_remote.py` 会连 `user@192.168.1.10`）。按需单独跑你要验证的那一个，先确认目标主机可达。
+本仓库没有测试目标，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机。连 Windows 的脚本（`e2e_fs.py`、`probe_fs_terminal.py`、`verify_powershell_remote.py`）读取环境变量 `KA_WINDOWS_SSH_HOST`（形如 `user@host`）；没设置时前两个跳过 Windows，最后一个直接退出。按需单独跑你要验证的那一个，先确认目标主机可达。
 
 ## 代码地图
 
