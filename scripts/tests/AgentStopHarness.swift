@@ -183,6 +183,23 @@ struct AgentStopHarness {
                         'subtype': 'can_use_tool', 'tool_name': tool['name'], 'input': tool['input']
                     }}), flush=True)
                     continue
+                if kind == 'claude' and 'test-unrecognized-model' in line:
+                    notice = '[claude-code:unrecognized_model] {"model":"thinking-api/deepseek-v4.1-flash[1m]","query_source":"sdk"}'
+                    print(notice, flush=True)
+                    print(notice, file=sys.stderr, flush=True)
+                    print(json.dumps({'type': 'result', 'subtype': 'error', 'error': notice}), flush=True)
+                    tool = {'type': 'tool_use', 'id': 'fixture-status', 'name': 'Bash', 'input': {'command': 'git status'}}
+                    print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}), flush=True)
+                    print(json.dumps({'type': 'stream_event', 'event': {
+                        'type': 'content_block_delta',
+                        'delta': {'type': 'thinking_delta', 'thinking': '用户想查看当前项目的状态'}
+                    }}), flush=True)
+                    continue
+                if kind == 'claude' and 'test-premature-done' in line:
+                    print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'not really done'}), flush=True)
+                    tool = {'type': 'tool_use', 'id': 'fixture-status', 'name': 'Bash', 'input': {'command': 'git status'}}
+                    print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}), flush=True)
+                    continue
                 if kind == 'claude' and 'test-hook-warning' in line:
                     tool = {'type': 'tool_use', 'id': 'fixture-tool', 'name': 'Bash', 'input': {'command': 'sleep 60'}}
                     print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}), flush=True)
@@ -258,6 +275,9 @@ struct AgentStopHarness {
 
         try await verifyControllerStop(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyClaudeHookWarning(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyClaudeUnrecognizedModel(ssh: ssh, profile: profile, fixture: fixture)
+        try await verifyPrematureDoneReopens(ssh: ssh, profile: profile, fixture: fixture)
+        await verifyClaudeNoticeParsing()
         try await verifySwitchWhileStarting(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
@@ -498,6 +518,106 @@ struct AgentStopHarness {
         precondition(!controller.isAgentBusy && controller.chatMessages.contains { $0.turnFinishedAt != nil })
         precondition(!controller.chatMessages.contains { $0.toolCalls.contains(where: \.isRunning) })
         print("PASS: Claude hook 失败时保持回合运行，停止操作仍可终止进程")
+    }
+
+    /// 自定义模型的诊断行，以及把它包进 `result` 错误，都不能把还在跑的回合收掉。
+    @MainActor
+    static func verifyClaudeUnrecognizedModel(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let controller = SessionController()
+        let store = isolatedStore()
+        let conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "Model", agentKind: .claude)
+        store.conversations = [conversation]
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        controller.bridge = bridge
+        await controller.sendPrompt("test-unrecognized-model")
+        let notice = "[claude-code:unrecognized_model]"
+        for _ in 0..<100 {
+            let sawNotice = controller.chatMessages.contains { $0.text.contains(notice) }
+            let sawTool = controller.chatMessages.contains { $0.toolCalls.contains { $0.name == "Bash" && $0.isRunning } }
+            if sawNotice && sawTool { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let noticeMessage = controller.chatMessages.first { $0.text.contains(notice) }
+        let stillRunning = controller.isAgentBusy && controller.canStopAgent
+            && controller.chatMessages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
+        let toolRunning = controller.chatMessages.contains { $0.toolCalls.contains { $0.name == "Bash" && $0.isRunning } }
+        let thinking = controller.liveThinking.contains("用户想查看当前项目的状态")
+        let processAlive = await bridge.processAlive
+        await controller.stopAgent()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        precondition(noticeMessage?.isNotice == true && noticeMessage?.isError != true, "未识别模型应显示为提示，不是失败")
+        precondition(processAlive && stillRunning && toolRunning && thinking, "未识别模型的诊断不能结束仍在运行的回合")
+        precondition(!controller.isAgentBusy && !controller.canStopAgent)
+        precondition(controller.chatMessages.contains { $0.turnFinishedAt != nil })
+        precondition(!controller.chatMessages.contains { $0.toolCalls.contains(where: \.isRunning) })
+        print("PASS: Claude 未识别模型的诊断保持回合运行，停止仍可终止进程")
+    }
+
+    /// `result` 先到、工具随后才到时，界面要重新打开这一轮，否则停止按钮会消失。
+    @MainActor
+    static func verifyPrematureDoneReopens(ssh: SSHClient, profile: HostProfile, fixture: URL) async throws {
+        let controller = SessionController()
+        let store = isolatedStore()
+        let conversation = ConversationItem(hostID: profile.id, projectID: UUID(), title: "Done", agentKind: .claude)
+        store.conversations = [conversation]
+        controller.selectConversation(id: conversation.id, store: store)
+        controller.remotePath = fixture.path
+        controller.ssh = ssh
+        let bridge = AgentBridge(ssh: ssh, profile: profile, agentKind: .claude)
+        controller.bridge = bridge
+        await controller.sendPrompt("test-premature-done")
+        for _ in 0..<100 {
+            if controller.chatMessages.contains(where: { $0.toolCalls.contains { $0.name == "Bash" && $0.isRunning } }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let reopened = controller.isAgentBusy && controller.canStopAgent
+            && controller.chatMessages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
+        let toolRunning = controller.chatMessages.contains { $0.toolCalls.contains { $0.name == "Bash" && $0.isRunning } }
+        await controller.stopAgent()
+        try assertNoProcesses(kind: .claude, fixture: fixture)
+        precondition(reopened && toolRunning, "过早的 result 之后还有工具时，回合应重新打开")
+        precondition(!controller.isAgentBusy && controller.chatMessages.contains { $0.turnFinishedAt != nil })
+        precondition(!controller.chatMessages.contains { $0.toolCalls.contains(where: \.isRunning) })
+        print("PASS: 过早的 result 不会把仍在调用工具的回合留在无法停止的状态")
+    }
+
+    @MainActor
+    static func verifyClaudeNoticeParsing() {
+        let notice = "[claude-code:unrecognized_model] {\"model\":\"thinking-api/deepseek-v4.1-flash[1m]\",\"query_source\":\"sdk\"}"
+        let wrappedObject: [String: Any] = ["type": "result", "subtype": "error", "error": notice]
+        let wrappedData = try! JSONSerialization.data(withJSONObject: wrappedObject)
+        let wrapped = AgentBridge.parseAgentEvents(String(decoding: wrappedData, as: UTF8.self), kind: .claude)
+        precondition(wrapped.events.count == 1)
+        if case .system(let text) = wrapped.events[0] {
+            precondition(text == notice)
+        } else {
+            preconditionFailure("包在 result 里的未识别模型诊断应是系统提示，不是回合失败")
+        }
+        let real = AgentBridge.parseAgentEvents(
+            #"{"type":"result","subtype":"error","error":"API Error: invalid model"}"#,
+            kind: .claude
+        )
+        if case .error = real.events.first {
+        } else {
+            preconditionFailure("真正的 result 错误仍应结束回合")
+        }
+        let done = AgentBridge.parseAgentEvents(
+            #"{"type":"result","subtype":"success","result":"ok"}"#,
+            kind: .claude
+        )
+        if case .done = done.events.first {
+        } else {
+            preconditionFailure("成功的 result 仍应结束回合")
+        }
+        precondition(AgentNotice.looksLikeNotice(notice))
+        precondition(AgentNotice.looksLikeNotice("Error: \(notice)"))
+        precondition(!AgentNotice.looksLikeNotice("我在正文里提到 [claude-code:unrecognized_model] 只是引用"))
+        print("PASS: result 中的未识别模型诊断不会被解析成回合失败")
     }
 
     @MainActor

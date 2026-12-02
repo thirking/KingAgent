@@ -67,6 +67,8 @@ struct ConversationWorkspace {
     var recapUpdatedAt: Date? = nil
     /// 输入框上方的最新一段思考。回合结束后还留着，下一次发送才清。
     var liveThinking: String = ""
+    /// 用户已经要求停止。迟到的工具事件不能把回合重新标成运行中。
+    var turnDismissed = false
 }
 
 @MainActor
@@ -95,6 +97,18 @@ final class SessionController: ObservableObject {
         didSet { mirrorBusyState() }
     }
     @Published private(set) var isAgentStopping = false
+    /// 用户点了停止。在下一次发送之前，迟到事件不能把回合重新打开。
+    private var turnDismissed = false
+
+    /// 停止按钮是否该出现。忙标志被提前清掉、但工具还在跑时也要能停。
+    var canStopAgent: Bool {
+        if isAgentStopping { return false }
+        if isAgentBusy { return true }
+        if turnDismissed { return false }
+        return chatMessages.contains { message in
+            message.toolCalls.contains(where: \.isRunning) || message.subagent?.status == .running
+        }
+    }
     /// Slash command names reported by the remote Claude `system/init` payload.
     @Published var remoteSlashCommandNames: [String] = []
     /// 输入框上方预览的最新一段思考。回合结束后还留着，下一次发送才清。
@@ -840,7 +854,8 @@ final class SessionController: ObservableObject {
             pendingAsks: pendingAsks,
             recap: recap,
             recapUpdatedAt: recapUpdatedAt,
-            liveThinking: liveThinking
+            liveThinking: liveThinking,
+            turnDismissed: turnDismissed
         )
     }
 
@@ -919,6 +934,7 @@ final class SessionController: ObservableObject {
         // 连同作废上一次的超时任务：它守在别处，到点会把这个新对话的等待状态清掉。
         recapRequestGeneration += 1
         liveThinking = s.liveThinking
+        turnDismissed = s.turnDismissed
         remoteSlashCommandNames = s.remoteSlashCommandNames
     }
 
@@ -1546,6 +1562,7 @@ final class SessionController: ObservableObject {
             store.renameConversation(id: cid, title: String(titleSource.prefix(24)))
         }
         turnStarted = true
+        turnDismissed = false
         liveThinking = ""
         let turnStart = Date()
         turnStartedAt = turnStart
@@ -1674,6 +1691,7 @@ final class SessionController: ObservableObject {
     func stopAgent() async {
         guard let conversationID = selectedConversationID, !isAgentStopping else { return }
         let targetBridge = bridge
+        turnDismissed = true
         isAgentStopping = true
         bridgeIsStarted = false
         pendingAsks = []
@@ -1696,12 +1714,14 @@ final class SessionController: ObservableObject {
                 turnStartedAt = nil
                 liveThinking = ""
             } else {
+                turnDismissed = false
                 isAgentBusy = true
                 appendSystem("停止失败，请重试：\(stopError ?? "无法确认远端 Agent 已退出")", isError: true)
             }
             saveWorkspaceIfNeeded()
         } else if var workspace = workspaces[conversationID] {
             workspace.isAgentStopping = false
+            workspace.turnDismissed = stopped
             workspace.bridgeIsStarted = false
             workspace.pendingAsks = []
             workspace.isAgentBusy = !stopped
@@ -1990,8 +2010,10 @@ final class SessionController: ObservableObject {
         // 思考增量只改预览，不改消息。每来一块就整份快照并落盘，长思考会把主线程占满。
         if case .thinkingDelta(let text, let reset) = event {
             if conversationID == activeConversationID {
+                noteAgentStillWorking()
                 applyEventToLive(event)
             } else if var snap = workspaces[conversationID] {
+                noteWorkspaceStillWorking(&snap, conversationID: conversationID)
                 if reset {
                     snap.liveThinking = ""
                 } else {
@@ -2078,8 +2100,52 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// 诊断行被误当成回合结束之后，工具和思考还在来。把这一轮重新打开，停止按钮才回得来。
+    private func noteAgentStillWorking() {
+        guard !turnDismissed else { return }
+        guard Self.reopenInterruptedTurn(messages: &chatMessages) else { return }
+        if turnStartedAt == nil {
+            turnStartedAt = chatMessages.last(where: { $0.turnStartedAt != nil })?.turnStartedAt
+        }
+        if !isAgentBusy { isAgentBusy = true }
+    }
+
+    private func noteWorkspaceStillWorking(_ snap: inout ConversationWorkspace, conversationID: UUID) {
+        guard !snap.turnDismissed else { return }
+        guard Self.reopenInterruptedTurn(messages: &snap.chatMessages) else { return }
+        if snap.turnStartedAt == nil {
+            snap.turnStartedAt = snap.chatMessages.last(where: { $0.turnStartedAt != nil })?.turnStartedAt
+        }
+        if !snap.isAgentBusy {
+            snap.isAgentBusy = true
+            setBusy(true, conversationID: conversationID)
+        }
+    }
+
+    /// 最近一轮被提前写上了结束时刻，而后面没有新的用户消息。清掉结束时刻。
+    /// 没有可恢复的回合时返回 true，调用方仍应把对话标成忙（停止按钮依赖它）。
+    private static func reopenInterruptedTurn(messages: inout [ChatMessage]) -> Bool {
+        guard let index = messages.lastIndex(where: { $0.turnStartedAt != nil }) else { return true }
+        if messages[index...].dropFirst().contains(where: { $0.role == .user }) { return false }
+        guard messages[index].turnFinishedAt != nil else { return true }
+        for i in index..<messages.count where messages[i].turnStartedAt != nil {
+            messages[i].turnFinishedAt = nil
+        }
+        return true
+    }
+
     private func applyEventToWorkspace(_ event: RemoteAgentEvent, conversationID: UUID) {
+        if case .error(let text) = event, AgentNotice.looksLikeNotice(text) {
+            applyEventToWorkspace(.system(text), conversationID: conversationID)
+            return
+        }
         var snap = workspaces[conversationID] ?? ConversationWorkspace(hostID: UUID(), projectID: UUID())
+        switch event {
+        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent:
+            noteWorkspaceStillWorking(&snap, conversationID: conversationID)
+        default:
+            break
+        }
         switch event {
         case .entryUUID:
             // 锚点只对当前活跃对话成立（见 `handle`），后台对话的事件到这里直接丢弃。
@@ -2198,6 +2264,16 @@ final class SessionController: ObservableObject {
     }
 
     private func applyEventToLive(_ event: RemoteAgentEvent) {
+        if case .error(let text) = event, AgentNotice.looksLikeNotice(text) {
+            applyEventToLive(.system(text))
+            return
+        }
+        switch event {
+        case .assistantText, .thinking, .thinkingDelta, .textDelta, .toolStart, .toolEnd, .subagent:
+            noteAgentStillWorking()
+        default:
+            break
+        }
         switch event {
         case .entryUUID:
             // `handle` 已经消费掉活跃对话的锚点，走到这里说明没有需要展示的内容。
