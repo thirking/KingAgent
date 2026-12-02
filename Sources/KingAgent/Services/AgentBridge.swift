@@ -653,16 +653,16 @@ actor AgentBridge {
             // Without `--json`, exec writes only the final message to stdout and hides
             // command, patch, and MCP activity on stderr. The UI then looks like a model
             // that never calls tools.
-            if permissionMode == .fullAccess {
-                return "codex exec --json --skip-git-repo-check -c approval_policy=never" + selection + " -- " + q
-            }
-            // exec rejects interactive approvals. App-server provides the bidirectional
-            // protocol and lets us select the reviewer without overriding sandbox settings.
-            let reviewer = permissionMode == .auto ? "auto_review" : "user"
             let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
+            let policy = CodexLaunchPolicy(permissionMode)
+            if permissionMode == .fullAccess {
+                // exec 不接受交互审批。完全访问必须显式放开沙箱，否则会落到远端 config 的紧默认值。
+                return "codex exec --json --skip-git-repo-check" + policy.execFlags() + selection + " -- " + q
+            }
+            // 监督和自动接受编辑走 app-server，才能在应用里审批。
+            // 沙箱写在启动参数和 turn/start 上：只写启动参数时，turn 策略会把网络重置成关闭。
             let effortFlag = effort.map { " -c " + quote("model_reasoning_effort=\"\($0.rawValue)\"") } ?? ""
-            return "codex app-server --listen stdio:// -c approval_policy=on-request -c approvals_reviewer=\(reviewer)"
-                + effortFlag
+            return "codex app-server --listen stdio://" + policy.appServerFlags(quote: quote) + effortFlag
         }
     }
 
@@ -670,13 +670,70 @@ actor AgentBridge {
         switch mode {
         case .supervised: " --permission-mode default"
         case .autoAcceptEdits: " --permission-mode acceptEdits"
-        case .auto: " --permission-mode auto"
         case .fullAccess: " --dangerously-skip-permissions"
         }
     }
 
     private func grokPermissionFlag(_ mode: AgentPermissionMode) -> String {
         mode == .fullAccess ? "" : claudePermissionFlags(mode)
+    }
+
+    /// Codex 三档权限对应的审批和沙箱。完全访问走 `codex exec`；另外两档走 app-server。
+    /// 自动接受编辑的 workspace-write 必须带网络，否则写文件可以、访问网络不行。
+    private struct CodexLaunchPolicy: Sendable {
+        var approvalPolicy: String
+        var sandboxMode: String
+        var networkAccess: Bool
+        var reviewer: String
+
+        init(_ mode: AgentPermissionMode) {
+            reviewer = "user"
+            switch mode {
+            case .supervised:
+                approvalPolicy = "untrusted"
+                sandboxMode = "read-only"
+                networkAccess = false
+            case .autoAcceptEdits:
+                approvalPolicy = "on-request"
+                sandboxMode = "workspace-write"
+                networkAccess = true
+            case .fullAccess:
+                approvalPolicy = "never"
+                sandboxMode = "danger-full-access"
+                networkAccess = true
+            }
+        }
+
+        func execFlags() -> String {
+            " --sandbox \(sandboxMode) -c approval_policy=\(approvalPolicy)"
+        }
+
+        func appServerFlags(quote: (String) -> String) -> String {
+            var flags = " -c approval_policy=\(approvalPolicy) -c "
+                + quote("sandbox_mode=\"\(sandboxMode)\"")
+            if sandboxMode == "workspace-write" {
+                flags += " -c " + quote("sandbox_workspace_write.network_access=\(networkAccess ? "true" : "false")")
+            }
+            flags += " -c approvals_reviewer=\(reviewer)"
+            return flags
+        }
+
+        var turnSandboxPolicy: [String: Any] {
+            switch sandboxMode {
+            case "read-only":
+                return ["type": "readOnly", "networkAccess": networkAccess]
+            case "workspace-write":
+                return [
+                    "type": "workspaceWrite",
+                    "writableRoots": [String](),
+                    "networkAccess": networkAccess,
+                    "excludeTmpdirEnvVar": false,
+                    "excludeSlashTmp": false,
+                ]
+            default:
+                return ["type": "dangerFullAccess"]
+            }
+        }
     }
 
     private func launchOptions(
@@ -1010,7 +1067,7 @@ actor AgentBridge {
             "mcpServers": [] as [Any],
             "_meta": [
                 "yoloMode": launchedPermissionMode == .fullAccess,
-                "autoMode": launchedPermissionMode == .auto,
+                "autoMode": false,
             ],
         ]
         if let forkSourceSessionID, !forkSourceSessionID.isEmpty {
@@ -1402,6 +1459,7 @@ actor AgentBridge {
     // MARK: - Codex App Server
 
     private func startCodexTurn(prompt: String, modelID: String?, generation: UUID) async throws {
+        let policy = CodexLaunchPolicy(launchedPermissionMode)
         nextRPCID = 1
         _ = try await requestRPC("initialize", params: [
             "clientInfo": ["name": "KingAgent", "version": "1.0.0"],
@@ -1409,7 +1467,11 @@ actor AgentBridge {
         ], timeout: .seconds(30))
         try checkRun(generation)
         try writeJSONRPC(["jsonrpc": "2.0", "method": "initialized"])
-        var params: [String: Any] = [:]
+        var params: [String: Any] = [
+            "approvalPolicy": policy.approvalPolicy,
+            "sandbox": policy.sandboxMode,
+            "approvalsReviewer": policy.reviewer,
+        ]
         if let modelID { params["model"] = modelID }
         let result = try await requestRPC("thread/start", params: params, timeout: .seconds(45))
         try checkRun(generation)
@@ -1419,6 +1481,9 @@ actor AgentBridge {
         _ = try await requestRPC("turn/start", params: [
             "threadId": thread,
             "input": [["type": "text", "text": prompt]],
+            "approvalPolicy": policy.approvalPolicy,
+            "approvalsReviewer": policy.reviewer,
+            "sandboxPolicy": policy.turnSandboxPolicy,
         ], timeout: .seconds(30))
     }
 

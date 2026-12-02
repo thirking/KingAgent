@@ -133,14 +133,30 @@ struct MigrationHarness {
 
         for kind in AgentKind.allCases {
             var conversation = store.createConversation(hostID: hostID, projectID: projectID, agentKind: kind)
+            precondition(conversation.permissionMode == nil)
             precondition(conversation.effectivePermissionMode == .fullAccess)
             conversation.permissionMode = .autoAcceptEdits
             store.updateConversation(conversation)
             store.flushPendingSave()
             let persisted = HostStore(directory: root).conversation(id: conversation.id)
             precondition(persisted?.permissionMode == .autoAcceptEdits)
+            precondition(persisted?.effectivePermissionMode == .autoAcceptEdits)
         }
-        print("PASS: 旧对话和新对话默认完全访问，所选权限可重新读回")
+        let legacyAuto = """
+        {"id":"66666666-6666-4666-8666-666666666666","hostID":"11111111-1111-4111-8111-111111111111","projectID":"22222222-2222-4222-8222-222222222222","title":"旧自动","agentKind":"codex","createdAt":0,"updatedAt":0,"permissionMode":"auto","messages":[]}
+        """
+        let migrated = try JSONDecoder().decode(ConversationItem.self, from: Data(legacyAuto.utf8))
+        precondition(migrated.permissionMode == .autoAcceptEdits)
+        precondition(migrated.effectivePermissionMode == .autoAcceptEdits)
+        let rewritten = String(decoding: try JSONEncoder().encode(migrated), as: UTF8.self)
+        precondition(rewritten.contains("\"permissionMode\":\"auto-accept-edits\""))
+        precondition(!rewritten.contains("\"permissionMode\":\"auto\""))
+        let missing = """
+        {"id":"77777777-7777-4777-8777-777777777777","hostID":"11111111-1111-4111-8111-111111111111","projectID":"22222222-2222-4222-8222-222222222222","title":"缺字段","agentKind":"claude","createdAt":0,"updatedAt":0,"messages":[]}
+        """
+        let omitted = try JSONDecoder().decode(ConversationItem.self, from: Data(missing.utf8))
+        precondition(omitted.permissionMode == nil && omitted.effectivePermissionMode == .fullAccess)
+        print("PASS: 旧对话和新对话默认完全访问，所选权限可重新读回，旧「自动」迁到自动接受编辑")
 
         let transcriptsPath = root.appendingPathComponent("transcripts", isDirectory: true).path
         defer {
