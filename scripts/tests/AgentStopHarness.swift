@@ -517,7 +517,7 @@ struct AgentStopHarness {
             precondition(args.contains("--json") && args.contains("--skip-git-repo-check"))
             precondition(containsSequence(args, expected), "\(label) 参数不完整: \(args)")
             precondition(args.contains(#"model_reasoning_effort="high""#), "思考强度应和沙箱一起保留")
-            precondition(args.contains(#"model_provider="magpie""#"))
+            precondition(args.contains(#"model_provider="magpie""#))
             precondition(args.contains("--model") && args.contains("test/codex"))
             precondition(args.contains { $0.contains("model_providers.magpie=") && $0.contains("http://127.0.0.1:47321/v1") })
             let sandboxAt = args.firstIndex(of: "--sandbox")
