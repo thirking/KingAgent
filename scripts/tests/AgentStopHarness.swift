@@ -277,7 +277,7 @@ struct AgentStopHarness {
         try await verifyClaudeHookWarning(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyClaudeUnrecognizedModel(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyPrematureDoneReopens(ssh: ssh, profile: profile, fixture: fixture)
-        await verifyClaudeNoticeParsing()
+        verifyClaudeNoticeParsing()
         try await verifySwitchWhileStarting(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)

@@ -6,10 +6,14 @@ enum AgentNotice {
     static func looksLikeNotice(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("[claude-code:") { return true }
-        // 日志前缀很短（例如 `Error: `）。正文里引用这行诊断不算。
-        if let marker = trimmed.range(of: "[claude-code:"),
-           trimmed.distance(from: trimmed.startIndex, to: marker.lowerBound) <= 40 {
-            return true
+        // A short ASCII log tag such as "Error: ", not a sentence that quotes the diagnostic.
+        if let marker = trimmed.range(of: "[claude-code:") {
+            let prefix = trimmed[..<marker.lowerBound]
+            if !prefix.isEmpty,
+               prefix.count <= 16,
+               prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == ":" || $0 == " " || $0 == "\t") }) {
+                return true
+            }
         }
         return trimmed.range(of: #"^[A-Z][A-Za-z]+ hook \[.+\] failed:"#, options: .regularExpression) != nil
     }
