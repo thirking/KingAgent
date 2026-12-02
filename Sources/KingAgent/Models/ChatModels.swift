@@ -1,10 +1,21 @@
 import Foundation
 
 /// Claude Code 的模型和 hook 诊断，可能在回合仍运行时出现。
+/// 自定义网关模型会打出 `[claude-code:unrecognized_model]`，CLI 不会因此退出。
 enum AgentNotice {
     static func looksLikeNotice(_ text: String) -> Bool {
-        text.hasPrefix("[claude-code:")
-            || text.range(of: #"^[A-Z][A-Za-z]+ hook \[.+\] failed:"#, options: .regularExpression) != nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[claude-code:") { return true }
+        // A short ASCII log tag such as "Error: ", not a sentence that quotes the diagnostic.
+        if let marker = trimmed.range(of: "[claude-code:") {
+            let prefix = trimmed[..<marker.lowerBound]
+            if !prefix.isEmpty,
+               prefix.count <= 16,
+               prefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == ":" || $0 == " " || $0 == "\t") }) {
+                return true
+            }
+        }
+        return trimmed.range(of: #"^[A-Z][A-Za-z]+ hook \[.+\] failed:"#, options: .regularExpression) != nil
     }
 }
 
