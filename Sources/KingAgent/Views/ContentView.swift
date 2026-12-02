@@ -201,6 +201,23 @@ struct ContentView: View {
                     showTerminal: $showTerminal
                 )
 
+                if let saveError = store.saveError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("未能保存：\(saveError)")
+                            .font(.callout)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("重试") { store.flushPendingSave() }
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12))
+                    .accessibilityElement(children: .combine)
+                }
+
                 ChatView(
                     session: session,
                     projectName: store.project(id: conv.projectID)?.name ?? "",

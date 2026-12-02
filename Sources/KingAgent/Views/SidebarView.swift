@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Sidebar: Host → Project → Conversation
@@ -158,6 +159,21 @@ struct SidebarView: View {
         }
     }
 
+    private func exportConversation(_ conversation: ConversationItem, format: ConversationExport.Format) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [format.contentType]
+        panel.nameFieldStringValue = ConversationExport.suggestedFilename(for: conversation, format: format)
+        panel.title = format == .markdown ? "导出 Markdown" : "导出 JSON"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ConversationExport.write(conversation, format: format, to: url)
+        } catch {
+            store.saveError = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
     private func newConversationButton(leading: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text("新建对话")
@@ -189,6 +205,9 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button("导出 Markdown…") { exportConversation(conv, format: .markdown) }
+            Button("导出 JSON…") { exportConversation(conv, format: .json) }
+            Divider()
             Button("重命名") {
                 session.renamingConversationID = conv.id
                 session.renameConversationTitle = conv.title

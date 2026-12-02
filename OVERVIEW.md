@@ -227,9 +227,11 @@ selectConversation(id: A)
 | 文件 | 内容 |
 |---|---|
 | `hosts.json` | `[HostProfile]`（含 `sshConfigAlias`） |
-| `tree.json` | `{ projects: [ProjectItem], conversations: [ConversationItem] }`，聊天记录与子代理 transcript 都在对话里 |
+| `tree.json` | `{ projects, conversations }`，对话条目**不含** `messages` / `subagents` / `recap` |
+| `transcripts/<uuid>.json` | 该对话的消息、子代理、摘要 |
+| `backups/` | 元数据保留 5 份、单段正文保留 3 份；`premigration/` 是拆文件前的原件，只留一次 |
 
-`HostStore.save()` **同时写两份**，改存储结构时别只动一边。三个易咬人的点：
+`HostStore.save()` 仍会把主机和目录树一起写，但正文只写脏了的那几段，编码和落盘不在主线程。旧文件（正文还在 `tree.json` 里）启动时自动拆走，拆之前先把原文件复制到 `backups/premigration/`。写失败记在 `saveError`，界面上有一条可重试的提示。三个易咬人的点：
 
 - `ConversationItem.subagents` 是**可选的**（`[StoredSubagentRun]?`）。合成的 `init(from:)` 忽略属性默认值，非可选字段会让**所有**旧 `tree.json` 整体解码失败——加新字段请保持这个习惯。
 - `updateConversation` 只在 `messages` 或 `title` 真变了才重盖 `updatedAt`；侧边栏顺序由 `updatedAt` 驱动，所以「切走时落盘」「同步 claudeSessionID」这类非内容更新不该重排列表。图片字节**不写进 JSON**，只存 `imageCount`，恢复后显示「N 张图片（未随会话持久化）」。
@@ -283,7 +285,7 @@ Sources/KingAgent/
                               + LineSplitter
   Services/RemoteFS.swift     struct；目录列表 / 读写文件（两个 shell 分支各一套脚本）
   Services/Magpie.swift       读取远端 Magpie 的模型目录、Agent 默认项和网关地址
-  Services/HostStore.swift    @MainActor；三级模型 + hosts.json / tree.json
+  Services/HostStore.swift    @MainActor；三级模型。元数据在 hosts.json / tree.json，正文在 transcripts/
   Services/SSHConfigReader.swift  按 ssh 语义解析 ~/.ssh/config（Include/Match/通配/排除）
   Services/TerminalSession.swift  @MainActor；openpty + posix_spawn ssh -tt，原始字节 + 512KB backlog
   Support/ShellQuoting.swift      引号、登录 shell 包装、cd、PATH 前缀 + ANSI.strip

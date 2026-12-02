@@ -22,6 +22,15 @@ struct KingAgentApp: App {
            let icon = NSImage(contentsOf: iconURL) {
             NSApplication.shared.applicationIconImage = icon
         }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                AppRoot.shared.store.flushPendingSave()
+            }
+        }
     }
 
     var body: some Scene {

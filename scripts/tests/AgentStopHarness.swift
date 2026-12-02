@@ -588,10 +588,16 @@ struct AgentStopHarness {
         let incoming = ChatMessage(role: .assistant, text: "B 的消息")
         controller.chatMessages = [incoming]
         await send.value
-        let prompts = (try? String(contentsOf: promptsURL, encoding: .utf8)) ?? ""
+        // 写入进了管道之后，夹具进程才把这一行记到文件里。send 返回只说明字节进了管道。
+        var prompts = (try? String(contentsOf: promptsURL, encoding: .utf8)) ?? ""
+        for _ in 0..<50 where prompts.count <= previous.count {
+            try await Task.sleep(for: .milliseconds(20))
+            prompts = (try? String(contentsOf: promptsURL, encoding: .utf8)) ?? ""
+        }
         let stopped = await bridge.stop()
         precondition(stopped)
-        precondition(prompts.count > previous.count, "切换对话不能丢掉已经提交的消息")
+        precondition(prompts.count > previous.count,
+                     "切换对话不能丢掉已经提交的消息 prev=\(previous.count) now=\(prompts.count)")
         precondition(controller.chatMessages == [incoming], "启动结果不能写进新对话")
         print("PASS: 启动期间切换对话，原消息仍发送且新对话不受影响")
     }

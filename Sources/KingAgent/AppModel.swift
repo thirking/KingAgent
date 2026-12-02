@@ -540,9 +540,10 @@ final class SessionController: ObservableObject {
         // 挑中一段新对话时由 beginPreparing() 重新点亮；选到无处可去（对话被删）时保持熄灭。
         finishPreparing(token: prepareToken)
         if let oldID = activeConversationID {
-            persistChatIfNeeded(conversationID: oldID, store: store)
+            // 内存里先换上离开前的记录，磁盘写入交给 HostStore 的队列，不挡住切对话。
+            persistChatIfNeeded(conversationID: oldID, store: store, immediate: true)
             workspaces[oldID] = captureWorkspace()
-            // Just written synchronously — drop any pending flush so it can't re-write it.
+            // 这次已经入队，丢掉还在等的流式刷盘，避免用更旧的快照再写一遍。
             cancelPendingPersist()
         }
         activeConversationID = id
@@ -866,7 +867,7 @@ final class SessionController: ObservableObject {
         workspaces[id] = captureWorkspace()
     }
 
-    private func persistChatIfNeeded(conversationID: UUID, store: HostStore) {
+    private func persistChatIfNeeded(conversationID: UUID, store: HostStore, immediate: Bool = false) {
         let messages: [ChatMessage]
         if conversationID == activeConversationID {
             messages = chatMessages
@@ -902,7 +903,7 @@ final class SessionController: ObservableObject {
                 conv.title = title
             }
         }
-        store.updateConversation(conv)
+        store.updateConversation(conv, immediate: immediate)
     }
 
     // MARK: - Connect (shared SSH per host)
@@ -1286,7 +1287,8 @@ final class SessionController: ObservableObject {
         lastClaudeEntryUUID = anchor
         saveWorkspaceIfNeeded()
         if let store {
-            persistChatIfNeeded(conversationID: convID, store: store)
+            // 截断必须马上入队，否则进程在防抖窗口里退出会把删掉的几轮又读回来。
+            persistChatIfNeeded(conversationID: convID, store: store, immediate: true)
         }
 
         await bridge.stop()
@@ -2858,7 +2860,8 @@ final class SessionController: ObservableObject {
             }
         }
         flushPersistChat()
-        store?.save()
+        // save() 只是防抖排队。退出进程马上结束，必须把脏正文同步写完。
+        store?.flushPendingSave()
     }
 
     private func closeControlMasters() async {

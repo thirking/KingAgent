@@ -32,7 +32,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **`SSHClient` 按主机共享，不属于对话工作区。** 一个主机一个连接，存在 `hostSSH: [UUID: SSHClient]`；`bridge` / `remoteFS` / `terminal` 才是每对话一份。往工作区里加连接类字段前先确认它该不该按主机共享——放错层级会让同主机的多个对话互相拆掉连接。
 
-**持久化分两个文件**（`~/Library/Application Support/KingAgent/`）：`hosts.json` 存主机，`tree.json` 存项目与对话（含聊天记录）。两者独立读写，`save()` 同时写两份；改存储结构时注意别只动一边。
+**持久化**在 `~/Library/Application Support/KingAgent/`。`hosts.json` 只存主机。`tree.json` 只存项目和对话元数据（标题、模型、session id），**不含消息正文**。每段对话的消息、子代理和摘要在 `transcripts/<uuid>.json`。`HostStore.save()` 把脏对话和两份元数据一起排进串行队列，主线程只做快照；写入是临时文件加原子替换，并在 `backups/` 里轮转。旧的「正文嵌在 tree.json」会在启动时拆出去，原文留在 `backups/premigration/`。失败时 `saveError` 给界面，不要再用 `try?` 把错误吃掉。
 
 ## 硬性约束
 

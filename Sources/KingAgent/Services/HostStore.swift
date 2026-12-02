@@ -3,25 +3,45 @@ import Combine
 
 @MainActor
 final class HostStore: ObservableObject {
-    private let hostsURL: URL
-    private let treeURL: URL
+    private let directory: URL
 
     @Published var hosts: [HostProfile] = []
     @Published var projects: [ProjectItem] = []
     @Published var conversations: [ConversationItem] = []
+    /// 最近一次把数据写到磁盘失败时的说明。成功写入后清空。
+    @Published var saveError: String?
 
     /// Sidebar expansion state
     @Published var expandedHostIDs: Set<UUID> = []
     @Published var expandedProjectIDs: Set<UUID> = []
 
-    init() {
+    private var dirtyTranscriptIDs: Set<UUID> = []
+    private var removedTranscriptIDs: Set<UUID> = []
+    private var needsWrite = false
+    private var forcedSnapshot: TranscriptArchive.Snapshot?
+    private var debounceTask: Task<Void, Never>?
+    private var drainTask: Task<Void, Never>?
+    private var generation = 0
+    private static let saveDebounce: Duration = .milliseconds(300)
+
+    convenience init() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("KingAgent", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        hostsURL = dir.appendingPathComponent("hosts.json")
-        treeURL = dir.appendingPathComponent("tree.json")
+        self.init(directory: dir)
+    }
+
+    init(directory: URL) {
+        self.directory = directory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            saveError = "无法创建数据目录：\(error.localizedDescription)"
+        }
         load()
-        if hosts.isEmpty {
+        let hostsExist = FileManager.default.fileExists(atPath: TranscriptArchive.hostsURL(directory).path)
+        let treeExists = FileManager.default.fileExists(atPath: TranscriptArchive.treeURL(directory).path)
+        // 读失败时不要用空列表盖掉原来的文件。
+        if hosts.isEmpty, projects.isEmpty, conversations.isEmpty, !hostsExist, !treeExists, saveError == nil {
             let local = HostProfile(
                 name: "本机自连",
                 host: "127.0.0.1",
@@ -43,38 +63,172 @@ final class HostStore: ObservableObject {
             ]
             expandedHostIDs = [local.id]
             expandedProjectIDs = [project.id]
-            save()
+            flushPendingSave()
         }
     }
 
     // MARK: - Load / Save
 
-    func load() {
-        if let data = try? Data(contentsOf: hostsURL),
-           let list = try? JSONDecoder().decode([HostProfile].self, from: data) {
-            hosts = list
-        }
-        struct Tree: Codable {
-            var projects: [ProjectItem]
-            var conversations: [ConversationItem]
-        }
-        if let data = try? Data(contentsOf: treeURL),
-           let tree = try? JSONDecoder().decode(Tree.self, from: data) {
-            projects = tree.projects
-            conversations = tree.conversations
+    private func load() {
+        do {
+            let loaded = try TranscriptArchive.load(root: directory)
+            hosts = loaded.hosts
+            projects = loaded.projects
+            conversations = loaded.conversations
+        } catch {
+            saveError = error.localizedDescription
         }
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(hosts) {
-            try? data.write(to: hostsURL, options: .atomic)
+        scheduleSave(immediate: false)
+    }
+
+    /// 把当前内存里的主机、目录和脏对话写完再返回。退出和测试用它，避免防抖窗口里丢数据。
+    func flushPendingSave() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        needsWrite = false
+        let snapshot = mergeSnapshot(forcedSnapshot, takeSnapshot())
+        forcedSnapshot = nil
+        do {
+            let result = try TranscriptArchive.commit(snapshot)
+            if result == .applied {
+                saveError = nil
+            }
+        } catch {
+            saveError = error.localizedDescription
+            restore(snapshot)
         }
-        struct Tree: Codable {
-            var projects: [ProjectItem]
-            var conversations: [ConversationItem]
+    }
+
+    private func scheduleSave(immediate: Bool) {
+        if immediate {
+            debounceTask?.cancel()
+            debounceTask = nil
+            forcedSnapshot = mergeSnapshot(forcedSnapshot, takeSnapshot())
+            needsWrite = false
+            startDrain()
+            return
         }
-        if let data = try? JSONEncoder().encode(Tree(projects: projects, conversations: conversations)) {
-            try? data.write(to: treeURL, options: .atomic)
+        needsWrite = true
+        guard debounceTask == nil else { return }
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.saveDebounce)
+            guard let self, !Task.isCancelled else { return }
+            self.debounceTask = nil
+            self.startDrain()
+        }
+    }
+
+    private func startDrain() {
+        guard drainTask == nil else { return }
+        drainTask = Task { @MainActor [weak self] in
+            await self?.drain()
+        }
+    }
+
+    private func drain() async {
+        while !Task.isCancelled {
+            let snapshot: TranscriptArchive.Snapshot
+            if let forced = forcedSnapshot {
+                forcedSnapshot = nil
+                snapshot = forced
+            } else if needsWrite {
+                needsWrite = false
+                snapshot = takeSnapshot()
+            } else {
+                break
+            }
+            do {
+                let result = try await Task.detached(priority: .utility) {
+                    try TranscriptArchive.commit(snapshot)
+                }.value
+                if result == .applied, !needsWrite, forcedSnapshot == nil {
+                    saveError = nil
+                }
+            } catch {
+                saveError = error.localizedDescription
+                restore(snapshot)
+                break
+            }
+        }
+        drainTask = nil
+        if needsWrite || forcedSnapshot != nil {
+            startDrain()
+        }
+    }
+
+    private func takeSnapshot() -> TranscriptArchive.Snapshot {
+        generation += 1
+        let dirty = dirtyTranscriptIDs
+        let removed = removedTranscriptIDs
+        dirtyTranscriptIDs = []
+        removedTranscriptIDs = []
+        var transcripts: [UUID: ConversationTranscript] = [:]
+        transcripts.reserveCapacity(dirty.count)
+        for id in dirty {
+            guard let conversation = conversations.first(where: { $0.id == id }) else { continue }
+            transcripts[id] = ConversationTranscript(
+                messages: conversation.messages,
+                subagents: conversation.subagents,
+                recap: conversation.recap,
+                recapUpdatedAt: conversation.recapUpdatedAt
+            )
+        }
+        return TranscriptArchive.Snapshot(
+            generation: generation,
+            root: directory,
+            hosts: hosts,
+            projects: projects,
+            conversations: conversations.map(TranscriptArchive.strip),
+            transcripts: transcripts,
+            removedTranscriptIDs: Array(removed),
+            dirtyTranscriptIDs: dirty
+        )
+    }
+
+    private func restore(_ snapshot: TranscriptArchive.Snapshot) {
+        dirtyTranscriptIDs.formUnion(snapshot.dirtyTranscriptIDs)
+        removedTranscriptIDs.formUnion(snapshot.removedTranscriptIDs)
+        for id in snapshot.transcripts.keys {
+            dirtyTranscriptIDs.insert(id)
+        }
+    }
+
+    private func mergeSnapshot(
+        _ older: TranscriptArchive.Snapshot?,
+        _ newer: TranscriptArchive.Snapshot
+    ) -> TranscriptArchive.Snapshot {
+        guard var base = older else { return newer }
+        base.generation = newer.generation
+        base.root = newer.root
+        base.hosts = newer.hosts
+        base.projects = newer.projects
+        base.conversations = newer.conversations
+        var removed = Set(base.removedTranscriptIDs)
+        removed.formUnion(newer.removedTranscriptIDs)
+        for (id, transcript) in newer.transcripts where !removed.contains(id) {
+            base.transcripts[id] = transcript
+        }
+        for id in removed {
+            base.transcripts.removeValue(forKey: id)
+        }
+        base.removedTranscriptIDs = Array(removed)
+        base.dirtyTranscriptIDs.formUnion(newer.dirtyTranscriptIDs)
+        base.dirtyTranscriptIDs.subtract(removed)
+        return base
+    }
+
+    private func noteTranscriptChange(_ id: UUID) {
+        dirtyTranscriptIDs.insert(id)
+        removedTranscriptIDs.remove(id)
+    }
+
+    private func noteTranscriptRemoval<S: Sequence>(_ ids: S) where S.Element == UUID {
+        for id in ids {
+            removedTranscriptIDs.insert(id)
+            dirtyTranscriptIDs.remove(id)
         }
     }
 
@@ -92,11 +246,13 @@ final class HostStore: ObservableObject {
     func removeHost(id: UUID) {
         hosts.removeAll { $0.id == id }
         let projectIDs = Set(projects.filter { $0.hostID == id }.map(\.id))
+        let conversationIDs = conversations.filter { $0.hostID == id || projectIDs.contains($0.projectID) }.map(\.id)
         projects.removeAll { $0.hostID == id }
         conversations.removeAll { $0.hostID == id || projectIDs.contains($0.projectID) }
         expandedHostIDs.remove(id)
         expandedProjectIDs.subtract(projectIDs)
-        save()
+        noteTranscriptRemoval(conversationIDs)
+        scheduleSave(immediate: true)
     }
 
     // MARK: - Projects
@@ -125,12 +281,13 @@ final class HostStore: ObservableObject {
     }
 
     func removeProject(id: UUID) {
-        guard let project = projects.first(where: { $0.id == id }) else { return }
+        guard projects.contains(where: { $0.id == id }) else { return }
+        let conversationIDs = conversations.filter { $0.projectID == id }.map(\.id)
         projects.removeAll { $0.id == id }
         conversations.removeAll { $0.projectID == id }
         expandedProjectIDs.remove(id)
-        _ = project
-        save()
+        noteTranscriptRemoval(conversationIDs)
+        scheduleSave(immediate: true)
     }
 
     // MARK: - Conversations
@@ -160,7 +317,7 @@ final class HostStore: ObservableObject {
         return item
     }
 
-    func updateConversation(_ item: ConversationItem) {
+    func updateConversation(_ item: ConversationItem, immediate: Bool = false) {
         guard let idx = conversations.firstIndex(where: { $0.id == item.id }) else { return }
         var next = item
         let old = conversations[idx]
@@ -171,13 +328,20 @@ final class HostStore: ObservableObject {
         } else {
             next.updatedAt = Date()
         }
+        if next.messages != old.messages
+            || next.subagents != old.subagents
+            || next.recap != old.recap
+            || next.recapUpdatedAt != old.recapUpdatedAt {
+            noteTranscriptChange(next.id)
+        }
         conversations[idx] = next
-        save()
+        scheduleSave(immediate: immediate)
     }
 
     func removeConversation(id: UUID) {
         conversations.removeAll { $0.id == id }
-        save()
+        noteTranscriptRemoval([id])
+        scheduleSave(immediate: true)
     }
 
     func renameConversation(id: UUID, title: String) {

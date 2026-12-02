@@ -213,6 +213,58 @@ private final class ChatScrollFollow {
     var lastOffset: CGFloat = 0
 }
 
+/// 滚动位置只按大约一屏一档发布，长对话据此决定哪些行要真正建出来。
+/// 行高记在字典里、不触发刷新：占位高度在下一次滚动分档时才用上。
+@MainActor
+final class TranscriptViewport: ObservableObject {
+    @Published private(set) var revision = 0
+    private(set) var offset: CGFloat = 0
+    private(set) var viewportHeight: CGFloat = 800
+    private(set) var pinToBottom = true
+    var heights: [UUID: CGFloat] = [:]
+    private var bucket = Int.min
+    private var publishQueued = false
+
+    func noteScroll(offset: CGFloat, viewportHeight: CGFloat, pinToBottom: Bool) {
+        self.offset = offset
+        if viewportHeight > 1 {
+            self.viewportHeight = viewportHeight
+        }
+        let nextBucket = Int((offset / 180).rounded(.down))
+        let heightBucket = Int((self.viewportHeight / 40).rounded(.down))
+        let pinChanged = self.pinToBottom != pinToBottom
+        self.pinToBottom = pinToBottom
+        let combined = nextBucket &* 4096 &+ heightBucket
+        guard pinChanged || combined != bucket else { return }
+        bucket = combined
+        schedulePublish()
+    }
+
+    func reset() {
+        offset = 0
+        pinToBottom = true
+        bucket = Int.min
+        heights.removeAll()
+        revision += 1
+    }
+
+    func remember(_ height: CGFloat, for id: UUID) {
+        guard height.isFinite, height > 1 else { return }
+        if let existing = heights[id], abs(existing - height) < 1 { return }
+        heights[id] = height
+    }
+
+    private func schedulePublish() {
+        guard !publishQueued else { return }
+        publishQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.publishQueued = false
+            self.revision += 1
+        }
+    }
+}
+
 private extension View {
     func composerCircleHover() -> some View {
         modifier(ComposerCircleHover())
@@ -286,6 +338,7 @@ struct ChatView: View {
     /// keeping it in @State re-rendered the transcript per tick. Mutating the instance does not
     /// invalidate the view, and the onChange closures read it at call time.
     @State private var follow = ChatScrollFollow()
+    @StateObject private var transcriptViewport = TranscriptViewport()
     /// 底部浮动输入区（状态行 + 提问面板 + 输入框）的实测高度。首帧量到之前先按最小
     /// 输入框估一个，免得底部留白闪成 0、最后一条消息垫在输入框下面。
     @State private var floatingDockHeight: CGFloat = 140
@@ -421,6 +474,7 @@ struct ChatView: View {
             // Fresh transcript: the old offset is meaningless and must not disarm following.
             follow.stick = true
             follow.lastOffset = 0
+            transcriptViewport.reset()
         }
     }
 
@@ -438,15 +492,16 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                // Not LazyVStack: its estimated content size for the same rows swung between
-                // ~1x and ~5x the real height while scrolling, which resized the scrollbar
-                // knob and fed atBottom garbage. Refresh skipping is TranscriptRows' job.
+                // 不用 LazyVStack：它给同一批行估出来的内容高度会在 1 倍和 5 倍之间跳，
+                // 滚动条滑块跟着缩，贴底判断就收到一串假的 atBottom。长对话改在
+                // TranscriptRows 里按视口开窗，内容高度是占位加已量到的行高，不再靠估算。
                 VStack(spacing: 0) {
                     // 行树单独比较消息和列宽。本视图订了整个 SessionController，打字、悬停、
                     // 用量、思考流都会让 body 重跑；不相等才重绘历史行。
                     TranscriptRows(
                         messages: session.chatMessages,
                         columnMaxWidth: columnMaxWidth,
+                        viewport: transcriptViewport,
                         onPreviewImage: { previewImage = $0 },
                         onOpenSubagent: { session.openSubagent(id: $0) },
                         onRewindFiles: { rewindFilesTarget = $0 },
@@ -482,6 +537,11 @@ struct ChatView: View {
                     follow.stick = true
                 }
                 follow.lastOffset = metrics.offset
+                transcriptViewport.noteScroll(
+                    offset: metrics.offset,
+                    viewportHeight: metrics.containerHeight,
+                    pinToBottom: follow.stick
+                )
             }
             .onChange(of: session.chatMessages.last?.id) { _, _ in
                 // Sending a message always jumps to it, even from mid-history.
@@ -1038,6 +1098,8 @@ private struct ChatEffortPicker: View {
 private struct TranscriptRows: View, Equatable {
     let messages: [ChatMessage]
     let columnMaxWidth: CGFloat
+    /// 不参与相等判断。滚动只推动这个对象，历史行不会因为滚轮重绘。
+    var viewport: TranscriptViewport
     let onPreviewImage: (AttachedImage) -> Void
     let onOpenSubagent: (UUID) -> Void
     let onRewindFiles: (UUID) -> Void
@@ -1055,14 +1117,17 @@ private struct TranscriptRows: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            ForEach(chatRows) { row in
-                rowView(row)
-                    .id(row.id)
-            }
-        }
-        .frame(maxWidth: columnMaxWidth, alignment: .leading)
-        .padding(16)
+        WindowedRows(
+            rows: chatRows,
+            columnMaxWidth: columnMaxWidth,
+            latestRecapID: latestRecapID,
+            viewport: viewport,
+            onPreviewImage: onPreviewImage,
+            onOpenSubagent: onOpenSubagent,
+            onRewindFiles: onRewindFiles,
+            onRewindConversation: onRewindConversation,
+            onRefreshRecap: onRefreshRecap
+        )
     }
 
     private var visibleMessages: [ChatMessage] {
@@ -1160,39 +1225,168 @@ private struct TranscriptRows: View, Equatable {
         messages.last(where: { $0.isRecap == true })?.id
     }
 
-    @ViewBuilder
-    private func rowView(_ row: ChatRow) -> some View {
-        switch row {
-        case .message(let message):
-            MessageBubble(
-                message: message,
-                onPreviewImage: onPreviewImage,
-                // uuid 本身就只在本应用对 claude 发出的用户消息上才有，所以它是唯一的判据。
-                onRewindFiles: message.claudeUserMessageID != nil
-                    ? { onRewindFiles(message.id) }
-                    : nil,
-                // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
-                onRewindConversation: message.claudeRewindAnchor != nil
-                    ? { onRewindConversation(message.id) }
-                    : nil
-            )
-            .equatable()
-        case .agentTurn(_, let messages):
-            AgentTurnBubble(
-                messages: messages,
-                onPreviewImage: onPreviewImage,
-                onOpenSubagent: onOpenSubagent
-            )
-            .equatable()
-        case .recap(let message):
-            RecapPanel(
-                recap: message.text,
-                updatedAt: message.recapUpdatedAt,
-                // 最新那一份展开，被它顶下来的默认收缩。右侧刷新按钮只属于最新的一份。
-                isLatest: message.id == latestRecapID,
-                onRefresh: onRefreshRecap
-            )
-            .equatable()
+    /// 短对话整页都建出来。超过这个行数就只建视口上下各一屏，其余用已经量到（或估出来）的高度占位。
+    private static let fullRenderRowLimit = 18
+
+    /// 视口上下多留出的行。这些行已经在树上，但代码块要等真正进入视口才做高亮。
+    private struct WindowedRows: View {
+        let rows: [ChatRow]
+        let columnMaxWidth: CGFloat
+        let latestRecapID: UUID?
+        @ObservedObject var viewport: TranscriptViewport
+        let onPreviewImage: (AttachedImage) -> Void
+        let onOpenSubagent: (UUID) -> Void
+        let onRewindFiles: (UUID) -> Void
+        let onRewindConversation: (UUID) -> Void
+        let onRefreshRecap: () -> Void
+
+        private static let rowSpacing: CGFloat = 24
+
+        var body: some View {
+            let slice = makeSlice()
+            VStack(alignment: .leading, spacing: 0) {
+                Color.clear
+                    .frame(height: slice.prefix)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    ForEach(slice.visible) { row in
+                        rowView(row)
+                            .id(row.id)
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { height in
+                                viewport.remember(height, for: row.id)
+                            }
+                    }
+                }
+                Color.clear
+                    .frame(height: slice.suffix)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: columnMaxWidth, alignment: .leading)
+            .padding(16)
+        }
+
+        private func makeSlice() -> (prefix: CGFloat, visible: [ChatRow], suffix: CGFloat) {
+            guard !rows.isEmpty else { return (0, [], 0) }
+            var placed: [(row: ChatRow, top: CGFloat, bottom: CGFloat)] = []
+            placed.reserveCapacity(rows.count)
+            var y: CGFloat = 0
+            for (index, row) in rows.enumerated() {
+                if index > 0 { y += Self.rowSpacing }
+                let rowHeight = height(for: row)
+                placed.append((row, y, y + rowHeight))
+                y += rowHeight
+            }
+            let total = y
+            let bounds = windowBounds(total: total)
+            let visible = placed.compactMap { item -> ChatRow? in
+                item.bottom > bounds.top && item.top < bounds.bottom ? item.row : nil
+            }
+            guard let first = visible.first, let last = visible.last,
+                  let firstTop = placed.first(where: { $0.row.id == first.id })?.top,
+                  let lastBottom = placed.first(where: { $0.row.id == last.id })?.bottom
+            else {
+                return (0, rows, 0)
+            }
+            return (firstTop, visible, total - lastBottom)
+        }
+
+        private func windowBounds(total: CGFloat) -> (top: CGFloat, bottom: CGFloat) {
+            if rows.count <= TranscriptRows.fullRenderRowLimit {
+                return (-1, total + 1)
+            }
+            let viewHeight = max(viewport.viewportHeight, 640)
+            let buffer = viewHeight
+            var top = viewport.offset - buffer
+            var bottom = viewport.offset + viewHeight + buffer
+            if viewport.pinToBottom {
+                let nearBottom = viewport.offset + viewHeight >= total - 80
+                let notScrolled = viewport.offset < 2 && total > viewHeight + 80
+                if nearBottom || notScrolled {
+                    top = total - viewHeight - buffer
+                    bottom = total + 1
+                }
+            }
+            return (top, bottom)
+        }
+
+        private func height(for row: ChatRow) -> CGFloat {
+            if let measured = viewport.heights[row.id] { return measured }
+            return Self.estimate(row)
+        }
+
+        /// 略估高一点：行第一次真正排版时变矮，上面的占位收缩，阅读位置不容易被往下顶。
+        private static func estimate(_ row: ChatRow) -> CGFloat {
+            switch row {
+            case .message(let message):
+                return estimateBlock(message) + 28
+            case .agentTurn(_, let messages):
+                let running = messages.contains { $0.turnStartedAt != nil && $0.turnFinishedAt == nil }
+                let legacy = messages.allSatisfy { $0.turnStartedAt == nil }
+                if running || legacy {
+                    return messages.reduce(CGFloat(24)) { partial, message in
+                        partial + estimateBlock(message) + 12
+                    }
+                }
+                let conclusion = messages.last(where: { !$0.text.isEmpty })?.text ?? ""
+                return 40 + estimateText(conclusion)
+            case .recap(let message):
+                return min(240, 72 + estimateText(message.text) * 0.35)
+            }
+        }
+
+        private static func estimateBlock(_ message: ChatMessage) -> CGFloat {
+            var height = estimateText(message.text)
+            if !message.thinking.isEmpty { height += estimateText(message.thinking) * 0.25 }
+            if !message.toolCalls.isEmpty { height += 36 }
+            if !message.images.isEmpty || message.imagePlaceholderCount > 0 { height += 72 }
+            return max(height, 24)
+        }
+
+        private static func estimateText(_ text: String) -> CGFloat {
+            guard !text.isEmpty else { return 0 }
+            let explicitLines = text.reduce(1) { count, character in
+                count + (character == "\n" ? 1 : 0)
+            }
+            let wrappedLines = (text.count + 35) / 36
+            return CGFloat(max(explicitLines, wrappedLines)) * 26
+        }
+
+        @ViewBuilder
+        private func rowView(_ row: ChatRow) -> some View {
+            switch row {
+            case .message(let message):
+                MessageBubble(
+                    message: message,
+                    onPreviewImage: onPreviewImage,
+                    // uuid 本身就只在本应用对 claude 发出的用户消息上才有，所以它是唯一的判据。
+                    onRewindFiles: message.claudeUserMessageID != nil
+                        ? { onRewindFiles(message.id) }
+                        : nil,
+                    // 锚点缺失说明这是最早的一轮，前面没有可截断的位置。
+                    onRewindConversation: message.claudeRewindAnchor != nil
+                        ? { onRewindConversation(message.id) }
+                        : nil
+                )
+                .equatable()
+            case .agentTurn(_, let messages):
+                AgentTurnBubble(
+                    messages: messages,
+                    onPreviewImage: onPreviewImage,
+                    onOpenSubagent: onOpenSubagent
+                )
+                .equatable()
+            case .recap(let message):
+                RecapPanel(
+                    recap: message.text,
+                    updatedAt: message.recapUpdatedAt,
+                    // 最新那一份展开，被它顶下来的默认收缩。右侧刷新按钮只属于最新的一份。
+                    isLatest: message.id == latestRecapID,
+                    onRefresh: onRefreshRecap
+                )
+                .equatable()
+            }
         }
     }
 }

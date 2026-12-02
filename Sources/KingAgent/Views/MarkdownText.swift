@@ -40,7 +40,8 @@ struct MarkdownBody: View {
 
     /// 连续的非代码块合成一个正文片段，代码块各自成段。块间距一律由**前面**那块承担：
     /// 正文片段挂在末段落的段落间距上，代码块挂在自己的下边距上，每个边界只出现一次。
-    private static func segments(from blocks: [MarkdownParser.Block]) -> [Segment] {
+    /// 同文件里的渲染探针要复用这段切分，所以不是类型私有。
+    fileprivate static func segments(from blocks: [MarkdownParser.Block]) -> [Segment] {
         func gap(after index: Int) -> CGFloat {
             index + 1 < blocks.count ? MarkdownParser.topSpacing(before: blocks[index + 1]) : 0
         }
@@ -79,12 +80,14 @@ private struct MarkdownCodeBlock: View {
     let code: String
 
     @State private var copied = false
+    /// 视口外先用等宽纯文本占位。高亮要扫整段代码，滚进屏幕再做，离开后不拆掉，免得选区被清掉。
+    @State private var highlighted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(SyntaxHighlight.attributed(code, language: lang))
+                codeBody
                     .font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(.horizontal, 14)
@@ -94,6 +97,19 @@ private struct MarkdownCodeBlock: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06)))
+        // 修饰符在横向滚动外面，看的才是聊天区那条纵向滚动，而不是代码块自己的横滚。
+        .onScrollVisibilityChange(threshold: 0.01) { visible in
+            if visible { highlighted = true }
+        }
+    }
+
+    @ViewBuilder
+    private var codeBody: some View {
+        if highlighted {
+            Text(SyntaxHighlight.attributed(code, language: lang))
+        } else {
+            Text(verbatim: code)
+        }
     }
 
     private var header: some View {
@@ -899,5 +915,129 @@ private enum MarkdownParser {
             blocks.append(.paragraph(source))
         }
         return blocks
+    }
+}
+
+/// 给 `scripts/verify_transcript_bench.py` 用：同一批合成消息，分别量「全部建成文本视图」和「只建窗口内的」。
+/// 文本视图只能在主线程上创建和排版。
+@MainActor
+enum TranscriptRenderProbe {
+    struct Report: Sendable {
+        var messages: Int
+        var eagerMilliseconds: Double
+        var eagerProseViews: Int
+        var eagerCodeHighlights: Int
+        var windowedMilliseconds: Double
+        var windowedProseViews: Int
+        var windowedCodeHighlights: Int
+        var materializedMessages: Int
+        var highlightedMessages: Int
+
+        var text: String {
+            let speedup = windowedMilliseconds > 0 ? eagerMilliseconds / windowedMilliseconds : 0
+            return """
+            transcript_bench messages=\(messages)
+            eager_ms=\(String(format: "%.2f", eagerMilliseconds)) prose_views=\(eagerProseViews) code_highlights=\(eagerCodeHighlights)
+            windowed_ms=\(String(format: "%.2f", windowedMilliseconds)) prose_views=\(windowedProseViews) code_highlights=\(windowedCodeHighlights) materialized=\(materializedMessages) highlighted=\(highlightedMessages)
+            speedup=\(String(format: "%.2f", speedup))x
+            """
+        }
+    }
+
+    /// 奇数条是带围栏的助手回复，偶数条是用户短句。窗口取末尾 `materialized` 条，其中最后 `highlighted` 条才做高亮。
+    static func measure(messageCount: Int, materialized: Int, highlighted: Int) -> Report {
+        let sources = (0..<messageCount).map(sampleSource)
+        _ = layout(sources: Array(sources.prefix(2)), highlight: true)
+        let eager = timed { layout(sources: sources, highlight: true) }
+        let window = Array(sources.suffix(materialized))
+        let richCount = min(highlighted, window.count)
+        let plain = Array(window.dropLast(richCount))
+        let rich = Array(window.suffix(richCount))
+        let windowed = timed {
+            var cost = layout(sources: plain, highlight: false)
+            cost.add(layout(sources: rich, highlight: true))
+            return cost
+        }
+        return Report(
+            messages: messageCount,
+            eagerMilliseconds: eager.milliseconds,
+            eagerProseViews: eager.cost.prose,
+            eagerCodeHighlights: eager.cost.code,
+            windowedMilliseconds: windowed.milliseconds,
+            windowedProseViews: windowed.cost.prose,
+            windowedCodeHighlights: windowed.cost.code,
+            materializedMessages: materialized,
+            highlightedMessages: richCount
+        )
+    }
+
+    private struct Cost {
+        var prose = 0
+        var code = 0
+
+        mutating func add(_ other: Cost) {
+            prose += other.prose
+            code += other.code
+        }
+    }
+
+    private static func sampleSource(_ index: Int) -> String {
+        if index.isMultiple(of: 2) {
+            return "用户问题 \(index)：请看下面的实现，并说明它为什么在长对话里变慢。滚动、选择和流式输出都要保持可用。"
+        }
+        var lines = ["助手回复 \(index)。先给结论，再给一段会单独建成代码块的示例。", ""]
+        lines.append("```swift")
+        for line in 0..<24 {
+            lines.append("func step\(line)(_ value: Int) -> Int { value &+ \(line) }")
+        }
+        lines.append("```")
+        lines.append("")
+        lines.append("代码块之外还有一段说明，用来撑开正文的文本视图。")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func layout(sources: [String], highlight: Bool) -> Cost {
+        var cost = Cost()
+        var retained = 0
+        for source in sources {
+            let piece = autoreleasepool { layoutOne(source, highlight: highlight) }
+            cost.add(piece.cost)
+            retained += piece.retained
+        }
+        precondition(retained == cost.prose + cost.code)
+        return cost
+    }
+
+    private static func layoutOne(_ source: String, highlight: Bool) -> (cost: Cost, retained: Int) {
+        var cost = Cost()
+        var retained: [NSView] = []
+        let segments = MarkdownBody.segments(from: MarkdownParser.parse(source))
+        for segment in segments {
+            switch segment {
+            case .prose(let blocks, let gap):
+                let view = MarkdownNSTextView()
+                view.render(blocks: blocks, trailingGap: gap, tint: nil)
+                _ = view.height(forWidth: 720)
+                retained.append(view)
+                cost.prose += 1
+            case .code(let lang, let code, _):
+                guard highlight else { continue }
+                let highlightedText = SyntaxHighlight.attributed(code, language: lang)
+                let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 720, height: 120))
+                view.textStorage?.setAttributedString(NSAttributedString(highlightedText))
+                if let container = view.textContainer {
+                    view.layoutManager?.ensureLayout(for: container)
+                }
+                retained.append(view)
+                cost.code += 1
+            }
+        }
+        return (cost, retained.count)
+    }
+
+    private static func timed(_ body: () -> Cost) -> (milliseconds: Double, cost: Cost) {
+        let start = Date()
+        let cost = body()
+        return (Date().timeIntervalSince(start) * 1000, cost)
     }
 }
