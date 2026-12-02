@@ -43,7 +43,7 @@ KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 
 ### 终端（`TerminalView`，顶栏 `terminal` 按钮在详情区底部展开 300pt）
 
 - **真终端模拟器**（SwiftTerm），多标签：`terminals: [TerminalSession]` + `activeTerminalID`，可新建 / 关闭。
-- 每标签一个 `TerminalSession`（`openpty` + `posix_spawn` `ssh -tt`），复用 ControlMaster socket 免二次认证；启动后把项目远程目录的 `cd` / `Set-Location` **当成一行输入打进 PTY**，所以 shell 保持交互式（`ShellQuoting.cdCommand`）。
+- 每标签一个 `TerminalSession`（`openpty` + `posix_spawn` `ssh -tt`），复用 ControlMaster socket 免二次认证。项目目录用 `ShellQuoting.interactiveShellCommand` 作为 ssh 的远端命令：先 `cd` / `Set-Location`，再 `exec` 成交互登录 shell（PowerShell 用 `EnterNestedPrompt`），**不把 cd 打进 PTY**。清屏去掉 Last login，打开时第一眼就是项目目录里的提示符。
 - `TerminalEmulatorStore` 按 session UUID 缓存模拟器视图，切标签不丢屏；`TerminalSession` 留 512KB backlog 供首次显示回放。
 
 ### 子代理面板（`SubagentView.swift`，**本轮新增**）

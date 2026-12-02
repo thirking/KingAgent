@@ -8,6 +8,7 @@ struct SSHLivenessHarness {
     static func main() async {
         do {
             try testTransportClassifier()
+            try testInteractiveShellLaunch()
             try testUnselectedHostStaysFailed()
             try await testClient()
             print("PASS: ssh liveness")
@@ -31,6 +32,20 @@ struct SSHLivenessHarness {
         try expect(!SSHTransportFailure.matches(exit: 255, stderr: "remote tool exited 255"), "没有 ssh 传输特征的 255 不能当成断线")
         try expect(SSHTransportFailure.summary("") == "连接已断开", "空错误要有可读摘要")
         try expect(SSHTransportFailure.summary("Connection reset by peer\nignored") == "Connection reset by peer", "摘要取第一行")
+    }
+
+    private static func testInteractiveShellLaunch() throws {
+        let unix = ShellQuoting.interactiveShellCommand(in: "~/work/demo", kind: .unix)
+        try expect(unix?.contains("cd \"$HOME\"/'work/demo'") == true, "unix 启动命令要进入项目目录")
+        try expect(unix?.contains("exec \"${SHELL:-/bin/bash}\" -il") == true, "unix 要换成交互登录 shell，不能把 cd 回显出来")
+        try expect(unix?.contains("\\033[2J") == true, "启动前要清屏，避免留下 Last login 和家目录提示符")
+        try expect(ShellQuoting.interactiveShellCommand(in: "~", kind: .unix) == nil, "家目录不必再包一层命令")
+        try expect(ShellQuoting.interactiveShellCommand(in: "  ", kind: .unix) == nil, "空路径不必再包一层命令")
+        let ps = ShellQuoting.interactiveShellCommand(in: "~/work/demo", kind: .powershell)
+        try expect(ps?.contains("Set-Location (Join-Path $HOME 'work\\demo')") == true, "powershell 启动命令要进入项目目录")
+        try expect(ps?.contains("EnterNestedPrompt()") == true, "powershell 要留在同一个交互会话里")
+        try expect(ps?.contains("Clear-Host") == true, "powershell 也要清掉连接横幅")
+        print("PASS: 终端启动命令不把 cd 打进会话")
     }
 
     private static func testUnselectedHostStaysFailed() throws {
