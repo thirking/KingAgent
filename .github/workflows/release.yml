@@ -71,7 +71,8 @@ jobs:
           PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
         run: scripts/package_app.sh
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release installer
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -82,11 +83,10 @@ jobs:
           dmg="dist/KingAgent-${version}-macos.dmg"
           sum="${dmg}.sha256"
           notes="dist/RELEASE_NOTES.md"
-          appcast="dist/appcast.json"
           test -f "$dmg"
           test -f "$sum"
           test -f "$notes"
-          test -f "$appcast"
+          test -f dist/appcast.json
           if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "$tag" ]]; then
             echo "error: tag ${RELEASE_TAG} does not match ${tag}" >&2
             exit 1
@@ -99,24 +99,22 @@ jobs:
             fi
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$dmg" "$sum" "$appcast" --clobber
+            gh release upload "$tag" "$dmg" "$sum" --clobber
             gh release edit "$tag" --notes-file "$notes"
           else
-            gh release create "$tag" "$dmg" "$sum" "$appcast" \
+            # Keep the previous latest feed available until appcast.json is uploaded.
+            gh release create "$tag" "$dmg" "$sum" --latest=false \
               --title "KingAgent ${tag}" \
               --notes-file "$notes" \
               --target "$GITHUB_SHA"
           fi
-          echo "Published ${tag} (${mode})"
+          printf 'tag=%s\ndmg=%s\n' "$tag" "$dmg" >> "$GITHUB_OUTPUT"
+          echo "Published installer for ${tag} (${mode})"
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
 
-      # This repository already receives the Release above. Upload again
-      # only when PUBLIC_RELEASE_REPO names a different repository and a
-      # token is available. Skip — do not fail the job — when the variable
-      # is empty, names this repository, or the token is missing and the
-      # target is still this repository. A different repository with no
-      # token still fails, after the release on this repository exists.
-      - name: Publish public update feed
+      # A different public repository needs its own token and installer upload.
+      - name: Publish installer to public repository
+        id: public-release
         if: >-
           success() &&
           vars.PUBLIC_RELEASE_REPO != '' &&
@@ -124,6 +122,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
           PUBLIC_RELEASE_REPO: ${{ vars.PUBLIC_RELEASE_REPO }}
+          TAG: ${{ steps.release.outputs.tag }}
+          DMG: ${{ steps.release.outputs.dmg }}
         run: |
           set -euo pipefail
           repo="${PUBLIC_RELEASE_REPO:-}"
@@ -138,20 +138,7 @@ jobs:
           token="${token//$'\n'/}"
           export GH_TOKEN="$token"
           unset token
-          same_repo=0
-          if [[ -n "$this_key" && "$repo_key" == "$this_key" ]]; then
-            same_repo=1
-          fi
-          if [[ -z "$repo" ]]; then
-            echo "note: PUBLIC_RELEASE_REPO is not set; appcast.json stays on this release."
-            exit 0
-          fi
-          if [[ "$same_repo" -eq 1 && -z "${GH_TOKEN:-}" ]]; then
-            echo "note: PUBLIC_RELEASE_TOKEN is empty and the target is this repository; skipping the public feed."
-            exit 0
-          fi
-          if [[ "$same_repo" -eq 1 ]]; then
-            echo "note: PUBLIC_RELEASE_REPO is ${this}; this release already includes the feed."
+          if [[ -z "$repo" || "$repo_key" == "$this_key" ]]; then
             exit 0
           fi
           if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -160,28 +147,58 @@ jobs:
           fi
           if [[ -z "${GH_TOKEN:-}" ]]; then
             echo "error: PUBLIC_RELEASE_REPO is set but PUBLIC_RELEASE_TOKEN is empty." >&2
-            echo "error: the release on this repository was published; the public feed was not." >&2
             exit 1
           fi
-          version="$(sed -n 's/^[[:space:]]*static let version = "\([^"]*\)".*/\1/p' Sources/KingAgent/KingAgentApp.swift)"
-          tag="v${version}"
-          dmg="dist/KingAgent-${version}-macos.dmg"
-          sum="${dmg}.sha256"
+          sum="${DMG}.sha256"
           notes="dist/RELEASE_NOTES.md"
-          appcast="dist/appcast.json"
-          test -f "$dmg"
-          test -f "$sum"
-          test -f "$notes"
-          test -f "$appcast"
           # No --target: the commit exists in this repository, not in the other one.
           # The other repository needs a default branch (one commit is enough).
-          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release upload "$tag" "$dmg" "$sum" "$appcast" --repo "$repo" --clobber
-            gh release edit "$tag" --repo "$repo" --notes-file "$notes"
+          if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$sum" --repo "$repo" --clobber
+            gh release edit "$TAG" --repo "$repo" --notes-file "$notes"
           else
-            gh release create "$tag" "$dmg" "$sum" "$appcast" \
+            gh release create "$TAG" "$DMG" "$sum" --latest=false \
               --repo "$repo" \
-              --title "KingAgent ${tag}" \
+              --title "KingAgent ${TAG}" \
               --notes-file "$notes"
           fi
-          echo "Public feed: https://github.com/${repo}/releases/latest/download/appcast.json"
+          printf 'repo=%s\n' "$repo" >> "$GITHUB_OUTPUT"
+
+      - name: Verify public installer download
+        env:
+          DMG: ${{ steps.release.outputs.dmg }}
+        run: bash scripts/verify_published_update.sh installer "$DMG"
+
+      - name: Publish update feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_RELEASE_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          PUBLIC_REPO: ${{ steps.public-release.outputs.repo }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          publish_appcast() {
+            local repo="$1" release_id
+            gh release upload "$TAG" dist/appcast.json --repo "$repo" --clobber
+            release_id="$(gh release view "$TAG" --repo "$repo" --json databaseId --jq .databaseId)"
+            gh api --method PATCH "repos/${repo}/releases/${release_id}" -f make_latest=legacy --silent
+          }
+          publish_appcast "$GITHUB_REPOSITORY"
+          if [[ -n "$PUBLIC_REPO" ]]; then
+            GH_TOKEN="${PUBLIC_RELEASE_TOKEN//$'\r'/}"
+            GH_TOKEN="${GH_TOKEN//$'\n'/}"
+            publish_appcast "$PUBLIC_REPO"
+          fi
+
+      - name: Verify public update feed
+        env:
+          UPDATE_FEED_URL: ${{ vars.UPDATE_FEED_URL }}
+          PUBLIC_REPO: ${{ steps.public-release.outputs.repo }}
+        run: |
+          set -euo pipefail
+          feed="${UPDATE_FEED_URL#"${UPDATE_FEED_URL%%[![:space:]]*}"}"
+          feed="${feed%"${feed##*[![:space:]]}"}"
+          if [[ -z "$feed" ]]; then
+            feed="https://github.com/${PUBLIC_REPO:-$GITHUB_REPOSITORY}/releases/latest/download/appcast.json"
+          fi
+          bash scripts/verify_published_update.sh feed "$feed"

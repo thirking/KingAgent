@@ -149,9 +149,9 @@ scripts/package_app.sh
 
 不使用 Sparkle 自动安装。Sparkle 替换应用需要 Developer ID 签名，以及单独的 EdDSA 私钥（放在 Actions Secret 里，给 appcast 签名）。没有 Apple 证书时，这条流水线只做 ad-hoc 签名，这种包做不了应用内替换。所以这里只打开下载链接。**不配置任何 Apple Secret，检查更新也能用**；缺的是下面的公开地址，不是签名。
 
-### 为什么不能直接问 GitHub
+### 更新源地址
 
-仓库 `thirking/KingAgent` 是私有的。未登录请求 `https://api.github.com/repos/thirking/KingAgent/releases/latest`，以及私有 Release 的附件，都会得到 **404**。应用里不放 token。更新源必须是公网 HTTPS 上的 `appcast.json`。
+应用通过公网 HTTPS 上的 `appcast.json` 检查更新，请求不带 token。
 
 地址按这个顺序读取，用第一个合法的：
 
@@ -161,25 +161,25 @@ scripts/package_app.sh
 
 ### 维护者要配置的
 
-选一条。都放在仓库 **Settings → Secrets and variables → Actions**。地址是公开的，用 **Variables**。Token 才用 **Secrets**。一项都不填时，发布照常完成，应用里点「检查更新…」会说明尚未配置。
+选一条。都放在仓库 **Settings → Secrets and variables → Actions**。地址使用 **Variables**，token 使用 **Secrets**。本地打包可以省略更新配置，发布工作流要求提供可从公网下载的 DMG 地址。
 
 **公开的 GitHub 仓库（配一次即可，之后随 Release 自动更新）**
 
-1. 新建一个**公开**仓库，并至少提交一次（空仓库没有默认分支，创建不了 Release）。
+1. 使用当前的公开仓库，或另建一个公开仓库并至少提交一次。
 2. Variable `PUBLIC_RELEASE_REPO` = `owner/name`。
-3. Secret `PUBLIC_RELEASE_TOKEN`：fine-grained token，只勾这个公开仓库的 Contents 读写。不要用本仓库的 `GITHUB_TOKEN`，它写不了别的仓库。也不要把这个 token 放进 Variables。
+3. 只有目标仓库与当前仓库不同时，才需要配置 Secret `PUBLIC_RELEASE_TOKEN`，授予目标仓库的 Contents 读写权限。
 
 打包时应用会写入：
 
 `https://github.com/owner/name/releases/latest/download/appcast.json`
 
-DMG 链接指向同一次公开 Release 的 `KingAgent-<版本>-macos.dmg`。工作流在本仓库的 Release 创建成功之后，若 `PUBLIC_RELEASE_REPO` 指向另一个仓库，再把 DMG、`.sha256` 和 `appcast.json` 上传过去。变量为空，或就是当前仓库时，这一步跳过：附件已经在这次 Release 上。指向别的仓库但没配 `PUBLIC_RELEASE_TOKEN`，或仓库名不合法时，本仓库的 Release 已经发出，公开这一步会失败，日志里写明原因。
+DMG 链接包含本次 Release 的 `v<版本>` 标签。工作流先把 DMG 和 `.sha256` 上传到当前仓库的 Release，以及配置的其他公开仓库。公开下载返回本次打包的 DMG 后，工作流才上传 `appcast.json`，并验证公开更新源包含本次版本的下载地址。
 
 **自己的静态地址**
 
 1. Variable `UPDATE_FEED_URL`：`appcast.json` 的公网 HTTPS 地址（可以是另一座公开仓库的 GitHub Pages，流水线**不会**自动推 Pages）。
 2. Variable `UPDATE_DOWNLOAD_BASE_URL`：DMG 所在目录的公网 HTTPS 地址，不要以文件名结尾。appcast 里的链接是 `<目录>/KingAgent-<版本>-macos.dmg`。
-3. 每次发布后，从私有 Release 下载 `appcast.json` 和 DMG，放到这两个地址。覆盖同名的 `appcast.json` 即可。
+3. 配置静态站点的上传流程，让本次打包的 DMG 在下载校验时可用，并在更新源校验时提供本次版本的 `appcast.json`。
 
 `UPDATE_DMG_URL` 可选，是这一次 DMG 的完整 HTTPS 地址，用来盖过上面的目录。`UPDATE_FEED_URL` 优先于 `PUBLIC_RELEASE_REPO` 推导出的地址；两个都填时，应用读 `UPDATE_FEED_URL`，公开仓库仍会上传。
 
@@ -193,7 +193,7 @@ scripts/package_app.sh --plan
 
 ### appcast.json
 
-`scripts/package_app.sh` 写到 `dist/appcast.json`，并随私有 Release 上传。`version` 是这份格式的版本，目前只认 `1`。`items` 里只放本次发布；应用在其中选比当前 `AppInfo.version` / `AppInfo.build` 更新的一条。版本号必须是 `MAJOR.MINOR.PATCH`，`build` 是整数字符串（写成数字也可以）。
+`scripts/package_app.sh` 写到 `dist/appcast.json`，由发布工作流上传。`version` 是这份格式的版本，目前只认 `1`。`items` 里只放本次发布；应用在其中选比当前 `AppInfo.version` / `AppInfo.build` 更新的一条。版本号必须是 `MAJOR.MINOR.PATCH`，`build` 是整数字符串（写成数字也可以）。
 
 ```json
 {

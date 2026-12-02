@@ -37,8 +37,8 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Check packaging plan
-        run: scripts/package_app.sh --plan
+      - name: Check update URLs in packaging plans
+        run: bash scripts/verify_update_url_plan.sh
 
       - name: Cache Swift package checkouts
         uses: actions/cache@v4
