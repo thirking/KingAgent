@@ -34,6 +34,7 @@ actor AgentBridge {
     private var codexAppServer = false
     private var codexTurnCompleted = false
     private var codexFileChanges: [String: String] = [:]
+    private var codexAskWireIDs: [UUID: Any] = [:]
     private var approvals: [UUID: ApprovalReply] = [:]
 
     private struct ApprovalReply {
@@ -349,7 +350,7 @@ actor AgentBridge {
         unmeasuredChars = 0
         codexDiagnostics.removeAll()
         codexReportedFailure = false
-        codexAppServer = agentKind == .codex && permissionMode != .fullAccess
+        codexAppServer = agentKind == .codex
         codexTurnCompleted = false
         codexFileChanges.removeAll()
         launchedPermissionMode = permissionMode
@@ -446,6 +447,7 @@ actor AgentBridge {
             try? writeJSONRPC(approval.cancellation)
         }
         approvals.removeAll()
+        codexAskWireIDs.removeAll()
         if agentKind == .grok, let sid = sessionId, grokPromptRPCID != nil {
             try? writeJSONRPC([
                 "jsonrpc": "2.0",
@@ -489,6 +491,7 @@ actor AgentBridge {
         generation = UUID()
         process = nil
         approvals.removeAll()
+        codexAskWireIDs.removeAll()
         failPendingRPC(SSHError.notConnected("SSH 连接已断开"))
         remoteRunID = nil
         isRunning = false
@@ -650,19 +653,9 @@ actor AgentBridge {
             let permission = permissionMode == .fullAccess ? " --always-approve" : grokPermissionFlag(permissionMode)
             return "grok --output-format streaming-json" + permission + selection + " --single " + q
         case .codex:
-            // Without `--json`, exec writes only the final message to stdout and hides
-            // command, patch, and MCP activity on stderr. The UI then looks like a model
-            // that never calls tools.
             let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
             let policy = CodexLaunchPolicy(permissionMode)
-            if permissionMode == .fullAccess {
-                // exec 不接受交互审批。完全访问必须显式放开沙箱，否则会落到远端 config 的紧默认值。
-                return "codex exec --json --skip-git-repo-check" + policy.execFlags() + selection + " -- " + q
-            }
-            // 监督和自动接受编辑走 app-server，才能在应用里审批。
-            // 沙箱写在启动参数和 turn/start 上：只写启动参数时，turn 策略会把网络重置成关闭。
-            let effortFlag = effort.map { " -c " + quote("model_reasoning_effort=\"\($0.rawValue)\"") } ?? ""
-            return "codex app-server --listen stdio://" + policy.appServerFlags(quote: quote) + effortFlag
+            return "codex app-server --listen stdio://" + policy.appServerFlags(quote: quote) + selection
         }
     }
 
@@ -678,8 +671,7 @@ actor AgentBridge {
         mode == .fullAccess ? "" : claudePermissionFlags(mode)
     }
 
-    /// Codex 三档权限对应的审批和沙箱。完全访问走 `codex exec`；另外两档走 app-server。
-    /// 自动接受编辑的 workspace-write 必须带网络，否则写文件可以、访问网络不行。
+    /// Codex app-server 的启动和回合权限。自动接受编辑在 workspace-write 下允许网络访问。
     private struct CodexLaunchPolicy: Sendable {
         var approvalPolicy: String
         var sandboxMode: String
@@ -704,10 +696,6 @@ actor AgentBridge {
             }
         }
 
-        func execFlags() -> String {
-            " --sandbox \(sandboxMode) -c approval_policy=\(approvalPolicy)"
-        }
-
         func appServerFlags(quote: (String) -> String) -> String {
             var flags = " -c approval_policy=\(approvalPolicy) -c "
                 + quote("sandbox_mode=\"\(sandboxMode)\"")
@@ -715,6 +703,7 @@ actor AgentBridge {
                 flags += " -c " + quote("sandbox_workspace_write.network_access=\(networkAccess ? "true" : "false")")
             }
             flags += " -c approvals_reviewer=\(reviewer)"
+            flags += " -c " + quote("features.default_mode_request_user_input=true")
             return flags
         }
 
@@ -746,7 +735,8 @@ actor AgentBridge {
             throw SSHError.processFailed("模型 ID 无效，请重新选择模型")
         }
         let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
-        var arguments = modelID.map { " --model " + quote($0) } ?? ""
+        // Codex selects the model through thread/start.
+        var arguments = agentKind == .codex ? "" : (modelID.map { " --model " + quote($0) } ?? "")
         if let effort {
             switch agentKind {
             case .claude, .grok:
@@ -913,39 +903,52 @@ actor AgentBridge {
         }
     }
 
-    /// Hand back the answer to a parked question. `answers` is keyed by the question text —
-    /// the exact string the CLI asked with, which is what it matches on.
+    /// Reply once the user has answered the request.
     func answerAsk(_ ask: PendingAsk) async {
         guard !ask.answers.isEmpty else { return }
-        if agentKind == .grok {
+        switch agentKind {
+        case .codex:
+            replyToCodexAsk(ask)
+        case .grok:
             try? writeJSONRPC([
                 "jsonrpc": "2.0",
                 "id": GrokACP.jsonRPCIdWire(ask.requestID),
                 "result": [
                     "outcome": "accepted",
-                    "answers": ask.answers,
+                    "answers": legacyAskAnswers(ask),
                     "partial_answers": [:] as [String: String],
                 ],
             ])
-            return
+        case .claude:
+            allow(requestID: ask.requestID, inputJSON: ask.inputJSON, patch: ["answers": legacyAskAnswers(ask)])
         }
-        allow(requestID: ask.requestID, inputJSON: ask.inputJSON, patch: ["answers": ask.answers])
     }
 
-    /// Dismiss a parked question without answering. The CLI hands the model a failed tool
-    /// result carrying `message`, and the turn carries on with the model deciding for itself.
-    func skipAsk(requestID: String) async {
-        if agentKind == .grok {
+    /// Dismiss a parked request and send the provider's skip response.
+    func skipAsk(_ ask: PendingAsk) async {
+        let message = "用户跳过了这个提问，未作回答。"
+        switch agentKind {
+        case .codex:
+            var skipped = ask
+            for id in ask.questions.compactMap(\.id) where skipped.answers[id] == nil {
+                skipped.answers[id] = [message]
+            }
+            replyToCodexAsk(skipped)
+        case .grok:
             try? writeJSONRPC([
                 "jsonrpc": "2.0",
-                "id": GrokACP.jsonRPCIdWire(requestID),
+                "id": GrokACP.jsonRPCIdWire(ask.requestID),
                 "result": ["outcome": "cancelled"],
             ])
-            return
+        case .claude:
+            try? writeJSONRPC(claudeControlReply(ask.requestID, [
+                "behavior": "deny", "message": message,
+            ]))
         }
-        try? writeJSONRPC(claudeControlReply(requestID, [
-            "behavior": "deny", "message": "用户跳过了这个提问，未作回答。",
-        ]))
+    }
+
+    private func legacyAskAnswers(_ ask: PendingAsk) -> [String: String] {
+        ask.answers.mapValues { $0.joined(separator: ", ").trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     private func allow(requestID: String, inputJSON: String, patch: [String: Any]) {
@@ -1526,11 +1529,10 @@ actor AgentBridge {
             let turn = params["turn"] as? [String: Any] ?? [:]
             if turn["status"] as? String != "completed" {
                 codexReportedFailure = true
+                codexAskWireIDs.removeAll()
                 emit(.error((turn["error"] as? [String: Any])?["message"] as? String ?? "Codex 回合已中断"))
             }
-            // One server per turn. EOF shuts down stdio transport after the turn is saved.
-            try? stdinHandle?.close()
-            stdinHandle = nil
+            closeCompletedCodexTurn()
         case "error":
             if let message = (params["error"] as? [String: Any])?["message"] as? String {
                 emit(.system("Codex error · \(message)"))
@@ -1538,6 +1540,62 @@ actor AgentBridge {
         default:
             break
         }
+    }
+
+    private func closeCompletedCodexTurn() {
+        // A nonblocking question can outlive the turn. Keep stdio open until its reply is sent.
+        guard codexTurnCompleted, codexAskWireIDs.isEmpty else { return }
+        try? stdinHandle?.close()
+        stdinHandle = nil
+    }
+
+    private func writeCodexAskResult(_ answers: [String: [String]], wireID: Any) {
+        do {
+            try writeJSONRPC(rpcResult(wireID, ["answers": answers.mapValues { ["answers": $0] }]))
+        } catch {
+            emit(.system("发送 Codex 提问结果失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private func replyToCodexAsk(_ ask: PendingAsk) {
+        guard let wireID = codexAskWireIDs.removeValue(forKey: ask.id) else { return }
+        writeCodexAskResult(ask.answers, wireID: wireID)
+        closeCompletedCodexTurn()
+    }
+
+    private func handleCodexAsk(id: String, wireID: Any, params: [String: Any]) {
+        let entries = params["questions"] as? [Any]
+        if entries?.isEmpty == true {
+            writeCodexAskResult([:], wireID: wireID)
+            return
+        }
+        let records = (entries ?? [params["questions"] ?? NSNull()]).compactMap { $0 as? [String: Any] }
+        let questions = records.compactMap { entry -> AgentAskQuestion? in
+            guard let id = entry["id"] as? String, !id.isEmpty,
+                  let text = entry["question"] as? String, !text.isEmpty,
+                  let header = entry["header"] as? String else { return nil }
+            let options = Self.askOptions(from: entry)
+            if let rawOptions = entry["options"], !(rawOptions is NSNull) {
+                guard let rawOptions = rawOptions as? [Any], rawOptions.count == options.count else { return nil }
+            }
+            return AgentAskQuestion(
+                question: text, header: header, multiSelect: false, options: options, id: id,
+                allowsCustomAnswer: entry["isOther"] as? Bool ?? false,
+                isSecret: entry["isSecret"] as? Bool ?? false
+            )
+        }
+        let ids = Set(records.compactMap { $0["id"] as? String }.filter { !$0.isEmpty })
+        guard questions.count == entries?.count, questions.count == ids.count else {
+            let message = "解析 Codex 提问失败，无法读取问题。"
+            emit(.system(message))
+            var answers: [String: [String]] = [:]
+            for id in ids { answers[id] = [message] }
+            writeCodexAskResult(answers, wireID: wireID)
+            return
+        }
+        let ask = PendingAsk(requestID: id, questions: questions, isBlocking: params["isBlocking"] as? Bool ?? true)
+        codexAskWireIDs[ask.id] = wireID
+        emit(.ask(ask))
     }
 
     private func handleCodexServerRequest(_ method: String, id: String, wireID: Any, params: [String: Any]) {
@@ -1561,10 +1619,6 @@ actor AgentBridge {
             let itemID = params["itemId"] as? String ?? ""
             tool = "apply_patch"
             detail = codexFileChanges[itemID] ?? params["grantRoot"] as? String ?? itemID
-            if launchedPermissionMode == .autoAcceptEdits, let allow {
-                try? writeJSONRPC(allow)
-                return
-            }
         case "item/permissions/requestApproval":
             let permissions = params["permissions"] as? [String: Any] ?? [:]
             tool = "追加权限"
@@ -1585,13 +1639,19 @@ actor AgentBridge {
             deny = reply(["action": "decline", "content": NSNull()])
             cancel = reply(["action": "cancel", "content": NSNull()])
         case "item/tool/requestUserInput":
-            try? writeJSONRPC(reply(["answers": [:] as [String: Any]]))
+            handleCodexAsk(id: id, wireID: wireID, params: params)
             return
         default:
             try? writeJSONRPC([
                 "jsonrpc": "2.0", "id": wireID,
                 "error": ["code": -32601, "message": "Method not supported"],
             ])
+            return
+        }
+        let autoAllow = launchedPermissionMode == .fullAccess
+            || (launchedPermissionMode == .autoAcceptEdits && method == "item/fileChange/requestApproval")
+        if autoAllow, let allow {
+            try? writeJSONRPC(allow)
             return
         }
         let options = (allow.map { [(allowLabel, $0)] } ?? []) + [("拒绝", deny)]
@@ -1735,7 +1795,7 @@ actor AgentBridge {
             return
         }
         if agentKind == .codex {
-            // Codex exec writes its startup summary and token usage to stderr.
+            // Keep server diagnostics for a failed turn or process exit.
             if codexDiagnostics.count == 3 { codexDiagnostics.removeFirst() }
             codexDiagnostics.append(String(cleaned.prefix(400)))
             return
@@ -1762,6 +1822,7 @@ actor AgentBridge {
         try? stdinHandle?.close()
         stdinHandle = nil
         approvals.removeAll()
+        codexAskWireIDs.removeAll()
         remoteRunID = nil
         isRunning = false
         isPersistent = false
@@ -2107,14 +2168,6 @@ actor AgentBridge {
         guard let entries = input?["questions"] as? [[String: Any]] else { return nil }
         let questions = entries.compactMap { entry -> AgentAskQuestion? in
             guard let text = entry["question"] as? String, !text.isEmpty else { return nil }
-            let options = (entry["options"] as? [[String: Any]] ?? []).compactMap {
-                option -> AgentAskOption? in
-                guard let label = option["label"] as? String, !label.isEmpty else { return nil }
-                return AgentAskOption(
-                    label: label,
-                    description: option["description"] as? String ?? ""
-                )
-            }
             let multi = (entry["multiSelect"] as? Bool)
                 ?? (entry["multi_select"] as? Bool)
                 ?? false
@@ -2122,10 +2175,17 @@ actor AgentBridge {
                 question: text,
                 header: entry["header"] as? String ?? "",
                 multiSelect: multi,
-                options: options
+                options: askOptions(from: entry)
             )
         }
         return questions.isEmpty ? nil : questions
+    }
+
+    private static func askOptions(from question: [String: Any]) -> [AgentAskOption] {
+        (question["options"] as? [[String: Any]] ?? []).compactMap { option in
+            guard let label = option["label"] as? String, !label.isEmpty else { return nil }
+            return AgentAskOption(label: label, description: option["description"] as? String ?? "")
+        }
     }
 
     /// `TodoWrite` 的入参带整份清单，所以每次下发都整体替换。认不出 `todos` 就返回 nil

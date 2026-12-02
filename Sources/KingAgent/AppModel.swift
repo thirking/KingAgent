@@ -2665,13 +2665,11 @@ final class SessionController: ObservableObject {
     /// Record the answer to the question on screen and move on: to the next question of the
     /// same call, or back to the CLI once every one of them is answered. A second parked call
     /// then takes the panel.
-    func answerAsk(_ answer: String) {
+    func answerAsk(_ answer: [String]) {
         guard case .question(var ask) = pendingPrompts.first, let current = ask.current else { return }
-        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        ask.answers[current.question] = trimmed
+        guard answer.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return }
+        ask.answers[current.id ?? current.question] = answer
         guard ask.isLastQuestion else {
-            // 必须推进到下一题：否则面板仍停在原题（.id(ask.index) 也不变），看起来像点选项没反应。
             ask.index += 1
             pendingPrompts[0] = .question(ask)
             saveWorkspaceIfNeeded()
@@ -2684,15 +2682,14 @@ final class SessionController: ObservableObject {
         Task { await target?.answerAsk(ask) }
     }
 
-    /// Dismiss the call on screen without answering. Claude is told the user skipped it and
-    /// decides for itself; a second parked call then takes the panel.
+    /// Dismiss the current request and let the bridge reply to the CLI.
     func skipAsk() {
         guard let ask = pendingAsk else { return }
         pendingPrompts.removeFirst()
         saveWorkspaceIfNeeded()
         syncAskBadge()
         let target = bridge
-        Task { await target?.skipAsk(requestID: ask.requestID) }
+        Task { await target?.skipAsk(ask) }
     }
 
     func answerApproval(id: UUID, option: Int) {

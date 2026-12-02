@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Respond to one scripted approval turn over Claude streams, Grok ACP or Codex RPC."""
+"""Script an approval and question turn over Claude streams, Grok ACP or Codex RPC."""
 
 import json
 from pathlib import Path
@@ -16,9 +16,9 @@ def send(**frame):
     print(json.dumps(frame), flush=True)
 
 
-def read():
+def read(*, required=False):
     line = sys.stdin.readline()
-    if not line:
+    if not line and not required:
         raise SystemExit(0)
     return json.loads(line)
 
@@ -29,8 +29,8 @@ def notify(method, **params):
 
 def rpc_request(request_id, method, **params):
     send(jsonrpc="2.0", id=request_id, method=method, params=params)
-    response = read()
-    assert response["id"] == request_id, response
+    response = read(required=True)
+    assert response["jsonrpc"] == "2.0" and response["id"] == request_id, response
     return response["result"]
 
 
@@ -108,7 +108,9 @@ def assert_codex_policy(thread, turn):
     assert params["approvalsReviewer"] == "user", params
     assert turn_params["approvalsReviewer"] == "user", turn_params
     assert turn_params["approvalPolicy"] == params["approvalPolicy"]
-    assert "approvals_reviewer=auto_review" not in args
+    assert args[:3] == ["app-server", "--listen", "stdio://"], args
+    assert "approvals_reviewer=user" in args and "approvals_reviewer=auto_review" not in args
+    assert "features.default_mode_request_user_input=true" in args
     policy = turn_params["sandboxPolicy"]
     if 'sandbox_mode="read-only"' in args:
         assert "approval_policy=untrusted" in args
@@ -127,17 +129,16 @@ def assert_codex_policy(thread, turn):
         assert policy["writableRoots"] == []
         assert policy["excludeTmpdirEnvVar"] is False
         assert policy["excludeSlashTmp"] is False
+    elif 'sandbox_mode="danger-full-access"' in args:
+        assert "approval_policy=never" in args
+        assert params["approvalPolicy"] == "never"
+        assert params["sandbox"] == "danger-full-access"
+        assert policy == {"type": "dangerFullAccess"}, policy
     else:
         raise AssertionError(args)
 
 
 def run_codex():
-    if args[0] == "exec":
-        assert args[args.index("--sandbox") + 1] == "danger-full-access", args
-        assert "approval_policy=never" in args
-        assert "app-server" not in args
-        assert not sys.stdin.read()
-        return
     init = read()
     assert init["method"] == "initialize"
     assert init["params"]["capabilities"]["requiredHumanApproval"]
@@ -149,8 +150,10 @@ def run_codex():
     turn = read()
     assert turn["method"] == "turn/start"
     assert_codex_policy(thread, turn)
+    full = turn["params"]["approvalPolicy"] == "never"
     reply(turn, turn={"id": "turn"})
-    common = {"threadId": "session", "turnId": "turn", "reason": "fixture"}
+    context = {"threadId": "session", "turnId": "turn"}
+    common = dict(context, reason="fixture")
     notify("item/started", threadId="session", turnId="turn", item={
         "id": "edit", "type": "fileChange", "changes": [{"kind": "update", "path": str(root / "source.swift")}],
     })
@@ -161,10 +164,43 @@ def run_codex():
     assert edit["decision"] == "accept", edit
     command = rpc_request(2, "item/commandExecution/requestApproval", command="printf fixture",
                           itemId="command", availableDecisions=["accept", "decline", "cancel"], **common)
-    assert command["decision"] == "decline", command
-    notify("item/completed", threadId="session", turnId="turn",
+    assert command["decision"] == ("accept" if full else "decline"), command
+    if full:
+        permissions = {"network": {"enabled": True}}
+        grant = rpc_request(5, "item/permissions/requestApproval", itemId="permission",
+                            permissions=permissions, **common)
+        assert grant == {"permissions": permissions, "scope": "turn"}, grant
+        elicitation = rpc_request(6, "mcpServer/elicitation/request", serverName="fixture",
+                                  _meta={"codex_approval_kind": "mcp_tool_call"}, **context)
+        assert elicitation == {"action": "accept", "content": {}}, elicitation
+
+    ask = "item/tool/requestUserInput"
+    question = dict(QUESTIONS[0], id="confirm", options=[{"label": "继续", "description": "继续处理"}])
+    custom = dict(QUESTIONS[0], id="details", isOther=True, isSecret=True)
+    empty = rpc_request(7, ask, itemId="empty", questions=[], **context)
+    assert empty == {"answers": {}}, empty
+    malformed = rpc_request(8, ask, itemId="malformed", questions=[{"id": "bad"}, None], **context)
+    assert list(malformed["answers"]) == ["bad"], malformed
+    assert "解析 Codex 提问失败" in malformed["answers"]["bad"]["answers"][0], malformed
+    answer = rpc_request("03", ask, itemId="ask", questions=[question, custom], **context)
+    assert answer == {"answers": {"confirm": {"answers": ["继续"]},
+                                  "details": {"answers": ["继续", "补充, 原样"]}}}, answer
+
+    notify("item/completed", **context,
            item={"id": "response", "type": "agentMessage", "text": "approval fixture passed"})
+    send(jsonrpc="2.0", id=4, method=ask, params=dict(
+        context, itemId="skip", isBlocking=False,
+        questions=[question, custom, dict(custom, id="remaining", options=None)],
+    ))
     notify("turn/completed", threadId="session", turn={"id": "turn", "status": "completed"})
+    notify("item/completed", **context,
+           item={"id": "after-turn", "type": "agentMessage", "text": "nonblocking fixture waiting"})
+    skipped = read(required=True)
+    skip = {"answers": ["用户跳过了这个提问，未作回答。"]}
+    assert skipped["jsonrpc"] == "2.0" and skipped["id"] == 4, skipped
+    assert skipped["result"] == {"answers": {
+        "confirm": {"answers": ["继续"]}, "details": skip, "remaining": skip,
+    }}, skipped
     assert not sys.stdin.read()
 
 

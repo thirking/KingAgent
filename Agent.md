@@ -42,7 +42,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **新增 `SessionController` 的 `@Published` 字段要同步四处**：属性声明、`ConversationWorkspace` 字段、`captureWorkspace()`、`applyWorkspace()`。漏掉任何一处，切换对话时该状态会静默丢失。（`ssh` 是例外，它由 `hostSSH` 单独管理。）
 
-**模型和思考强度按对话保存。** `ConversationItem` 保存选择，换模型时清除思考档位。Codex 和 Grok Build 使用各自的 CLI 目录，Claude Code 使用官方别名和已有网关缓存。Claude Code 和 Grok Build 切换后恢复会话，Grok 通过 ACP 同步模型 ID，Codex 将选择传给 `exec`。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。
+**模型和思考强度按对话保存。** `ConversationItem` 保存选择，换模型时清除思考档位。Codex 和 Grok Build 使用各自的 CLI 目录，Claude Code 使用官方别名和已有网关缓存。Claude Code 和 Grok Build 切换后恢复会话，Grok 通过 ACP 同步模型 ID，Codex 将模型传给 app-server 的 `thread/start`，思考强度由启动参数设置。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。
 
 **线程模型：** `SSHClient` / `AgentBridge` 是 actor，`SessionController` / `HostStore` / `TerminalSession` 是 `@MainActor`。跨边界改 UI 状态走 `Task { @MainActor in ... }`。
 
