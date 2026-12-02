@@ -24,7 +24,7 @@ struct MigrationHarness {
         try hostsData.write(to: root.appendingPathComponent("hosts.json"))
         try treeData.write(to: root.appendingPathComponent("tree.json"))
 
-        let original = try JSONDecoder().decode(TreeFile.self, from: treeData)
+        var original = try JSONDecoder().decode(TreeFile.self, from: treeData)
         let originalHosts = try JSONDecoder().decode([HostProfile].self, from: hostsData)
         precondition(original.conversations.count == 2)
         precondition(original.conversations[0].id == richID)
@@ -34,6 +34,8 @@ struct MigrationHarness {
         precondition(original.conversations[1].id == minimalID)
         precondition(original.conversations[1].messages.contains { $0.text == "LEGACY_MINIMAL_TOKEN" })
 
+        original.conversations[0].modelID = "claude-sonnet-4-6"
+        original.conversations[0].magpieModelID = nil
         let store = HostStore(directory: root)
         try require(store.saveError == nil, "迁移不应报错：\(store.saveError ?? "")")
         try require(store.hosts == originalHosts, "主机在迁移后变了")
@@ -52,6 +54,8 @@ struct MigrationHarness {
         try require(stripped.conversations.allSatisfy { $0.messages.isEmpty && $0.subagents == nil && $0.recap == nil },
                     "拆分后的 tree.json 仍带着正文")
         let strippedText = String(decoding: strippedData, as: UTF8.self)
+        try require(strippedText.contains("\"modelID\""), "已迁移的模型应使用 modelID 保存")
+        try require(!strippedText.contains("\"magpieModelID\""), "已迁移的模型仍使用旧字段")
         try require(!strippedText.contains("LEGACY_BODY_TOKEN"), "正文仍写在 tree.json")
         try require(!strippedText.contains("LEGACY_SUBAGENT_TOKEN"), "子代理正文仍写在 tree.json")
         try require(stripped.conversations.first { $0.id == richID }?.claudeSessionID == "claude-session-1",
@@ -70,6 +74,20 @@ struct MigrationHarness {
         try sameConversations(reloaded.conversations, original.conversations, "从拆分后的文件读回的对话和原文不一致")
         try require(reloaded.hosts == originalHosts, "第二次打开主机不一致")
         print("PASS: 旧 tree.json 无损拆成按对话正文，原文件留在 premigration")
+        var legacy = original.conversations[0]
+        legacy.agentKind = .grok
+        legacy.modelID = nil
+        legacy.magpieModelID = "magpie/grok-4.7"
+        legacy.migrateModelSelection()
+        try require(legacy.modelID == "grok-4.7" && legacy.magpieModelID == nil, "Grok 的旧模型应移除路由前缀")
+        legacy.modelID = nil
+        legacy.magpieModelID = "old-provider/model"
+        legacy.migrateModelSelection()
+        try require(legacy.modelID == nil && legacy.magpieModelID == "old-provider/model", "未知旧模型应保留到用户重新选择")
+        legacy.modelID = "magpie/provider/native"
+        legacy.migrateModelSelection()
+        try require(legacy.modelID == "magpie/provider/native" && legacy.magpieModelID == nil, "原生模型 ID 应原样保存")
+        print("PASS: 模型 ID 向后兼容，未知旧 ID 等待重新选择")
 
         TranscriptArchive.backupMinInterval = 0
         var edited = try required(store.conversation(id: richID), "找不到富对话")
@@ -213,7 +231,7 @@ struct MigrationHarness {
           "agentKind": "claude",
           "createdAt": 750000000,
           "updatedAt": 750000100,
-          "magpieModelID": "magpie/test",
+          "magpieModelID": "magpie/claude-sonnet-4-6",
           "thinkingEffort": "high",
           "claudeSessionID": "claude-session-1",
           "grokSessionID": "grok-session-1",

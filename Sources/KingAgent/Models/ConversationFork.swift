@@ -153,6 +153,7 @@ enum ConversationFork {
             createdAt: now,
             updatedAt: now
         )
+        child.modelID = source.modelID
         child.magpieModelID = source.magpieModelID
         child.thinkingEffort = source.thinkingEffort
         child.messages = keptMessages.filter(shouldPersist).map { StoredChatMessage(from: $0) }

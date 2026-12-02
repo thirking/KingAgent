@@ -39,7 +39,7 @@ enum ConversationExport {
     static func markdown(_ conversation: ConversationItem) -> String {
         var lines: [String] = ["# \(conversation.title)", ""]
         lines.append("- Agent：\(conversation.agentKind.displayName)")
-        if let model = conversation.magpieModelID, !model.isEmpty {
+        if let model = conversation.modelID, !model.isEmpty {
             lines.append("- 模型：\(model)")
         }
         if let effort = conversation.thinkingEffort {

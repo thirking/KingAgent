@@ -6,7 +6,7 @@
 
 ## 1. 项目定位
 
-KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 上的 Claude Code、Grok Build 和 Codex。Magpie 提供模型目录和推理设置，聊天区按对话选择模型和思考强度。
+KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 上的 Claude Code、Grok Build 和 Codex。聊天区按对话选择各 CLI 的模型和思考强度。
 
 **给谁用**：手上有远程开发机（或一台 Windows 机器跑编码 Agent）的人。工作流：添加主机（可从 `~/.ssh/config` 直接挑）→ 主机下建项目（远程目录）→ 项目下建对话并选定 Agent → 聊天区发任务、看流式回复与工具调用 → 使用内置终端和子代理面板。
 
@@ -36,9 +36,11 @@ KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 
 - **斜杠命令菜单**：输入 `/` 弹出，↑↓ 选择、Return 确认；优先用远端 `system/init` 上报的 `slash_commands`，本地 `SlashCommands.all` 兜底摘要文案。远端列表随对话工作区保存和恢复；后台初始化事件只更新来源对话，不跨应用重启持久化。
 - **思考中气泡** `liveThinking`（只流式期间显示，截 6 行）、**停止按钮**（`stopAgent()`，变红色停止键）；**滚动跟随**用 `ChatScrollFollow`（**非 @State 的普通类**，避免每 tick 重渲染）+ 底部 `"chat-bottom"` 哨兵，只有用户往上拖才解除跟随。
 
-### Magpie
+### 模型目录
 
-聊天区通过远端 Magpie 的 `/v1/models` 获取当前 Agent 的模型列表和支持的思考档位。选择以 `magpieModelID` 和 `thinkingEffort` 保存在对话中。Claude Code 和 Grok Build 切换时重启进程并恢复会话，Codex 将本次选择传给 `exec`。Grok 的模型目录由 Magpie 注册，恢复会话时通过 ACP 切换。自动提交摘要使用当前 Agent 在 Magpie 设置的默认网关模型。
+Codex 读取 `codex debug models` 的 JSON 模型目录和档位，Grok Build 解析 `grok models` 的文本目录。Claude Code 提供官方别名，并合并 `$CLAUDE_CONFIG_DIR/cache/gateway-models.json`（默认配置目录是 `~/.claude`）。模型 ID 可手动输入，选择以 `modelID` 和 `thinkingEffort` 保存在对话中，无法迁移的旧选择会提示重新选择。
+
+Claude Code 和 Grok Build 切换时重启进程并恢复会话，Grok 的 ACP 切换沿用 CLI 模型 ID。Codex 将选择传给 `exec`。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。Git 提交信息由用户填写。
 
 ### 终端（`TerminalView`，顶栏 `terminal` 按钮在详情区底部展开 300pt）
 
@@ -77,8 +79,8 @@ KingAgent 使用 SwiftUI 和系统 `ssh` 托管远端 Linux、macOS 或 Windows 
   │ 系统 ssh + ControlMaster│ 远端 Agent 子进程    │ 目录列表 / 读写   │
   │ shellKind 探测           │ 流式事件解析         │ 走 SSHClient.run │
   ├─────────────────────────┼─────────────────────┼──────────────────┤
-  │ Magpie                  │ SSHConfigReader     │ TerminalSession  │
-  │ 读取 Agent 默认项和网关   │ 解析 ~/.ssh/config  │ @MainActor，PTY  │
+  │ AgentModelCatalog       │ SSHConfigReader     │ TerminalSession  │
+  │ 读取 Agent 原生模型目录   │ 解析 ~/.ssh/config  │ @MainActor，PTY  │
   └─────────────────────────┴─────────────────────┴──────────────────┘
         ▼ 系统 /usr/bin/ssh -o ControlMaster=auto …   ▼ 远端 claude/grok/codex/bash + python3
 ```
@@ -98,7 +100,7 @@ ChatView.ComposerEditor（Return 触发 onSubmit）
       2. 追加 user ChatMessage；标题仍是「新对话」时用首条文本前 24 字自动改名
       3. isAgentBusy = true；streamBuffer = 新的空 assistant 消息
       4. onEvent = { e in Task { @MainActor in self.handle(e, conversationID: cid) } }
-      5. claude / grok → bridge.start(...) 按对话选择和 Magpie 默认项启动或恢复会话
+      5. claude / grok → bridge.start(...) 按对话选择和 CLI 默认设置启动或恢复会话
                         bridge.send(text, images:) 向 stdin 写入一行协议消息
          codex → bridge.runOnce(prompt:workdir:onEvent:)
 ```
@@ -214,7 +216,7 @@ selectConversation(id: A)
 
 另有两个「按主机」而非「按对话」的集合：`hostSSH`（连接）与 `connectedHostIDs` / `connectingHostIDs`（侧边栏状态灯数据源）。`busyConversationIDs` 则是「哪些对话在跑」——切走以后 `isAgentBusy` 已不代表它。
 
-**并发模型**：`SSHClient` / `AgentBridge` 是 `actor`；`SessionController` / `HostStore` / `TerminalSession` / `AppRoot` 是 `@MainActor`；`RemoteFS` / `Magpie` / `SSHConfigReader` / `ShellQuoting` / `ImagePasteSupport` 是无状态 struct/enum。跨边界回 UI 一律 `Task { @MainActor in ... }`。`AgentBridge` 两处细节：`LineSplitter` 是 `@unchecked Sendable` + `NSLock`（进程 pipe 回调不在 actor 上）；`runOnce` 用 `withCheckedContinuation` + `ioQueue` 轮询 `isRunning`，而不是阻塞 `waitUntilExit`。
+**并发模型**：`SSHClient` / `AgentBridge` 是 `actor`；`SessionController` / `HostStore` / `TerminalSession` / `AppRoot` 是 `@MainActor`；`RemoteFS` / `AgentModelCatalog` / `SSHConfigReader` / `ShellQuoting` / `ImagePasteSupport` 是无状态 struct/enum。跨边界回 UI 一律 `Task { @MainActor in ... }`。`AgentBridge` 两处细节：`LineSplitter` 是 `@unchecked Sendable` + `NSLock`（进程 pipe 回调不在 actor 上）；`runOnce` 用 `withCheckedContinuation` + `ioQueue` 轮询 `isRunning`，而不是阻塞 `waitUntilExit`。
 
 **流式持久化限流**：流式每秒 30–80 个事件，逐个落盘会重编码整棵树。`schedulePersistChat` 合并成**至少间隔 500ms 一次写**（`persistMinInterval`），`.done` / `.error` 这类回合边界立即写；切对话前 `cancelPendingPersist()`，避免刚同步写完又被异步刷一次。
 
@@ -284,7 +286,7 @@ Sources/KingAgent/
   Services/AgentBridge.swift  actor，778 行；进程托管 + parseAgentEvents / ParsedAgentLine + 用量估算
                               + LineSplitter
   Services/RemoteFS.swift     struct；目录列表 / 读写文件（两个 shell 分支各一套脚本）
-  Services/Magpie.swift       读取远端 Magpie 的模型目录、Agent 默认项和网关地址
+  Services/AgentModelCatalog.swift  读取远端 Agent 的原生模型列表和思考档位
   Services/HostStore.swift    @MainActor；三级模型。元数据在 hosts.json / tree.json，正文在 transcripts/
   Services/SSHConfigReader.swift  按 ssh 语义解析 ~/.ssh/config（Include/Match/通配/排除）
   Services/TerminalSession.swift  @MainActor；openpty + posix_spawn ssh -tt，原始字节 + 512KB backlog
@@ -316,7 +318,7 @@ Sources/KingAgent/
 
 **为什么必须用完整 Xcode 工具链**：CommandLineTools 缺 `SwiftUIMacros`，`@State` / `@Observable` 这类宏会直接编译失败。裸跑 `swift run` 时看到的报错**通常不是根因**，别顺着它去改代码。手动跑先 `export DEVELOPER_DIR=...`，或 `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`。
 
-**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / Magpie 和 Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。Windows 目标不写在仓库里，三个会连 Windows 的脚本（`e2e_fs.py`、`probe_fs_terminal.py`、`verify_powershell_remote.py`）都读环境变量 `KA_WINDOWS_SSH_HOST`（形如 `user@host`）。
+**没有测试目标**，`swift test` 是空的。`scripts/*.py` 是手工探测脚本，需要 `~/.ssh/id_rsa` 和真实可达的主机：`e2e_ssh_smoke.py`（ControlMaster / FS / 原生模型目录和 Agent 是否存在的端到端烟测）、`e2e_fs.py`（按 `RemoteFS` 的命令形状跑文件读写往返）、`probe_claude_stream.py`（探测 claude `stream-json` 协议）、`probe_fs_terminal.py`（unix 与 Windows PowerShell 两边行为）、`verify_powershell_remote.py`（PowerShell 分支命令形状）、`verify_remote_quoting.py`（引号与 `cd` 前缀）。Windows 目标不写在仓库里，三个会连 Windows 的脚本（`e2e_fs.py`、`probe_fs_terminal.py`、`verify_powershell_remote.py`）都读环境变量 `KA_WINDOWS_SSH_HOST`（形如 `user@host`）。
 
 `SwiftTerm` 的用途：**真终端模拟器**。`TerminalSession` 只管 PTY 字节收发，VT/xterm 序列解析、颜色、光标定位、TUI 渲染全交给 SwiftTerm 的 `TerminalView`（在 `TerminalView.swift` 里 alias 成 `STTerminalView`，以免和自己的视图重名）。
 

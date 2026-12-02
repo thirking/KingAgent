@@ -28,7 +28,6 @@ actor AgentBridge {
     private(set) var stopError: String?
     private var startingGeneration: UUID?
     private var missingResumeSession = false
-    private var launchedDefaults: Magpie.AgentDefaults?
     private var launchedModelID: String?
     private var launchedEffort: ThinkingEffort?
     private var codexDiagnostics: [String] = []
@@ -116,12 +115,10 @@ actor AgentBridge {
         resumeAnchor: String? = nil,
         modelID: String? = nil,
         effort: ThinkingEffort? = nil,
-        reloadMagpie: Bool = false,
         fork: AgentForkRequest? = nil,
         onEvent: @escaping @Sendable (RemoteAgentEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
-        let magpie = Magpie(ssh: ssh)
         var resumeSessionID = resumeSessionID
         var resumeAnchor = resumeAnchor
         var fork = fork
@@ -142,7 +139,6 @@ actor AgentBridge {
                 resumeAnchor = nil
             }
         }
-        var defaults: Magpie.AgentDefaults?
         if isRunning, fork != nil {
             // A pending fork must not keep talking to a session that was started blank.
             guard await stop() else {
@@ -151,13 +147,7 @@ actor AgentBridge {
             try Task.checkCancellation()
         }
         if isRunning {
-            let selectionChanged = modelID != launchedModelID || effort != launchedEffort
-            guard isPersistent, reloadMagpie || selectionChanged else { return }
-            let previousRun = generation
-            defaults = try? await magpie.agentDefaults(for: agentKind)
-            try checkRun(previousRun)
-            let defaultsChanged = defaults.map { $0 != launchedDefaults } ?? false
-            guard selectionChanged || defaultsChanged else { return }
+            guard isPersistent, modelID != launchedModelID || effort != launchedEffort else { return }
             resumeSessionID = resumeSessionID ?? sessionId
             guard await stop() else {
                 throw SSHError.processFailed("停止旧 Agent 失败，请重试停止")
@@ -172,10 +162,6 @@ actor AgentBridge {
             if startingGeneration == runID { startingGeneration = nil }
         }
         self.onEvent = onEvent
-        if defaults == nil {
-            defaults = try? await magpie.agentDefaults(for: agentKind)
-            try checkRun(runID)
-        }
         if let child = fork?.childSessionID, fork?.binding == .claudeFork, !child.isEmpty {
             sessionId = child
             expectedForkSessionID = child
@@ -188,20 +174,10 @@ actor AgentBridge {
                 : resumeSessionID.flatMap { $0.isEmpty ? nil : $0 }
         }
 
-        if modelID != nil, agentKind == .grok, defaults?.model.hasPrefix("magpie/") != true {
-            throw SSHError.processFailed("请先在远端 Magpie 的 Agent 页面连接 Grok Build 并选一个网关模型")
-        }
-        var claudeModel: String?
-        if modelID == nil, agentKind == .claude, resumeSessionID?.isEmpty == false {
-            let defaultModel = defaults.flatMap { $0.model.isEmpty ? nil : $0.model } ?? "default"
-            claudeModel = (try? await magpie.claudeLaunchModel()) ?? defaultModel
-            try checkRun(runID)
-        }
         let remoteCommand = try await buildLaunchCommand(
             resumeSessionID: resumeSessionID, resumeAnchor: resumeAnchor,
             forkChildSessionID: fork?.binding == .claudeFork ? fork?.childSessionID : nil,
-            modelID: modelID, effort: effort,
-            claudeModel: claudeModel, claudeDefaultEffort: defaults?.effort
+            modelID: modelID, effort: effort
         )
         try checkRun(runID)
         let cwd = resolveWorkdir(workdir)
@@ -230,7 +206,6 @@ actor AgentBridge {
         resetChains()
 
         attachIO(proc: proc, stdout: stdout.fileHandleForReading, stderr: stderr.fileHandleForReading)
-        launchedDefaults = defaults
         launchedModelID = modelID
         launchedEffort = effort
 
@@ -239,11 +214,10 @@ actor AgentBridge {
                 // Grok ACP `session/new` rejects relative cwd (`Path is not absolute: .`).
                 let absoluteCwd = try await grokAbsoluteCwd(cwd)
                 try checkRun(runID)
-                let selection = modelID.map { Magpie.AgentDefaults(model: "magpie/" + $0, effort: "") }
                 try await grokHandshake(
                     cwd: absoluteCwd, resumeSessionID: resumeSessionID,
                     forkSourceSessionID: fork?.binding == .grokFork ? fork?.sourceSessionID : nil,
-                    defaults: selection ?? defaults, effort: effort, generation: runID
+                    modelID: modelID, effort: effort, generation: runID
                 )
             } catch {
                 guard generation == runID else { throw CancellationError() }
@@ -436,7 +410,6 @@ actor AgentBridge {
         }
         failGrokPending(SSHError.processFailed("远程 Agent 进程已停止"))
         grokPromptRPCID = nil
-        launchedDefaults = nil
         launchedModelID = nil
         launchedEffort = nil
         let runID = remoteRunID
@@ -553,11 +526,10 @@ actor AgentBridge {
 
     private func buildLaunchCommand(
         resumeSessionID: String?, resumeAnchor: String?, forkChildSessionID: String?,
-        modelID: String?, effort: ThinkingEffort?,
-        claudeModel: String?, claudeDefaultEffort: String?
+        modelID: String?, effort: ThinkingEffort?
     ) async throws -> String {
         let kind = await ssh.shellKind
-        let selection = try await launchOptions(modelID: modelID, effort: effort, kind: kind)
+        let selection = try launchOptions(modelID: modelID, effort: effort, kind: kind)
         switch agentKind {
         case .claude:
             // `--forward-subagent-text` is what puts a subagent's own text/thinking on the
@@ -573,7 +545,7 @@ actor AgentBridge {
             let checkpoints = ShellQuoting.environmentPrefix(
                 "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true", kind: kind)
             var base = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --replay-user-messages --forward-subagent-text --permission-prompt-tool stdio"
-                + selection.arguments
+                + selection
             // Session ids are UUIDs — safe to interpolate without extra quoting.
             // `--fork-session` is documented to require `--resume` / `--continue` and leaves the
             // original session id unchanged. `--resume-session-at` (print mode) keeps the chain
@@ -590,11 +562,6 @@ actor AgentBridge {
                 } else {
                     base += " --resume \(resumeSessionID)"
                 }
-                let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
-                if let claudeModel { base += " --model \(quote(claudeModel))" }
-                if modelID == nil, effort == nil, let claudeDefaultEffort, !claudeDefaultEffort.isEmpty {
-                    base += " --effort \(quote(claudeDefaultEffort))"
-                }
             }
             // 对话回退：只加载到该 entry 为止，之后的消息（含模型记忆）不再进入上下文。
             // 依赖 `--resume`，没有它 CLI 直接报错。锚点取「目标用户消息之前最后一条 entry」，
@@ -607,13 +574,13 @@ actor AgentBridge {
             // `exec` is a POSIX shell builtin — PowerShell will reject it. It must sit
             // immediately before `claude`: `exec export …` would replace the shell with
             // the builtin and the CLI would never start, so the env prefix goes outside.
-            return checkpoints + selection.environment + (kind == .powershell ? base : "exec " + base)
+            return checkpoints + (kind == .powershell ? base : "exec " + base)
         case .grok:
             // Headless `grok --single` is non-interactive: `ask_user_question` fails
             // immediately. ACP stdio is the bidirectional path (questions, permissions).
             // `--no-leader` keeps this conversation off a TUI leader that may already
             // be running on the same host.
-            let grok = "grok --no-auto-update agent --always-approve --no-leader" + selection.arguments + " stdio"
+            let grok = "grok --no-auto-update agent --always-approve --no-leader" + selection + " stdio"
             return kind == .powershell ? grok : "exec " + grok
         case .codex:
             return kind == .powershell ? "powershell -NoLogo" : "bash --noprofile --norc"
@@ -623,65 +590,41 @@ actor AgentBridge {
     private func buildOneShotCommand(prompt: String, modelID: String?, effort: ThinkingEffort?) async throws -> String {
         let kind = await ssh.shellKind
         let q = kind == .powershell ? ShellQuoting.psQuote(prompt) : ShellQuoting.quote(prompt)
-        let selection = try await launchOptions(modelID: modelID, effort: effort, kind: kind)
+        let selection = try launchOptions(modelID: modelID, effort: effort, kind: kind)
         switch agentKind {
         case .claude:
-            return selection.environment + "claude -p --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
-                + selection.arguments + " -- " + q
+            return "claude -p --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions --forward-subagent-text"
+                + selection + " -- " + q
         case .grok:
-            return "grok --output-format streaming-json" + selection.arguments + " --single " + q
+            return "grok --output-format streaming-json" + selection + " --single " + q
         case .codex:
             // Without `--json`, exec writes only the final message to stdout and hides
             // command, patch, and MCP activity on stderr. The UI then looks like a model
             // that never calls tools.
-            return "codex exec --json --skip-git-repo-check" + selection.arguments + " -- " + q
+            return "codex exec --json --skip-git-repo-check" + selection + " -- " + q
         }
     }
 
     private func launchOptions(
         modelID: String?, effort: ThinkingEffort?, kind: RemoteShellKind
-    ) async throws -> (environment: String, arguments: String) {
+    ) throws -> String {
         guard effort?.isSupported(by: agentKind) != false else {
             throw SSHError.processFailed("\(agentKind.displayName) 不支持所选思考强度")
         }
+        guard modelID.map(AgentKind.isValidModelID) != false else {
+            throw SSHError.processFailed("模型 ID 无效，请重新选择模型")
+        }
         let quote = kind == .powershell ? ShellQuoting.psQuote : ShellQuoting.quote
-        var environment = ""
-        var arguments = ""
+        var arguments = modelID.map { " --model " + quote($0) } ?? ""
         if let effort {
             switch agentKind {
-            case .claude:
-                environment = ShellQuoting.environmentPrefix("CLAUDE_CODE_EFFORT_LEVEL=\(effort.rawValue)", kind: kind)
-                arguments = " --effort " + quote(effort.rawValue)
-            case .grok:
-                arguments = " --reasoning-effort " + quote(effort.rawValue)
+            case .claude, .grok:
+                arguments += " --effort " + quote(effort.rawValue)
             case .codex:
-                arguments = " -c " + quote("model_reasoning_effort=\"\(effort.rawValue)\"")
+                arguments += " -c " + quote("model_reasoning_effort=\"\(effort.rawValue)\"")
             }
         }
-        guard let id = modelID else { return (environment, arguments) }
-        if agentKind == .grok { return ("", arguments + " --model " + quote("magpie/" + id)) }
-        let magpie = Magpie(ssh: ssh)
-        let gateway = try await magpie.localGateway()
-        if agentKind == .claude {
-            let settings = try await magpie.claudeSettings(for: id, gateway: gateway)
-            environment += ShellQuoting.environmentPrefix(
-                "ANTHROPIC_BASE_URL=\(gateway.absoluteString)\nANTHROPIC_AUTH_TOKEN=magpie-claude\nANTHROPIC_API_KEY=",
-                kind: kind
-            )
-            if effort != nil, let capabilities = settings.env?.modelCapabilities {
-                environment += kind == .powershell
-                    ? "$env:CLAUDE_CODE_MODEL_CAPABILITIES = \(quote(capabilities)); "
-                    : "export CLAUDE_CODE_MODEL_CAPABILITIES=\(quote(capabilities)); "
-            }
-            return (environment, arguments + " --model " + quote(settings.model))
-        }
-        let base = gateway.appending(path: "v1").absoluteString
-        let catalog = gateway.appending(path: "v1/codex/models").absoluteString
-        let provider = """
-        model_providers.magpie={name="magpie",base_url="\(base)",model_catalog_url="\(catalog)",wire_api="responses",supports_websockets=false,experimental_bearer_token="magpie-codex",http_headers={"x-openai-actor-authorization"="magpie"}}
-        """
-        arguments += " -c " + quote("model_provider=\"magpie\"") + " -c " + quote(provider) + " --model " + quote(id)
-        return ("", arguments)
+        return arguments
     }
 
     // MARK: - Output handling
@@ -908,7 +851,7 @@ actor AgentBridge {
 
     private func grokHandshake(
         cwd: String, resumeSessionID: String?, forkSourceSessionID: String?,
-        defaults: Magpie.AgentDefaults?, effort: ThinkingEffort?, generation: UUID
+        modelID: String?, effort: ThinkingEffort?, generation: UUID
     ) async throws {
         grokRPCID = 1
         grokPromptRPCID = nil
@@ -922,6 +865,7 @@ actor AgentBridge {
         ], timeout: .seconds(45))
         try checkRun(generation)
         let modelState = (initResult["_meta"] as? [String: Any])?["modelState"] as? [String: Any]
+        let defaultModelID = modelState?["currentModelId"] as? String
         let models = modelState?["availableModels"] as? [[String: Any]] ?? []
         let methods = initResult["authMethods"] as? [[String: Any]] ?? []
         if methods.contains(where: { ($0["id"] as? String) == "cached_token" }) {
@@ -941,8 +885,9 @@ actor AgentBridge {
             let (newID, resumed) = try await forkGrokSession(
                 sourceSessionID: forkSourceSessionID, cwd: cwd, baseParams: params, generation: generation
             )
-            try await applyGrokDefaults(
-                defaults, effort: effort, models: models, resumed: resumed, sessionID: newID, generation: generation
+            try await applyGrokSelection(
+                modelID ?? defaultModelID, effort: effort, models: models,
+                session: resumed, sessionID: newID, generation: generation
             )
             emit(.system("会话已就绪 · 已从父会话分叉 · \(newID.prefix(8))"))
             return
@@ -958,8 +903,9 @@ actor AgentBridge {
                 if let result = try? await grokRPC(method, params: resumed, timeout: .seconds(45)) {
                     try checkRun(generation)
                     sessionId = resumeSessionID
-                    try await applyGrokDefaults(
-                        defaults, effort: effort, models: models, resumed: result, sessionID: resumeSessionID, generation: generation
+                    try await applyGrokSelection(
+                        modelID ?? defaultModelID, effort: effort, models: models,
+                        session: result, sessionID: resumeSessionID, generation: generation
                     )
                     return
                 }
@@ -975,22 +921,23 @@ actor AgentBridge {
             throw SSHError.processFailed("Grok ACP session/new 没有返回 sessionId")
         }
         sessionId = sid
-        try await applyGrokDefaults(
-            defaults, effort: effort, models: models, resumed: created, sessionID: sid, generation: generation
+        try await applyGrokSelection(
+            modelID, effort: effort, models: [],
+            session: created, sessionID: sid, generation: generation
         )
         emit(.system("会话已就绪 · \(sid.prefix(8))"))
     }
 
-    /// Grok 恢复会话时会保留原有选项，需显式同步 Magpie 当前的设置。
-    private func applyGrokDefaults(
-        _ defaults: Magpie.AgentDefaults?, effort: ThinkingEffort?, models: [[String: Any]],
-        resumed: [String: Any], sessionID: String, generation: UUID
+    /// Grok 恢复会话时可能沿用已保存的选项，需同步本次启动的选择。
+    private func applyGrokSelection(
+        _ modelID: String?, effort: ThinkingEffort?, models: [[String: Any]],
+        session: [String: Any], sessionID: String, generation: UUID
     ) async throws {
-        let state = resumed["models"] as? [String: Any]
+        let state = session["models"] as? [String: Any]
+        var options = session["configOptions"] as? [[String: Any]] ?? []
         let currentModel = state?["currentModelId"] as? String
-        var options = resumed["configOptions"] as? [[String: Any]] ?? []
-        var selectedModel = currentModel
-        if let model = defaults?.model, !model.isEmpty, model != currentModel {
+            ?? options.first { $0["id"] as? String == "model" }?["currentValue"] as? String
+        if let model = modelID, !model.isEmpty, model != currentModel {
             do {
                 let updated = try await grokRPC("session/set_config_option", params: [
                     "sessionId": sessionID, "configId": "model", "value": model,
@@ -1004,14 +951,14 @@ actor AgentBridge {
                 options = []
             }
             try checkRun(generation)
-            selectedModel = model
         }
-        contextWindow = GrokACP.contextWindow(fromSessionNew: resumed, modelID: selectedModel)
+        let selectedModel = modelID ?? currentModel
+        contextWindow = GrokACP.contextWindow(fromSessionNew: session, modelID: selectedModel)
         let option = options.first(where: { $0["id"] as? String == "reasoning_effort" })
         let choices = (option?["options"] as? [[String: Any]] ?? []).compactMap { $0["value"] as? String }
         let model = models.first { $0["modelId"] as? String == selectedModel }
         let modelDefault = (model?["_meta"] as? [String: Any])?["reasoningEffort"] as? String
-        let defaultEffort = [defaults?.effort, modelDefault].compactMap { $0 }.first { choices.contains($0) }
+        let defaultEffort = modelDefault.flatMap { choices.contains($0) ? $0 : nil }
         if let effort = effort?.rawValue ?? defaultEffort, option?["currentValue"] as? String != effort {
             _ = try await grokRPC("session/set_config_option", params: [
                 "sessionId": sessionID, "configId": "reasoning_effort", "value": effort,
@@ -1411,7 +1358,6 @@ actor AgentBridge {
         remoteRunID = nil
         isRunning = false
         isPersistent = false
-        launchedDefaults = nil
         launchedModelID = nil
         launchedEffort = nil
         grokPromptRPCID = nil

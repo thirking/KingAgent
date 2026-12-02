@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E smoke for KingAgent SSH path: ControlMaster, FS, Magpie, agent presence."""
+"""E2E smoke for KingAgent SSH path: ControlMaster, FS, native catalogs, agent presence."""
 from __future__ import annotations
 
 import json
@@ -8,13 +8,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from shlex import quote
 
 USER = os.environ.get("USER") or os.getlogin()
 HOST = "127.0.0.1"
 PORT = "22"
 IDENTITY = str(Path.home() / ".ssh" / "id_rsa")
 SOCK = f"/tmp/kingagent-e2e-{os.getpid()}.sock"
-REMOTE_CWD = str(Path.home() / "Source" / "KingAgent")
+REMOTE_CWD = str(Path(__file__).resolve().parents[1])
 
 
 def ssh_args(extra: list[str] | None = None) -> list[str]:
@@ -39,7 +40,7 @@ def run(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
 
 def remote(script: str, timeout: int = 30) -> str:
     """Run a shell script on remote via bash -lc (login PATH)."""
-    remote_cmd = "bash -lc " + "'" + script.replace("'", "'\\''") + "'"
+    remote_cmd = "bash -lc " + quote(script)
     proc = run(ssh_args([f"{USER}@{HOST}", remote_cmd]), timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(f"remote failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
@@ -71,23 +72,12 @@ def main() -> int:
         assert "REMOTE_OK" in out
 
         print("3) list project dir")
-        listing = remote(
-            "python3 -c 'import os; print(\";\".join(sorted(os.listdir(os.path.expanduser(\"~/Source/KingAgent\")))[:8]))'"
-        )
-        print("  ", listing.strip())
+        listing = remote(f"cd {quote(REMOTE_CWD)} && ls | head -n 8")
+        print("  ", listing.strip().replace("\n", " | "))
 
-        print("4) Magpie gateway and agent defaults")
-        status = remote(
-            'magpie_bin=$(command -v magpie) || magpie_bin=/Applications/magpie.app/Contents/MacOS/magpie; '
-            '"$magpie_bin" status --json'
-        )
-        assert json.loads(status)["running"], "请先在远端启动 Magpie"
-        for agent in ("claude", "grok", "codex"):
-            defaults = remote(
-                'magpie_bin=$(command -v magpie) || magpie_bin=/Applications/magpie.app/Contents/MacOS/magpie; '
-                f'"$magpie_bin" {agent} model'
-            )
-            assert " model " in defaults, defaults
+        print("4) native model catalogs")
+        assert isinstance(json.loads(remote("codex debug models"))["models"], list)
+        assert "Available models:" in remote("grok --no-auto-update models")
 
         print("5) agent binaries on PATH")
         agents = remote(
@@ -108,7 +98,7 @@ def main() -> int:
         print("7) claude headless tiny (may need auth)")
         try:
             agent_out = remote(
-                'cd ~/Source/KingAgent && claude -p "Reply with exactly: PONG" --output-format json --dangerously-skip-permissions',
+                f'cd {quote(REMOTE_CWD)} && claude -p "Reply with exactly: PONG" --output-format json --dangerously-skip-permissions',
                 timeout=90,
             )
             print("  ", agent_out[:300].replace("\n", " "))

@@ -957,7 +957,7 @@ struct ChatView: View {
             showModelPicker.toggle()
         } label: {
             HStack(spacing: 5) {
-                Text(session.chatModelID ?? "默认模型")
+                Text(session.chatModelNeedsSelection ? "请重新选择模型" : session.chatModelID ?? "默认模型")
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Image(systemName: "chevron.down")
@@ -973,7 +973,10 @@ struct ChatView: View {
         .disabled(agentRunning || session.isPreparingConversation)
         .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
             if let conversationID = session.selectedConversationID {
-                ChatModelPicker(ssh: session.ssh, agent: session.chatAgentKind, selection: session.chatModelID, query: $modelQuery) { id in
+                ChatModelPicker(
+                    ssh: session.ssh, workdir: session.remotePath, agent: session.chatAgentKind,
+                    selection: session.chatModelID, needsSelection: session.chatModelNeedsSelection, query: $modelQuery
+                ) { id in
                     session.selectChatModel(id, for: conversationID)
                     showModelPicker = false
                 }
@@ -997,11 +1000,13 @@ struct ChatView: View {
         .help("设置此对话的思考强度")
         .accessibilityLabel("思考强度")
         .accessibilityValue(session.chatThinkingEffort?.title ?? "默认")
-        .disabled(agentRunning || session.isPreparingConversation)
+        .disabled(agentRunning || session.isPreparingConversation || session.chatModelNeedsSelection)
         .popover(isPresented: $showEffortPicker, arrowEdge: .bottom) {
             if let conversationID = session.selectedConversationID {
-                ChatEffortPicker(ssh: session.ssh, agent: session.chatAgentKind, modelID: session.chatModelID,
-                                 selection: session.chatThinkingEffort) { effort in
+                ChatEffortPicker(
+                    ssh: session.ssh, workdir: session.remotePath, agent: session.chatAgentKind,
+                    modelID: session.chatModelID, selection: session.chatThinkingEffort
+                ) { effort in
                     session.selectThinkingEffort(effort, for: conversationID)
                     showEffortPicker = false
                 }
@@ -1061,31 +1066,45 @@ struct ChatView: View {
 
 private struct ChatModelPicker: View {
     let ssh: SSHClient?
+    let workdir: String
     let agent: AgentKind
     let selection: String?
+    let needsSelection: Bool
     @Binding var query: String
     let choose: (String?) -> Void
 
-    @State private var models: [Magpie.Model] = []
+    @State private var models: [AgentModelCatalog.Model] = []
     @State private var isLoading = true
     @State private var error: String?
 
-    private var matches: [Magpie.Model] {
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return models }
-        return models.filter { $0.id.localizedCaseInsensitiveContains(text) || $0.title.localizedCaseInsensitiveContains(text) }
+    private var modelID: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var matches: [AgentModelCatalog.Model] {
+        guard !modelID.isEmpty else { return models }
+        return models.filter {
+            $0.id.localizedCaseInsensitiveContains(modelID) || $0.title.localizedCaseInsensitiveContains(modelID)
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField("搜索 Magpie 模型", text: $query)
+            TextField("搜索模型或输入模型 ID", text: $query)
                 .textFieldStyle(.roundedBorder)
 
+            if needsSelection {
+                Text("旧模型 ID 无法自动迁移，请重新选择。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             row("使用默认模型", id: nil)
+            if AgentKind.isValidModelID(modelID), !models.contains(where: { $0.id == modelID }),
+               !(agent == .claude && modelID == "default") {
+                row("使用自定义模型", id: modelID)
+            }
             Divider()
             Group {
                 if isLoading {
-                    ProgressView("正在加载 Magpie 模型…")
+                    ProgressView("正在加载模型…")
                         .controlSize(.small)
                 } else if let error {
                     Text(error)
@@ -1093,7 +1112,7 @@ private struct ChatModelPicker: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 } else if matches.isEmpty {
-                    Text(models.isEmpty ? "Magpie 暂无可选模型" : "没有匹配的模型")
+                    Text(models.isEmpty ? "暂无可选模型" : "没有匹配的模型")
                         .foregroundStyle(.secondary)
                 } else {
                     ScrollView {
@@ -1114,7 +1133,7 @@ private struct ChatModelPicker: View {
                 return
             }
             do {
-                models = try await Magpie(ssh: ssh).models(for: agent)
+                models = try await AgentModelCatalog(ssh: ssh, workdir: workdir).models(for: agent)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -1136,7 +1155,7 @@ private struct ChatModelPicker: View {
                 }
                 .lineLimit(1)
                 Spacer()
-                if selection == id {
+                if !needsSelection && selection == id {
                     Image(systemName: "checkmark")
                         .foregroundStyle(Color.accentColor)
                 }
@@ -1150,35 +1169,33 @@ private struct ChatModelPicker: View {
 
 private struct ChatEffortPicker: View {
     let ssh: SSHClient?
+    let workdir: String
     let agent: AgentKind
     let modelID: String?
     let selection: ThinkingEffort?
     let choose: (ThinkingEffort?) -> Void
 
     @State private var efforts: [ThinkingEffort]?
-    @State private var isLoading = true
-    @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             row("使用默认强度", effort: nil)
             Divider()
             Group {
-                if isLoading {
-                    ProgressView("正在读取思考档位…")
-                        .controlSize(.small)
-                } else if let error {
-                    Text(error)
-                        .foregroundStyle(.secondary)
-                } else if let efforts, !efforts.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 3) {
-                            ForEach(efforts, id: \.self) { effort in row(effort.title, effort: effort) }
+                if let efforts {
+                    if efforts.isEmpty {
+                        Text("此模型没有可选档位")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 3) {
+                                ForEach(efforts, id: \.self) { effort in row(effort.title, effort: effort) }
+                            }
                         }
                     }
                 } else {
-                    Text(efforts == nil ? "Magpie 暂无此模型的档位信息" : "此模型没有可选档位")
-                        .foregroundStyle(.secondary)
+                    ProgressView("正在读取思考档位…")
+                        .controlSize(.small)
                 }
             }
             .frame(height: 222, alignment: .topLeading)
@@ -1186,15 +1203,10 @@ private struct ChatEffortPicker: View {
         .padding(12)
         .frame(width: 245, alignment: .leading)
         .task {
-            defer { isLoading = false }
-            guard let ssh else {
-                error = "请先连接远端主机"
-                return
-            }
-            do {
-                efforts = try await Magpie(ssh: ssh).thinkingEfforts(for: agent, modelID: modelID)
-            } catch {
-                self.error = error.localizedDescription
+            if let ssh {
+                efforts = await AgentModelCatalog(ssh: ssh, workdir: workdir).thinkingEfforts(for: agent, modelID: modelID)
+            } else {
+                efforts = []
             }
         }
     }

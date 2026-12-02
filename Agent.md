@@ -1,6 +1,6 @@
 # Agent.md
 
-KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，在图形界面里驱动远端已安装的编码 Agent CLI（claude / grok / codex）。远端 Magpie 提供模型目录、供应商和推理设置。聊天模型和思考强度按对话选择。
+KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，在图形界面里驱动远端已安装的编码 Agent CLI（claude / grok / codex）。聊天模型和思考强度按对话选择，由远端 Agent CLI 解析。
 
 ## 构建与运行
 
@@ -23,7 +23,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 - `Services/SSHClient.swift` — actor，ControlMaster 多路复用 + `wrap()` 命令拼装
 - `Services/AgentBridge.swift` — actor，拉起远端 Agent 进程并解析流式事件
 - `Services/RemoteFS.swift` — 远端文件读写
-- `Services/Magpie.swift` — 读取远端 Magpie 的模型目录、Agent 默认项和网关地址
+- `Services/AgentModelCatalog.swift` — 读取远端 Agent 的模型目录和思考档位
 - `Support/ShellQuoting.swift` — 引号、`cd` 前缀、PATH 前缀、ANSI 剥离
 
 ## 数据模型
@@ -42,7 +42,7 @@ KingAgent 是 SwiftUI macOS 桌面应用：用系统 ssh 连接远端主机，�
 
 **新增 `SessionController` 的 `@Published` 字段要同步四处**：属性声明、`ConversationWorkspace` 字段、`captureWorkspace()`、`applyWorkspace()`。漏掉任何一处，切换对话时该状态会静默丢失。（`ssh` 是例外，它由 `hostSSH` 单独管理。）
 
-**模型目录和思考档位由 Magpie 提供。** `ConversationItem` 保存对话选择，换模型时清除对话的思考档位。Claude Code / Grok Build 切换时重启并恢复会话，Codex 用单次启动参数。Grok 通过 Magpie 注册的 `magpie/<id>` 和 ACP 切换。Claude Code 和 Codex 的显式选择在 CLI 进程内指定 Magpie 网关。自动提交摘要走同机 Magpie 网关。
+**模型和思考强度按对话保存。** `ConversationItem` 保存选择，换模型时清除思考档位。Codex 和 Grok Build 使用各自的 CLI 目录，Claude Code 使用官方别名和已有网关缓存。Claude Code 和 Grok Build 切换后恢复会话，Grok 通过 ACP 同步模型 ID，Codex 将选择传给 `exec`。Magpie 可用于配置远端 CLI，KingAgent 列出和启动模型均无需 Magpie。
 
 **线程模型：** `SSHClient` / `AgentBridge` 是 actor，`SessionController` / `HostStore` / `TerminalSession` 是 `@MainActor`。跨边界改 UI 状态走 `Task { @MainActor in ... }`。
 

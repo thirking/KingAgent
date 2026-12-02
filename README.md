@@ -1,12 +1,12 @@
 # KingAgent
 
-Swift 原生 macOS Agent Desktop：通过 SSH 连接远程项目，在图形界面里驱动远程编码 Agent（Claude Code / Grok Build / Codex）。远端 Magpie 提供模型目录、供应商和推理配置，聊天区可为每个对话选择模型和思考强度。
+Swift 原生 macOS Agent Desktop：通过 SSH 连接远程项目，在图形界面里驱动远程编码 Agent（Claude Code / Grok Build / Codex）。聊天区可按对话选择远端 CLI 的模型和思考强度。
 
 ## 功能
 
 - **SSH 连接管理**：主机列表、密钥认证、ControlMaster 多路复用
 - **Agent 聊天**：托管远程 CLI Agent，展示回复与工具调用
-- **Magpie 模型** 在聊天区按对话切换，网关也用于自动生成 Git 提交信息
+- **模型与思考强度** 可按对话切换，支持 CLI 默认值和自定义模型 ID
 - **远程文件**：目录浏览 + 简易编辑器（读/写）
 - **内置终端**：`ssh -tt` PTY 会话
 
@@ -20,7 +20,7 @@ KingAgent (SwiftUI)
     ├─ AgentBridge ─────────────┼──► claude -p --stream-json
     │                           ├──► grok agent stdio
     │                           └──► codex exec
-    ├─ Magpie ──────────────────► 提供聊天模型目录、推理路由和提交摘要
+    ├─ AgentModelCatalog ───────► 读取各 Agent 的原生模型目录
     ├─ RemoteFS ────────────────► 远程文件读写
     └─ TerminalSession ─────────► ssh -tt + openpty
 ```
@@ -68,15 +68,15 @@ open Package.swift
 4. 在聊天输入区旁选择模型和思考强度，再发送任务
 5. 顶栏「远程文件」打开目录浏览和编辑器，「终端」展开内置终端
 
-## Magpie 接入
+## 模型与思考强度
 
-1. 在运行 Agent 的远端主机上，用同一 SSH 账号安装并启动 Magpie。无桌面的主机可以运行 `magpie serve`。确认 SSH 会话可以执行 `magpie status`。
-2. 在 Magpie 添加供应商。有自定义渠道时，可在 Magpie 录入或从已有 CLI 配置导入。使用 Grok Build 时，先在 Magpie 的 Agent 页面连接 Grok Build，并选择一个网关模型以注册目录。[Magpie 快速上手](https://usemagpie.ai/docs/zh/start)
-3. 多台主机可以通过各自的 Magpie 使用同一个共享网关。每台主机上的 Magpie 负责配置该主机的 Agent。[远程 Magpie](https://usemagpie.ai/docs/remote)
+Codex 通过 `codex debug models` 提供模型和档位，Grok Build 通过 `grok models` 提供模型。Claude Code 提供官方别名，KingAgent 也会读取远端 Claude Code 已有的网关模型缓存。列表之外的模型可手动输入完整 ID。
 
-聊天区从 Magpie 读取对应 Agent 的可选模型和各模型的思考档位。选择按对话保存，从下一条消息生效，`/effort` 可打开思考强度菜单。切换模型会恢复默认强度。Claude Code 和 Grok Build 切换后恢复原会话，Codex 每次启动时传入所选模型和档位。
+选择按对话保存，从下一条消息生效。`/effort` 可打开思考强度菜单，换模型会恢复默认强度。Claude Code 和 Grok Build 切换后恢复原会话，Codex 每次启动时传入所选模型和档位。
 
-Git 提交信息留空时，KingAgent 用当前 Agent 在 Magpie 选择的网关模型生成一行中文摘要。自动生成需要远端 Magpie 网关和 `curl`（Windows 为 `curl.exe`）。也可以手动填写提交信息。
+Magpie 可用于配置远端 Agent。KingAgent 直接使用 Agent CLI，列出和启动模型均无需 Magpie。若之前依赖 KingAgent 自动设置网关，请改在对应 CLI 中配置网关。Claude Code 的网关发现可能过滤掉 ID 中不含 `claude` 或 `anthropic` 的模型，可以手动输入完整 ID。
+
+Git 提交需要填写提交信息。
 
 ## 安全说明
 
@@ -91,7 +91,7 @@ Git 提交信息留空时，KingAgent 用当前 Agent 在 Magpie 选择的网关
 python3 scripts/verify_agent_stop.py
 ```
 
-覆盖进程和子进程终止、迟到输出隔离、停止后重发、启动中取消、停止失败重试、切换对话、状态目录权限，以及 Magpie 模型与思考强度切换和提交信息生成。测试使用独立的应用数据目录，不读写现有聊天记录。
+覆盖进程和子进程终止、迟到输出隔离、停止后重发、启动中取消、停止失败重试、切换对话、状态目录权限，以及原生模型目录、启动参数和思考强度切换。测试使用独立的应用数据目录，不读写现有聊天记录。
 
 Unix 端同时按进程树和继承的运行标识清理脱离进程组的工具；Windows 端使用 Job Object 管理工具子进程。Windows 原生回归可在目标主机的仓库目录执行 `python scripts/tests/verify_remote_agent_process.py`，macOS 上会跳过该项。
 
@@ -286,7 +286,7 @@ Sources/KingAgent/
   KingAgentApp.swift
   AppModel.swift
   Models/          # HostProfile / Chat / FS 模型
-  Services/        # SSH、AgentBridge、RemoteFS、Magpie、Terminal、UpdateChecker
+  Services/        # SSH、AgentBridge、RemoteFS、AgentModelCatalog、Terminal、UpdateChecker
   Views/           # SwiftUI 界面
   Support/         # Shell 引用、ANSI 处理
 ```
