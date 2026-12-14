@@ -178,10 +178,13 @@ jobs:
         run: |
           set -euo pipefail
           publish_appcast() {
-            local repo="$1" release_id
+            local repo="$1" meta release_id is_prerelease
             gh release upload "$TAG" dist/appcast.json --repo "$repo" --clobber
-            release_id="$(gh release view "$TAG" --repo "$repo" --json databaseId --jq .databaseId)"
-            gh api --method PATCH "repos/${repo}/releases/${release_id}" -f make_latest=legacy --silent
+            meta="$(gh release view "$TAG" --repo "$repo" --json databaseId,isPrerelease --jq '[.databaseId, .isPrerelease] | @tsv')"
+            IFS=$'\t' read -r release_id is_prerelease <<< "$meta"
+            if [[ "$is_prerelease" == "false" ]]; then
+              gh api --method PATCH "repos/${repo}/releases/${release_id}" -f make_latest=true --silent
+            fi
           }
           publish_appcast "$GITHUB_REPOSITORY"
           if [[ -n "$PUBLIC_REPO" ]]; then
