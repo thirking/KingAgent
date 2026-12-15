@@ -1168,14 +1168,21 @@ private struct ChatModelPicker: View {
         .padding(12)
         .frame(width: 350, alignment: .leading)
         .task {
-            defer { isLoading = false }
+            defer {
+                if !Task.isCancelled { isLoading = false }
+            }
             guard let ssh else {
                 error = "请先连接远端主机"
                 return
             }
             do {
-                models = try await AgentModelCatalog(ssh: ssh, workdir: workdir).models(for: agent)
+                let loaded = try await AgentModelCatalog(ssh: ssh, workdir: workdir).models(for: agent)
+                guard !Task.isCancelled else { return }
+                models = loaded
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -1286,7 +1293,9 @@ private struct ChatEffortPicker: View {
         .frame(width: 245, alignment: .leading)
         .task {
             if let ssh {
-                efforts = await AgentModelCatalog(ssh: ssh, workdir: workdir).thinkingEfforts(for: agent, modelID: modelID)
+                let loaded = await AgentModelCatalog(ssh: ssh, workdir: workdir).thinkingEfforts(for: agent, modelID: modelID)
+                guard !Task.isCancelled else { return }
+                efforts = loaded
             } else {
                 efforts = []
             }
