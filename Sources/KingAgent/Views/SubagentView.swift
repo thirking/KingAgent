@@ -277,7 +277,7 @@ private struct SubagentDetailView: View {
 
         for message in run.messages {
             // Within one message the thinking precedes the text it explains.
-            if !message.thinking.isEmpty {
+            if ThinkingSummary.hasContent(message.thinking) {
                 pendingThinking.append(message.thinking)
             }
             if !message.text.isEmpty {
@@ -330,41 +330,23 @@ private struct SubagentDetailView: View {
     }
 }
 
-/// Collapsed by default: a subagent's reasoning is worth keeping, not worth scrolling past.
+/// Non-expandable single-line thinking summary for a subagent's reasoning.
 private struct ThinkingBlock: View {
     let text: String
-    @State private var isExpanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11))
-                Text("思考过程")
-                    .font(.callout)
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9))
-            }
-            .foregroundStyle(.tertiary)
-            .contentShape(Rectangle())
-            .onTapGesture { isExpanded.toggle() }
-
-            if isExpanded {
-                ScrollView(.vertical) {
-                    Text(text)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                // Without this the block stays height-flexible and the enclosing stack splits
-                // the height with it, clipping the text.
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxHeight: 220, alignment: .top)
-                .padding(.all, 6)
-                .background(Color.secondary.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
+        let summary = ThinkingSummary.extract(text)
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11))
+            Text(verbatim: summary ?? "思考过程")
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(.tertiary)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(summary.map { "思考过程：\($0)" } ?? "思考过程")
     }
 }

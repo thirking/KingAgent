@@ -336,6 +336,7 @@ struct AgentStopHarness {
         try await verifyClaudeUnrecognizedModel(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyPrematureDoneReopens(ssh: ssh, profile: profile, fixture: fixture)
         verifyClaudeNoticeParsing()
+        verifyThinkingSummary()
         try await verifySwitchWhileStarting(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyRestartAfterStopFailure(ssh: ssh, profile: profile, fixture: fixture)
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
@@ -989,6 +990,128 @@ struct AgentStopHarness {
         precondition(AgentNotice.looksLikeNotice("Error: \(notice)"))
         precondition(!AgentNotice.looksLikeNotice("我在正文里提到 [claude-code:unrecognized_model] 只是引用"))
         print("PASS: result 中的未识别模型诊断不会被解析成回合失败")
+    }
+
+    static func verifyThinkingSummary() {
+        // 空串、纯空白、纯 Markdown 装饰符号
+        precondition(!ThinkingSummary.hasContent(""))
+        precondition(!ThinkingSummary.hasContent("   \n\t\r\n  "))
+        precondition(ThinkingSummary.extract("") == nil)
+        precondition(ThinkingSummary.extract("   \n\t\r\n  ") == nil)
+        precondition(ThinkingSummary.hasContent("**"))
+        precondition(ThinkingSummary.extract("**") == nil)
+        precondition(ThinkingSummary.extract("### ") == nil)
+        precondition(ThinkingSummary.extract("## ###") == nil)
+        precondition(ThinkingSummary.extract("## C# 编译器") == "C# 编译器")
+        precondition(ThinkingSummary.extract("---\n***\n___") == nil)
+        precondition(ThinkingSummary.extract("> - [ ] ") == nil)
+        precondition(ThinkingSummary.extract("```swift\n```") == nil)
+
+        // 单行普通文本与空白折叠
+        precondition(
+            ThinkingSummary.extract("  用户想查看   当前项目的状态 \n") == "用户想查看 当前项目的状态"
+        )
+
+        // 行内 Markdown 剥离 + 保留代码标识符下划线、算术/通配星号与普通方括号
+        precondition(
+            ThinkingSummary.extract(
+                "正在 **检查 `ChatView.swift`**、[`SubagentView`](Views/SubagentView.swift)、`__init__.py`、`transcripts/*.json` 与 parent_tool_use_id，保留 2 * 3、2 ** 3 和 array[0]"
+            ) == "正在 检查 ChatView.swift、SubagentView、__init__.py、transcripts/*.json 与 parent_tool_use_id，保留 2 * 3、2 ** 3 和 array[0]"
+        )
+        precondition(
+            ThinkingSummary.extract("***重点*** ~~旧方案~~ __强调__ *斜体* _备注_") == "重点 旧方案 强调 斜体 备注"
+        )
+        precondition(
+            ThinkingSummary.extract("1.3.0 发布说明与 -10 像素偏移") == "1.3.0 发布说明与 -10 像素偏移"
+        )
+
+        // 多行 Markdown：标题、引用、列表、任务项与代码围栏
+        let markdownWithHeading = """
+        ## 分析当前实现 ##
+
+        > - [x] 移除 `ThinkingActivityRow` 的展开箭头
+        > - [ ] 同步处理 `SubagentView`
+
+        ```swift
+        struct ThinkingActivityRow: View {}
+        ```
+        """
+        precondition(ThinkingSummary.extract(markdownWithHeading) == "分析当前实现")
+
+        let listWithoutHeading = """
+        > - [x] 移除 `chevron.right`
+        > 1. 保留 `transcripts/<uuid>.json` 格式
+        """
+        precondition(
+            ThinkingSummary.extract(listWithoutHeading) == "移除 chevron.right 保留 transcripts/<uuid>.json 格式"
+        )
+
+        // 仅含代码围栏时回退到首个有效代码行
+        let codeOnly = """
+        ```swift
+        // inspect ThinkingActivityRow
+        let x = 1
+        ```
+        """
+        precondition(ThinkingSummary.extract(codeOnly) == "// inspect ThinkingActivityRow")
+
+        // Codex 多段粗体标题 reasoning summary：优先取最新粗体标题
+        let codexMultiSection = """
+        **Inspecting the codebase**
+
+        Found `ThinkingActivityRow` in `ChatView.swift`.
+
+        **Designing summary extraction**
+
+        Strip markdown markers and render a single line.
+        """
+        precondition(ThinkingSummary.extract(codexMultiSection) == "Designing summary extraction")
+
+        let codexConsecutiveHeadings = """
+        **Inspecting the codebase**
+        **Designing summary extraction**
+        """
+        precondition(ThinkingSummary.extract(codexConsecutiveHeadings) == "Designing summary extraction")
+
+        // 标题后已推进到多段正文时，跟踪最新一段正文而非停留在旧标题
+        let progressedPastHeading = """
+        **排查思路**
+
+        第一步检查 ChatView.swift。
+
+        第二步检查 SubagentView.swift 并补上纯函数测试。
+        """
+        precondition(
+            ThinkingSummary.extract(progressedPastHeading) == "第二步检查 SubagentView.swift 并补上纯函数测试。"
+        )
+
+        // Claude 多段流式思考与未闭合装饰符
+        let claudeStreaming = """
+        第一段分析用户需求。
+
+        第二段正在 **检查 `ThinkingActivity
+        """
+        precondition(ThinkingSummary.extract(claudeStreaming) == "第二段正在 检查 ThinkingActivity")
+
+        let streamingTrailingMarkers = """
+        **Inspecting the codebase**
+
+        Found `ThinkingActivityRow`.
+
+        **
+        """
+        precondition(ThinkingSummary.extract(streamingTrailingMarkers) == "Inspecting the codebase")
+
+        // 超长单行截断：严格单行且长度不超限
+        let longText = String(repeating: "验证超长思考摘要截断行为 ", count: 30)
+        let truncated = ThinkingSummary.extract(longText, maxLength: 60)
+        precondition(truncated != nil)
+        precondition(truncated!.count <= 60, "截断后长度不应超过上限")
+        precondition(truncated!.hasSuffix("…"), "截断结果应以省略号结尾")
+        precondition(!truncated!.contains("\n"), "摘要必须是严格单行")
+        precondition(!truncated!.hasSuffix(" …"), "省略号前不应残留空白")
+
+        print("PASS: ThinkingSummary 摘要提取覆盖空白、Markdown、流式分段与超长截断")
     }
 
     @MainActor

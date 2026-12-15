@@ -22,7 +22,10 @@ def main():
     sources += sorted(p for p in (source_root / "Services").glob("*.swift")
                       if p.name not in {"SSHClient.swift", "UpdateChecker.swift"})
     sources += [source_root / p for p in [
-        "AppModel.swift", "Support/ShellQuoting.swift", "Support/ImagePayload.swift",
+        "AppModel.swift",
+        "Support/ShellQuoting.swift",
+        "Support/ImagePayload.swift",
+        "Support/ThinkingSummary.swift",
     ]]
     with tempfile.TemporaryDirectory(prefix="kingagent-stop-test-") as directory:
         binary = Path(directory) / "verify-stop"
