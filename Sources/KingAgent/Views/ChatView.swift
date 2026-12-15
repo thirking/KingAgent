@@ -1560,7 +1560,7 @@ private struct TranscriptRows: View, Equatable {
                     let base = messages.reduce(CGFloat(24)) { partial, message in
                         partial + estimateBlock(message) + 12
                     }
-                    // 进行中多一行收起的「思考中…」。按正文字数估会把还没展开的思考算得太高。
+                    // 进行中多一行单行思考摘要。按思考原文长度估会把单行摘要算得太高。
                     return running ? base + 32 : base
                 }
                 let conclusion = messages.last(where: { !$0.text.isEmpty })?.text ?? ""
@@ -2178,7 +2178,7 @@ struct AgentTurnBubble: View, Equatable {
         case tip(ChatMessage)
     }
 
-    /// 工具调用跨消息合并。思考不进这些段落：进行中另有一行「思考中…」，
+    /// 工具调用跨消息合并。思考不进这些段落：进行中另有一行单行思考摘要，
     /// 回合结束后不再画，定稿正文里不留推理。
     private var sections: [Section] {
         var out: [Section] = []
@@ -2529,73 +2529,37 @@ private struct ElapsedHeader: View {
     }
 }
 
-/// 进行中的思考有没有值得占一行的正文。纯空白不算。
-private enum ThinkingActivity {
-    static func hasContent(_ text: String) -> Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-}
-
-/// 「已处理」下面的思考行，样子对齐工具调用：默认收起，点开才看流式正文。
+/// 「已处理」下面的思考行，样式对齐工具调用，不可展开，直接在单行展示当前思考摘要。
 /// 只在回合进行中挂上；定稿后调用方不再创建它，历史里不留思考。
 /// 还没有正文时整体高度是 0，不把下面的工具调用顶开。
 private struct ThinkingActivityRow: View {
     @ObservedObject var source: LiveThinkingSource
     /// 下面还有过程内容时留出一行间距。结案陈词在过程区外面，自己另有间距。
     var trailingGap: Bool
-    @State private var isExpanded = false
-    /// 展开过一次之后留着正文，收起是裁高度而不是拆掉，避免宽度跟着抖。
-    @State private var holdsDetail = false
-    /// 新一段思考开始时源会先被清空。留住上一段，行不会闪一下。
-    @State private var held = ""
-
-    private static let expandAnimation = Animation.easeInOut(duration: 0.22)
-    private static let tailID = "thinking-tail"
-    private static let maxDetailHeight: CGFloat = 220
-
-    private var displayText: String {
-        ThinkingActivity.hasContent(source.text) ? source.text : held
-    }
+    /// 新一段思考开始时源会先被清空（或只到达起始 Markdown 符号）。留住上一段摘要，行不会闪一下。
+    @State private var heldSummary: String? = nil
 
     var body: some View {
-        Group {
-            if ThinkingActivity.hasContent(displayText) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12))
-                        Text("思考中…")
-                            .font(.body)
-                        ProgressView()
-                            .controlSize(.mini)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10))
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    }
-                    .foregroundStyle(.tertiary)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if !isExpanded { holdsDetail = true }
-                        withAnimation(Self.expandAnimation) {
-                            isExpanded.toggle()
-                        }
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("思考中")
-                    .help(isExpanded ? "收起思考" : "展开思考")
-                    .zIndex(1)
+        let currentSummary = ThinkingSummary.extract(source.text)
+        let summary = currentSummary ?? heldSummary
+        let isVisible = summary != nil || ThinkingSummary.hasContent(source.text)
 
-                    Group {
-                        if holdsDetail {
-                            detail(displayText)
-                                .padding(.top, 8)
-                                .transition(.identity)
-                                .transaction { $0.disablesAnimations = true }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .clipReveal(isExpanded: isExpanded)
+        Group {
+            if isVisible {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12))
+                    Text(verbatim: summary ?? "思考中…")
+                        .font(.body)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    ProgressView()
+                        .controlSize(.mini)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(.tertiary)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(summary.map { "思考中：\($0)" } ?? "思考中")
                 .padding(.bottom, trailingGap ? 16 : 0)
             } else {
                 // 还没有思考时留在栈里接收后续片段，但不占高度，避免把工具调用顶开。
@@ -2605,68 +2569,16 @@ private struct ThinkingActivityRow: View {
                     .allowsHitTesting(false)
             }
         }
-        .onChange(of: source.text) { _, new in
-            if ThinkingActivity.hasContent(new) { held = new }
+        .onChange(of: currentSummary) { _, next in
+            if let next, heldSummary != next {
+                heldSummary = next
+            }
         }
         .onAppear {
-            if held.isEmpty, ThinkingActivity.hasContent(source.text) { held = source.text }
-        }
-    }
-
-    /// 实心底，不跟周围的正文混在一起。短的跟着内容长，超过 `maxDetailHeight` 才在内部滚。
-    /// 外层只给 `maxHeight` 时滚动视图会被裁切、滚不起来，所以超长时改成固定高度。
-    private func detail(_ text: String) -> some View {
-        let scrolls = Self.needsScroll(text)
-        return ScrollViewReader { proxy in
-            let scroller = ScrollView(.vertical) {
-                Text(verbatim: text)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                Color.clear
-                    .frame(height: 1)
-                    .id(Self.tailID)
-            }
-            Group {
-                if scrolls {
-                    scroller
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .frame(height: Self.maxDetailHeight, alignment: .top)
-                        .scrollIndicators(.visible)
-                } else {
-                    scroller
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, maxHeight: Self.maxDetailHeight, alignment: .top)
-                        .scrollIndicators(.hidden)
-                }
-            }
-            .padding(6)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .textBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.primary.opacity(0.2), lineWidth: 1)
-            )
-            .onChange(of: text) { _, _ in
-                guard isExpanded else { return }
-                proxy.scrollTo(Self.tailID, anchor: .bottom)
-            }
-            .onAppear {
-                proxy.scrollTo(Self.tailID, anchor: .bottom)
+            if heldSummary == nil, let currentSummary {
+                heldSummary = currentSummary
             }
         }
-    }
-
-    /// 等宽 caption 大约 15pt 一行，这一列大约 90 字折行。先按字符串估，展开时不再量一次几何。
-    private static func needsScroll(_ text: String) -> Bool {
-        let breaks = text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
-        let wrapped = text.count / 90
-        return CGFloat(breaks + wrapped + 1) * 15 + 16 > maxDetailHeight
     }
 }
 
