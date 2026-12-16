@@ -70,11 +70,11 @@ open Package.swift
 
 ## 模型与思考强度
 
-Codex 通过 `codex debug models` 提供模型和档位，Grok Build 通过 `grok models` 提供模型。Claude Code 提供官方别名，KingAgent 也会读取远端 Claude Code 已有的网关模型缓存。列表之外的模型可手动输入完整 ID。
+Codex 通过 `codex debug models` 提供模型和档位，Grok Build 通过 `grok models` 提供模型。Claude Code 通过原生 `stream-json` `initialize` 控制握手探测模型目录，探测失败或结果为空时降级为官方别名与远端已有的网关模型缓存。列表之外的模型可手动输入完整 ID。
 
 选择按对话保存，从下一条消息生效。`/effort` 可打开思考强度菜单，换模型会恢复默认强度。Claude Code 和 Grok Build 切换后恢复原会话，Codex 每次启动时传入所选模型和档位。
 
-Magpie 可用于配置远端 Agent。KingAgent 直接使用 Agent CLI，列出和启动模型均无需 Magpie。若之前依赖 KingAgent 自动设置网关，请改在对应 CLI 中配置网关。Claude Code 的网关发现可能过滤掉 ID 中不含 `claude` 或 `anthropic` 的模型，可以手动输入完整 ID。
+Magpie 可用于配置远端 Agent。KingAgent 直接使用 Agent CLI，列出和启动模型均无需 Magpie。若之前依赖 KingAgent 自动设置网关，请改在对应 CLI 中配置网关。降级读取网关模型缓存时若部分模型未出现在列表中，仍可手动输入完整 ID。
 
 Git 提交需要填写提交信息。
 

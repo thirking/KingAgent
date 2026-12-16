@@ -506,21 +506,26 @@ actor SSHClient {
 
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         var timedOut = false
-        while process.isRunning {
-            if let deadline, Date() >= deadline {
-                timedOut = true
-                process.terminate()
-                let killAfter = Date().addingTimeInterval(1)
-                while process.isRunning, Date() < killAfter {
-                    try await Task.sleep(nanoseconds: 50_000_000)
+        do {
+            while process.isRunning {
+                if let deadline, Date() >= deadline {
+                    timedOut = true
+                    process.terminate()
+                    let killAfter = Date().addingTimeInterval(1)
+                    while process.isRunning, Date() < killAfter {
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                    while process.isRunning {
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    break
                 }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                while process.isRunning {
-                    try await Task.sleep(nanoseconds: 20_000_000)
-                }
-                break
+                try await Task.sleep(nanoseconds: 50_000_000)
             }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        } catch is CancellationError {
+            killIfRunning(process)
+            throw CancellationError()
         }
         _ = await outTask.value
         _ = await errTask.value

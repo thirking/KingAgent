@@ -14,6 +14,12 @@ enum SSHError: Error {
     case commandFailed(exit: Int32, stderr: String)
 }
 
+private final class HarnessPipeDrain: @unchecked Sendable {
+    private let pipe: Pipe
+    init(_ pipe: Pipe) { self.pipe = pipe }
+    func readToEnd() -> Data { pipe.fileHandleForReading.readDataToEndOfFile() }
+}
+
 /// Keep the real bridge, command builders and pipe handling; replace only the SSH transport.
 actor SSHClient {
     var shellKind: RemoteShellKind = .unix
@@ -81,6 +87,7 @@ actor SSHClient {
 
     @discardableResult
     func run(_ command: String, cwd: String? = nil, timeout: TimeInterval? = 60, input: Data? = nil) async throws -> String {
+        try Task.checkCancellation()
         if failNextStop, command.contains("'stop'") {
             failNextStop = false
             throw SSHError.processFailed("模拟停止命令失败")
@@ -90,19 +97,30 @@ actor SSHClient {
             throw SSHError.timeout
         }
         let process = try await makeExecProcess(command, cwd: cwd)
-        let pipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
         let stdin = input.map { _ in Pipe() }
-        process.standardOutput = pipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
         process.standardInput = stdin ?? FileHandle.nullDevice
         try process.run()
         if let input, let writer = stdin?.fileHandleForWriting {
-            try writer.write(contentsOf: input)
-            try writer.close()
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            try? writer.write(contentsOf: input)
+            try? writer.close()
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let outDrain = HarnessPipeDrain(outPipe)
+        let errDrain = HarnessPipeDrain(errPipe)
+        async let outData = Task.detached { outDrain.readToEnd() }.value
+        async let errData = Task.detached { errDrain.readToEnd() }.value
+        let (stdoutBytes, stderrBytes) = await (outData, errData)
         process.waitUntilExit()
-        if process.terminationStatus != 0 { throw SSHError.processFailed("fixture command failed") }
-        return String(decoding: data, as: UTF8.self)
+        let stdout = String(decoding: stdoutBytes, as: UTF8.self)
+        let stderr = String(decoding: stderrBytes, as: UTF8.self)
+        if process.terminationStatus != 0 {
+            throw SSHError.commandFailed(exit: process.terminationStatus, stderr: stderr.isEmpty ? stdout : stderr)
+        }
+        return stdout
     }
 
     func cleanup() {
@@ -160,6 +178,45 @@ struct AgentStopHarness {
             assert os.environ['ANTHROPIC_API_KEY'] == 'original-key'
             assert os.environ['CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY'] == '1'
             assert os.environ['CLAUDE_CODE_MODEL_CAPABILITIES'] == 'fixture-capabilities'
+        if kind == 'claude' and '--input-format' in sys.argv and '--include-partial-messages' not in sys.argv:
+            with open(\(String(reflecting: fixture.path)) + '/claude.init-calls.jsonl', 'a') as log:
+                log.write(json.dumps(sys.argv[1:]) + '\\n')
+            mode_file = \(String(reflecting: fixture.path)) + '/claude-init-mode'
+            mode = open(mode_file).read().strip() if os.path.exists(mode_file) else 'fail'
+            if mode == 'not-found':
+                print('bash: claude: command not found', file=sys.stderr, flush=True)
+                sys.exit(127)
+            if mode == 'fail':
+                print('claude initialize failed', file=sys.stderr, flush=True)
+                sys.exit(1)
+            if mode == 'legacy-flags' and ('--strict-mcp-config' in sys.argv or '--no-session-persistence' in sys.argv):
+                print("error: unknown option '--strict-mcp-config'", file=sys.stderr, flush=True)
+                sys.exit(1)
+            req = json.loads(sys.stdin.readline())
+            assert req['type'] == 'control_request' and req['request_id'] == '1' and req['request']['subtype'] == 'initialize', req
+            if mode == 'empty':
+                print(json.dumps({'type': 'system', 'subtype': 'hook_started', 'hook_id': 'h1'}), flush=True)
+                sys.exit(0)
+            print('non-json warmup log', flush=True)
+            print(json.dumps({'type': 'system', 'subtype': 'hook_started', 'hook_id': 'h1'}), flush=True)
+            print(json.dumps({'type': 'system', 'subtype': 'hook_response', 'hook_id': 'h1', 'outcome': 'success'}), flush=True)
+            if mode == 'legacy-flags':
+                models = [
+                    {'value': 'default', 'resolvedModel': 'legacy/base', 'displayName': 'Default'},
+                    {'value': 'legacy/pro[1m]', 'resolvedModel': 'legacy/pro', 'displayName': 'Legacy Pro'},
+                ]
+            else:
+                models = [
+                    {'value': 'default', 'resolvedModel': 'thirking-api/deepseek-v4.1-flash[1m]', 'displayName': 'Default (recommended)'},
+                    {'value': '-invalid-flag', 'displayName': 'Bad Flag'},
+                    {'value': 'bad space', 'displayName': 'Bad Space'},
+                    {'value': 'auto/claude-opus-5[1m]', 'resolvedModel': 'auto/claude-opus-5', 'displayName': 'Claude Opus 5', 'supportsEffort': True, 'supportedEffortLevels': ['low', 'medium', 'high']},
+                    {'value': 'auto/gpt-5.6-luna', 'resolvedModel': 'auto/gpt-5.6-luna', 'displayName': 'GPT-5.6 Luna', 'supportsEffort': False},
+                    {'value': 'thirking-api/deepseek-v4.1-flash[1m]', 'resolvedModel': 'thirking-api/deepseek-v4.1-flash[1m]', 'displayName': 'DeepSeek V4.1 Flash'},
+                    {'value': 'opus', 'resolvedModel': 'thirking-api/deepseek-v4.1-flash[1m]', 'displayName': 'Opus'},
+                ]
+            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': '1', 'response': {'models': models}}}), flush=True)
+            sys.exit(0)
         with open(\(String(reflecting: fixture.path)) + '/' + kind + '.launch', 'w') as launch:
             json.dump(sys.argv[1:], launch)
         if kind == 'codex':
@@ -342,6 +399,7 @@ struct AgentStopHarness {
         try await verifyResumeAfterStop(ssh: ssh, profile: profile, fixture: fixture)
         try await verifySlashCommandWorkspaces(ssh: ssh, profile: profile, fixture: fixture)
         verifyModelSelection(profile: profile)
+        verifyClaudeInitializeParsingAndCommands()
         try await verifyNativeCatalogs(ssh: ssh, fixture: fixture)
         try await verifyChatModelLaunch(ssh: ssh, profile: profile, fixture: fixture)
 
@@ -621,27 +679,200 @@ struct AgentStopHarness {
         controller.skipAsk()
     }
 
+    static func verifyClaudeInitializeParsingAndCommands() {
+        let noisyOutput = [
+            "warmup banner line",
+            #"{"type":"system","subtype":"hook_started","hook_id":"1"}"#,
+            #"{"type":"system","subtype":"hook_response","hook_id":"1","stdout":"ok"}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"models":[{"value":"wrong/request-id"}]}}}"#,
+            #"{"type":"control_response","response":{"subtype":"error","request_id":"1","error":"denied"}}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":["#,
+        ].joined(separator: "\r\n")
+        precondition(AgentModelCatalog.parseClaudeInitializeModels(noisyOutput).isEmpty, "截断或不匹配的 control_response 必须返回空")
+
+        let payload = [
+            "non-json noise",
+            #"{"type":"system","subtype":"hook_started","hook_id":"h1"}"#,
+            #"{"type":"system","subtype":"hook_response","hook_id":"h1","stdout":"ready"}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"99","response":{"models":[{"value":"ignored/wrong-id"}]}}}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":[{"value":"default","resolvedModel":"vendor/default-only","displayName":"Default (recommended)"},{"value":"-bad","displayName":"Flag"},{"value":"has space","displayName":"Space"},{"value":"opus","resolvedModel":"vendor/explicit-later","displayName":"Opus Alias","supportsEffort":true,"supportedEffortLevels":["low","high","high","ultra"]},{"value":"auto/claude-opus-5[1m]","resolvedModel":"auto/claude-opus-5","displayName":"Claude Opus 5 · routing group","supportsEffort":true,"supportedEffortLevels":["low","medium","high"]},{"value":"auto/claude-opus-5[1m]","resolvedModel":"auto/claude-opus-5","displayName":"Duplicate Entry"},{"value":"auto/no-effort","resolvedModel":"default","displayName":"   ","supportsEffort":false,"supportedEffortLevels":["high"]},{"value":"auto/bad-resolved","resolvedModel":"-bad-resolved","displayName":"Bad Resolved","supportsEffort":true},{"value":"vendor/explicit-later","resolvedModel":"vendor/explicit-later","displayName":"Explicit Later"}]}}}"#,
+        ].joined(separator: "\r\n")
+        let parsed = AgentModelCatalog.parseClaudeInitializeModels(payload)
+        precondition(
+            parsed.map(\.id) == [
+                "opus",
+                "auto/claude-opus-5[1m]",
+                "auto/claude-opus-5",
+                "auto/no-effort",
+                "auto/bad-resolved",
+                "vendor/explicit-later",
+            ],
+            "parsed ids mismatch: \(parsed.map(\.id))"
+        )
+        precondition(parsed[0].title == "Opus Alias" && parsed[0].efforts == [.low, .high])
+        precondition(parsed[1].title == "Claude Opus 5 · routing group" && parsed[1].efforts == [.low, .medium, .high])
+        precondition(parsed[2].title == "auto/claude-opus-5" && parsed[2].efforts == [.low, .medium, .high])
+        precondition(parsed[3].title == "auto/no-effort" && parsed[3].efforts == [])
+        precondition(parsed[4].title == "Bad Resolved" && parsed[4].efforts == nil)
+        precondition(parsed[5].title == "Explicit Later" && parsed[5].efforts == nil)
+        precondition(AgentModelCatalog.parseClaudeInitializeModels("").isEmpty)
+        precondition(AgentModelCatalog.parseClaudeInitializeModels(#"{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":[]}}}"#).isEmpty)
+
+        // 命令构造与 Unix / PowerShell 引号转义检查
+        let unixPrimary = AgentModelCatalog.claudeInitializeCommand(
+            flags: AgentModelCatalog.claudeInitializePrimaryFlags, kind: .unix
+        )
+        precondition(unixPrimary == "claude '-p' '--input-format' 'stream-json' '--output-format' 'stream-json' '--verbose' '--no-session-persistence' '--strict-mcp-config'")
+        let unixFallback = AgentModelCatalog.claudeInitializeCommand(
+            flags: AgentModelCatalog.claudeInitializeFallbackFlags, kind: .unix
+        )
+        precondition(unixFallback == "claude '-p' '--input-format' 'stream-json' '--output-format' 'stream-json' '--verbose'")
+        let psPrimary = AgentModelCatalog.claudeInitializeCommand(
+            flags: AgentModelCatalog.claudeInitializePrimaryFlags, kind: .powershell
+        )
+        precondition(psPrimary == unixPrimary + AgentModelCatalog.powerShellExitSuffix)
+        let unixQuoted = AgentModelCatalog.claudeInitializeCommand(flags: ["a'b c"], kind: .unix)
+        let psQuoted = AgentModelCatalog.claudeInitializeCommand(flags: ["a'b c"], kind: .powershell)
+        precondition(unixQuoted == #"claude 'a'\''b c'"#)
+        precondition(psQuoted == "claude 'a''b c'" + AgentModelCatalog.powerShellExitSuffix)
+        let wrappedUnix = ShellQuoting.wrapLoginShell(unixPrimary, kind: .unix)
+        let wrappedPS = ShellQuoting.wrapLoginShell(psPrimary, kind: .powershell)
+        precondition(wrappedUnix.hasPrefix("bash -lc '") && !wrappedUnix.contains("magpie"))
+        precondition(wrappedPS.contains(AgentModelCatalog.powerShellExitSuffix) && !wrappedPS.contains("magpie"))
+
+        // 回退条件检查
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: CancellationError()))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.timeout))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.notConnected("host")))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 127, stderr: "bash: claude: command not found")))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 255, stderr: "Connection closed")))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 1, stderr: "The term 'claude' is not recognized as a name of a cmdlet")))
+        precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 1, stderr: "claude : The term 'claude' is not recognized as the name of a cmdlet.\n+ claude '-p' '--strict-mcp-config'")))
+        precondition(AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 1, stderr: "error: unknown option '--strict-mcp-config'")))
+        precondition(AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: SSHError.commandFailed(exit: 2, stderr: "unrecognized flag")))
+        print("PASS: Claude initialize control_response 解析、去重展开与 Unix/PowerShell 命令构造")
+    }
+
+    static func readClaudeInitCalls(in fixture: URL) throws -> [[String]] {
+        let file = fixture.appendingPathComponent("claude.init-calls.jsonl")
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        let content = try String(contentsOf: file, encoding: .utf8)
+        return try content.split(whereSeparator: \.isNewline).map {
+            try JSONDecoder().decode([String].self, from: Data($0.utf8))
+        }
+    }
+
+    static func resetClaudeInitState(mode: String, in fixture: URL) throws {
+        try? FileManager.default.removeItem(at: fixture.appendingPathComponent("claude.init-calls.jsonl"))
+        try mode.write(to: fixture.appendingPathComponent("claude-init-mode"), atomically: true, encoding: .utf8)
+    }
+
     static func verifyNativeCatalogs(ssh: SSHClient, fixture: URL) async throws {
         let catalog = AgentModelCatalog(ssh: ssh, workdir: fixture.path)
+        let isPowerShell = await ssh.shellKind == .powershell
         let aliases = Array(AgentKind.claudeModelAliases.dropFirst())
         let folder = fixture.appendingPathComponent("claude config/cache")
         let cache = folder.appendingPathComponent("gateway-models.json")
-        try? FileManager.default.removeItem(at: cache)
-        let uncached = try await catalog.models(for: .claude)
-        precondition(uncached.map(\.id) == aliases)
+
+        // 1. 原生 initialize 探测成功：噪声/hook 容忍、default 过滤、第三方 [1m] + resolvedModel 展开去重、模型级思考档位
+        try resetClaudeInitState(mode: "success", in: fixture)
+        let probed = try await catalog.models(for: .claude)
+        precondition(
+            probed.map(\.id) == [
+                "auto/claude-opus-5[1m]",
+                "auto/claude-opus-5",
+                "auto/gpt-5.6-luna",
+                "thirking-api/deepseek-v4.1-flash[1m]",
+                "opus",
+            ],
+            "unexpected probed models: \(probed.map(\.id))"
+        )
+        precondition(probed[0].title == "Claude Opus 5" && probed[1].title == "auto/claude-opus-5")
+        precondition(probed[2].title == "GPT-5.6 Luna" && probed[3].title == "DeepSeek V4.1 Flash")
+        let successCalls = try readClaudeInitCalls(in: fixture)
+        precondition(successCalls == [AgentModelCatalog.claudeInitializePrimaryFlags], "主命令成功时不应多跑回退命令")
+        let defaultClaudeEfforts = await catalog.thinkingEfforts(for: .claude, modelID: nil)
+        precondition(defaultClaudeEfforts == [.low, .medium, .high, .xhigh, .max])
+        let scopedEfforts = await catalog.thinkingEfforts(for: .claude, modelID: "auto/claude-opus-5[1m]")
+        precondition(scopedEfforts == [.low, .medium, .high])
+        if !isPowerShell {
+            let expandedEfforts = await catalog.thinkingEfforts(for: .claude, modelID: "auto/claude-opus-5")
+            precondition(expandedEfforts == [.low, .medium, .high])
+            let disabledEfforts = await catalog.thinkingEfforts(for: .claude, modelID: "auto/gpt-5.6-luna")
+            precondition(disabledEfforts.isEmpty)
+            let manualEfforts = await catalog.thinkingEfforts(for: .claude, modelID: "manual/unknown")
+            precondition(manualEfforts == [.low, .medium, .high, .xhigh, .max])
+        }
+
+        // 2. 旧版 CLI 不支持新 flag 时自动回退基础参数
+        try resetClaudeInitState(mode: "legacy-flags", in: fixture)
+        let legacyProbed = try await catalog.models(for: .claude)
+        precondition(legacyProbed.map(\.id) == ["legacy/pro[1m]", "legacy/pro"])
+        precondition(legacyProbed[0].title == "Legacy Pro" && legacyProbed[1].title == "legacy/pro")
+        let legacyCalls = try readClaudeInitCalls(in: fixture)
+        precondition(
+            legacyCalls == [AgentModelCatalog.claudeInitializePrimaryFlags, AgentModelCatalog.claudeInitializeFallbackFlags],
+            "不支持新 flag 时应先主命令再基础命令: \(legacyCalls)"
+        )
+
+        // 3. initialize 空输出时平滑降级至旧别名与网关缓存（且不额外重试基础参数）
+        try resetClaudeInitState(mode: "empty", in: fixture)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let contents = #"{"fetchedAt":123,"models":[{"id":"fable"},{"id":"gateway/claude-test","display_name":"Gateway Claude"}]}"#
+        if !isPowerShell {
+            try? FileManager.default.removeItem(at: cache)
+            let uncached = try await catalog.models(for: .claude)
+            precondition(uncached.map(\.id) == aliases)
+            let emptyCalls = try readClaudeInitCalls(in: fixture)
+            precondition(emptyCalls == [AgentModelCatalog.claudeInitializePrimaryFlags], "主命令退出 0 且无未知选项提示时不应重复启动")
+        }
         try contents.write(to: cache, atomically: true, encoding: .utf8)
-        let claude = try await catalog.models(for: .claude)
-        precondition(claude.map(\.id) == aliases + ["gateway/claude-test"])
-        precondition(claude.last?.title == "Gateway Claude")
+        let emptyWithCache = try await catalog.models(for: .claude)
+        precondition(emptyWithCache.map(\.id) == aliases + ["gateway/claude-test"])
+        precondition(emptyWithCache.last?.title == "Gateway Claude")
+        if isPowerShell {
+            let emptyCalls = try readClaudeInitCalls(in: fixture)
+            precondition(emptyCalls == [AgentModelCatalog.claudeInitializePrimaryFlags])
+        }
+
+        // 4. initialize 失败时尝试基础参数后平滑降级至旧别名与网关缓存
+        try resetClaudeInitState(mode: "fail", in: fixture)
+        let failedWithCache = try await catalog.models(for: .claude)
+        precondition(failedWithCache.map(\.id) == aliases + ["gateway/claude-test"])
+        let failCalls = try readClaudeInitCalls(in: fixture)
+        precondition(failCalls == [AgentModelCatalog.claudeInitializePrimaryFlags, AgentModelCatalog.claudeInitializeFallbackFlags])
+
+        // 5. 命令不存在时跳过基础参数重试，直接降级；PowerShell 下缺失命令必须返回非 0
+        if isPowerShell {
+            do {
+                _ = try await ssh.run("kingagent-missing-claude-cli-test" + AgentModelCatalog.powerShellExitSuffix, cwd: fixture.path, timeout: 10)
+                preconditionFailure("PowerShell 缺失命令时尾缀必须返回非 0")
+            } catch let error as SSHError {
+                precondition(!AgentModelCatalog.shouldRetryClaudeInitializeWithFallbackFlags(after: error))
+            }
+        } else {
+            try resetClaudeInitState(mode: "not-found", in: fixture)
+            let missingWithCache = try await catalog.models(for: .claude)
+            precondition(missingWithCache.map(\.id) == aliases + ["gateway/claude-test"])
+            let missingCalls = try readClaudeInitCalls(in: fixture)
+            precondition(missingCalls == [AgentModelCatalog.claudeInitializePrimaryFlags])
+        }
+
+        // 6. 已取消任务不能被降级逻辑吞掉
+        let cancelledTask = Task { () async throws -> [AgentModelCatalog.Model] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await catalog.models(for: .claude)
+        }
+        do {
+            _ = try await cancelledTask.value
+            preconditionFailure("已取消的模型探测不应返回降级列表")
+        } catch is CancellationError { }
+
         let grok = try await catalog.models(for: .grok)
         precondition(grok.map(\.id) == ["test/default", "test/picked", "configured/prefix@grok"])
-        let claudeEfforts = await catalog.thinkingEfforts(for: .claude, modelID: nil)
         let grokEfforts = await catalog.thinkingEfforts(for: .grok, modelID: "test/picked")
-        precondition(claudeEfforts == [.low, .medium, .high, .xhigh, .max])
         precondition(grokEfforts == [.none, .minimal, .low, .medium, .high, .xhigh, .max])
-        print("PASS: Claude 别名及缓存、Grok 文本模型列表和原生思考档位")
+        print("PASS: Claude initialize 探测与降级、Grok 文本模型列表和原生思考档位")
     }
 
     static func launchArguments(_ agent: AgentKind, in fixture: URL) throws -> [String] {
